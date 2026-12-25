@@ -299,6 +299,7 @@ linux: packager $(APPIMAGETOOL) $(APPIMAGE_RUNTIME)
 	mkdir -p $(BUILD)/AppDir/usr/bin
 	cp $(BUILD)/$(LINUX_TARGET)/release/lightcheck $(BUILD)/AppDir/usr/bin/
 	cp packaging/lightcheck.desktop packaging/licences.txt $(BUILD)/AppDir/
+	cp LICENSE $(BUILD)/AppDir/LICENSE.txt
 	cp packaging/icon.png $(BUILD)/AppDir/lightcheck.png
 	ln -s usr/bin/lightcheck $(BUILD)/AppDir/AppRun
 	env ARCH=$(LINUX_ARCH) $(APPIMAGETOOL) --no-appstream --runtime-file $(APPIMAGE_RUNTIME) $(BUILD)/AppDir lightcheck.AppImage >/dev/null

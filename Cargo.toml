@@ -114,7 +114,10 @@ publisher = "Erko-IM"
 identifier = "io.github.erko-im.lightcheck"
 category = "Photography"
 icons = ["packaging/icon.png"]
-resources = [{ src = "packaging/licences.txt", target = "licences.txt" }]
+resources = [
+    { src = "LICENSE", target = "LICENSE.txt" },
+    { src = "packaging/licences.txt", target = "licences.txt" },
+]
 before-packaging-command = "cargo build --release"
 out-dir = "target/packages"
 
