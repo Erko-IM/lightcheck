@@ -3,7 +3,6 @@
 #![cfg(windows)]
 
 use std::fs;
-use std::path::Path;
 use std::process::{Child, Command};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -125,12 +124,10 @@ impl Shot {
             .collect()
     }
 
-    /// Into the build's folder, for a person to look at.
+    /// Next to this test, for a person to look at.
     fn save(&self, name: &str) {
-        let folder = Path::new(env!("CARGO_BIN_EXE_lightcheck"))
-            .parent()
-            .unwrap();
-        let file = fs::File::create(folder.join(name)).unwrap();
+        let this = std::env::current_exe().unwrap();
+        let file = fs::File::create(this.with_file_name(name)).unwrap();
         let mut png = png::Encoder::new(file, self.size[0] as u32, self.size[1] as u32);
         png.set_color(png::ColorType::Rgb);
         let pixels = self.pixels.as_chunks::<4>().0;
@@ -167,7 +164,9 @@ fn a_picture_gets_to_the_screen() {
     picture.extend(pixels);
     fs::write(folder.join("four.ppm"), picture).unwrap();
 
-    let start = Command::new(env!("CARGO_BIN_EXE_lightcheck"))
+    // The one an installer put there, if told where, or else the one just built.
+    let program = std::env::var_os("LIGHTCHECK_EXE");
+    let start = Command::new(program.unwrap_or(env!("CARGO_BIN_EXE_lightcheck").into()))
         .arg(folder.join("four.ppm"))
         // Where it keeps its settings, as nobody's own are to matter.
         .env("APPDATA", &folder)

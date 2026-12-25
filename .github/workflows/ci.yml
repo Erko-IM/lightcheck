@@ -75,5 +75,5 @@ jobs:
         if: always()
         with:
           name: window
-          path: target/debug/window*.png
+          path: target/debug/deps/window*.png
           if-no-files-found: warn

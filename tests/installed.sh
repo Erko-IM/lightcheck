@@ -1,0 +1,75 @@
+#!/bin/bash
+# Tries what an installer for Windows puts there, and that it takes all of it
+# away again. In Git Bash on Windows:
+#   tests/installed.sh ./lightcheck-setup.exe target/packages/window-test.exe
+# The second is tests/window.rs, ready to run. `make ci.exe` builds both, and
+# the Packages workflow runs this on what that built.
+set -euo pipefail
+
+# Git Bash would take /S for a path.
+export MSYS_NO_PATHCONV=1
+setup=$1
+window=$2
+app=$(cygpath -m "$LOCALAPPDATA")/lightcheck
+menu="$(cygpath -m "$APPDATA")/Microsoft/Windows/Start Menu/Programs/lightcheck"
+
+die() {
+	echo "$1" >&2
+	exit 1
+}
+
+# Asks for something again and again for half a minute, until it is so.
+soon() {
+	local end=$((SECONDS + 30))
+	until "$@"; do
+		[ $SECONDS -lt $end ] || return
+		sleep 0.5
+	done
+}
+
+# What the installer put somewhere, of all that it does.
+there() {
+	local found
+	for found in "$app" "$menu"; do
+		if [ -e "$found" ]; then echo "$found"; fi
+	done
+	for found in lightcheck Erko-IM\\lightcheck Classes\\lightcheck.picture \
+		Classes\\Applications\\lightcheck.exe Microsoft\\Windows\\CurrentVersion\\Uninstall\\lightcheck; do
+		if reg query "HKCU\\Software\\$found" >/dev/null 2>&1; then echo "$found"; fi
+	done
+	for found in RegisteredApplications:lightcheck Classes\\.cr3\\OpenWithProgids:lightcheck.picture; do
+		if reg query "HKCU\\Software\\${found%:*}" /v "${found#*:}" >/dev/null 2>&1; then echo "$found"; fi
+	done
+}
+all=9
+gone() { [ -z "$(there)" ]; }
+closed() { ! kill -0 "$open" 2>/dev/null; }
+
+gone || die "lightcheck is installed here, and this would remove it"
+
+echo "installing it, and once more over itself while it is open"
+"$setup" /S /NS
+"$app/lightcheck.exe" &
+open=$!
+sleep 5
+closed && die "it doesn't stay open"
+"$setup" /S /NS
+soon closed || die "the installer leaves it open"
+[ "$(there | wc -l)" -eq $all ] || die "of $all things there is only: $(there)"
+[ -s "$app/LICENSE.txt" ] && [ -s "$app/licences.txt" ] || die "it comes without its licences"
+# It would stand in Explorer as what every picture is.
+if reg query 'HKCU\Software\Classes\lightcheck.picture' | grep REG_; then die "pictures have one name for all"; fi
+
+echo "its window"
+LIGHTCHECK_EXE="$app/lightcheck.exe" "$window" --nocapture
+[ -e "$(dirname "$window")/window.png" ] || die "there was no screen to see it on"
+
+echo "converting"
+made=$(cygpath -m "$(mktemp -d)")
+"$app/lightcheck.exe" --convert png --to "$made" testdata/heic-tiles.heic
+[ -s "$made/heic-tiles.png" ] || die "it made no file"
+rm -r "$made"
+
+echo "removing it"
+"$app/uninstall.exe" /S
+soon gone || die "this is left behind: $(there)"

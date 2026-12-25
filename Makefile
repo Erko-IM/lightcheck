@@ -279,6 +279,14 @@ exe: packager
 	cp target/packages/*-setup.exe lightcheck-setup.exe
 	@echo "built $(CURDIR)/lightcheck-setup.exe"
 
+# The installer, and the test of the window to try on Windows what that puts
+# there (tests/installed.sh), as the Packages workflow does.
+.PHONY: ci.exe
+ci.exe: exe
+	rm -f $(BUILD)/x86_64-pc-windows-gnu/release/deps/window-*.exe
+	$(CARGO_BIN)cargo test --locked --release --target x86_64-pc-windows-gnu --test window --no-run
+	cp $(BUILD)/x86_64-pc-windows-gnu/release/deps/window-*.exe target/packages/window-test.exe
+
 # The deb from cargo-packager and the AppImage from appimagetool, both under
 # names that stay the same, as on Windows. appimagetool because the tools
 # cargo-packager builds an AppImage with run only on the kind of PC it's
@@ -371,7 +379,7 @@ ci.workflows: tools
 	$(MISE) x -- actionlint
 
 ci.scripts: tools
-	$(MISE) x -- shellcheck install.sh
+	$(MISE) x -- shellcheck install.sh tests/installed.sh
 
 # A push is checked from the files here, so they have to be what it pushes:
 # nothing changed or added since the last commit.
