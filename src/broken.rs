@@ -158,6 +158,8 @@ mod memory {
 #[cfg(feature = "lab")]
 pub fn command(words: &[std::ffi::OsString]) -> std::process::ExitCode {
     use std::time::Instant;
+    // Looking for panics, none of them belongs in the log.
+    drop(std::panic::take_hook());
     let seeds = words.first().and_then(|w| w.to_str()).unwrap_or_default();
     let whole = seeds == "none";
     let seeds = match seeds.split_once("..") {

@@ -27,6 +27,7 @@ mod pixels;
 #[cfg(test)]
 mod rawtest;
 mod read;
+mod report;
 mod settings;
 #[cfg(feature = "lab")]
 mod shot;
@@ -41,12 +42,14 @@ use app::{App, Event};
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::stdout;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use winit::event_loop::EventLoop;
 
 fn main() -> ExitCode {
+    report::keep();
     // Windows also looks for libraries in the folder an app is started in, which
     // is that of the photo, whoever put what else there.
     // SAFETY: the name is empty, which takes that folder out, and ends in a zero.
@@ -98,24 +101,30 @@ fn main() -> ExitCode {
 }
 
 fn window(files: Vec<PathBuf>) -> ExitCode {
-    match run(files) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(why) => {
-            eprintln!("lightcheck: {why}");
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("lightcheck can't open a window")
-                .set_description(&why)
-                .show();
-            ExitCode::FAILURE
+    let why = match catch_unwind(AssertUnwindSafe(|| run(files))) {
+        Ok(Ok(())) => return ExitCode::SUCCESS,
+        Ok(Err(why)) => why,
+        Err(_) => {
+            let mut why = String::from("Something went wrong in lightcheck itself.");
+            if let Some(log) = report::log() {
+                why += &format!("\n\nWhat is known about it is in {}", log.display());
+            }
+            why + &format!("\n\nYou can report it at {}", report::ISSUES)
         }
-    }
+    };
+    eprintln!("lightcheck: {why}");
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("lightcheck has to close")
+        .set_description(&why)
+        .show();
+    ExitCode::FAILURE
 }
 
 fn run(files: Vec<PathBuf>) -> Result<(), String> {
     let events = EventLoop::<Event>::with_user_event()
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("It can't open a window: {e}"))?;
     let proxy = events.create_proxy();
     let early = Rc::new(RefCell::new(Some(Vec::new())));
     let _listener = finder::Listener::new({

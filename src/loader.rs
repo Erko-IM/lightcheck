@@ -4,6 +4,7 @@
 use crate::color::Named;
 use crate::picture::Picture;
 use crate::read::{Ask, Error, Input};
+use crate::report;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -303,6 +304,7 @@ impl Shared {
                 untagged,
                 stop: &stop,
             };
+            let _reading = report::reading(&key.path);
             let stamp = stamp(&key.path);
             let mut early = None;
             let result = Input::open(&key.path, &stop).and_then(|input| {

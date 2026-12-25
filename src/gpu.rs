@@ -5,6 +5,7 @@ use crate::color::{Named, Proof, Screen};
 use crate::display::{Display, Managed};
 use crate::draw::{Look, Output, Painter, Scene};
 use crate::picture::Picture;
+use crate::report;
 use crate::settings::{Converter, Depth, Settings, Space};
 use crate::view::Place;
 use std::sync::Arc;
@@ -219,7 +220,9 @@ impl Gpu {
         }))
         .map_err(|e| e.to_string())?;
         let offered = surface.get_capabilities(&adapter);
-        let white = white(&adapter.get_info().driver_info);
+        let card = adapter.get_info();
+        report::draws_with(&card);
+        let white = white(&card.driver_info);
         let route = Route {
             white,
             ..route(wish, offers(&offered))

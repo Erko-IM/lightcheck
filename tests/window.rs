@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::process::{Child, Command};
+use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -137,6 +138,26 @@ impl Shot {
     }
 }
 
+/// One test at a time has the screen.
+static SCREEN: Mutex<()> = Mutex::new(());
+
+fn nobody_sees() -> bool {
+    // SAFETY: a call without anything of ours in it.
+    let nobody = unsafe { GetPixel(GetDC(None), 0, 0) }.0 == CLR_INVALID;
+    if nobody {
+        eprintln!("nobody is logged in to see a window, so there is none to test");
+    }
+    nobody
+}
+
+/// Pressed and never let go: a release sent like this would overtake the
+/// letter that Windows makes of the press.
+fn press(window: HWND, key: usize, place: isize) {
+    let place = LPARAM(place << 16 | 1);
+    // SAFETY: a message with no more than numbers in it.
+    unsafe { PostMessageW(Some(window), WM_KEYDOWN, WPARAM(key), place) }.unwrap();
+}
+
 /// Gone with the test, however that ends.
 struct App(Child);
 
@@ -149,9 +170,8 @@ impl Drop for App {
 
 #[test]
 fn a_picture_gets_to_the_screen() {
-    // SAFETY: a call without anything of ours in it.
-    if unsafe { GetPixel(GetDC(None), 0, 0) }.0 == CLR_INVALID {
-        eprintln!("nobody is logged in to see a window, so there is none to test");
+    let _screen = SCREEN.lock();
+    if nobody_sees() {
         return;
     }
     let folder = std::env::temp_dir().join(format!("lightcheck-window-{}", std::process::id()));
@@ -173,7 +193,7 @@ fn a_picture_gets_to_the_screen() {
         .spawn();
     let mut app = App(start.unwrap());
     let window = wait(60, || {
-        assert!(find("lightcheck can't open a window").is_none(), "it can't");
+        assert!(find("lightcheck has to close").is_none(), "it can't");
         find("four.ppm - lightcheck")
     });
     let window = window.expect("a window with the picture's name");
@@ -203,12 +223,7 @@ fn a_picture_gets_to_the_screen() {
     unsafe { SetWindowPos(window, None, 0, 0, 700, 300, in_place) }.unwrap();
     fills(size, "window-flat.png");
 
-    // Pressed and never let go: a release sent like this would overtake the
-    // letter that Windows makes of the press.
-    let press_s = || {
-        // SAFETY: a message with no more than numbers in it.
-        unsafe { PostMessageW(Some(window), WM_KEYDOWN, WPARAM(0x53), LPARAM(0x1f_0001)) }.unwrap();
-    };
+    let press_s = || press(window, 0x53, 0x1f);
     press_s();
     // The picture makes room for them.
     let settings = wait(10, || (!Shot::of(window).wrong().is_empty()).then_some(()));
@@ -233,4 +248,39 @@ fn a_picture_gets_to_the_screen() {
         "{kept}"
     );
     let _ = fs::remove_dir_all(&folder);
+}
+
+/// A release has no key for crashing.
+#[cfg(debug_assertions)]
+#[test]
+fn a_crash_says_where_its_log_is() {
+    let _screen = SCREEN.lock();
+    if nobody_sees() {
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("lightcheck-crash-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("secret.ppm"), "P6\n1 1\n255\nabc").unwrap();
+    let start = Command::new(env!("CARGO_BIN_EXE_lightcheck"))
+        .arg(folder.join("secret.ppm"))
+        .env("APPDATA", &folder)
+        .spawn();
+    let mut app = App(start.unwrap());
+    let window = wait(60, || find("secret.ppm - lightcheck")).expect("a window");
+    // F24, which has it panic.
+    press(window, 0x87, 0x76);
+    let said = wait(20, || find("lightcheck has to close")).expect("a word about it");
+    let gone = wait(10, || {
+        find("secret.ppm - lightcheck").is_none().then_some(())
+    });
+    assert!(gone.is_some(), "the window is still there");
+    // SAFETY: a message without anything in it.
+    unsafe { PostMessageW(Some(said), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    let end = wait(20, || app.0.try_wait().unwrap());
+    assert!(!end.expect("it ends once that is read").success());
+    let log = fs::read_to_string(folder.join("lightcheck").join("crash-log.txt")).unwrap();
+    let _ = fs::remove_dir_all(&folder);
+    assert!(log.contains("asked for by a key"), "{log}");
+    assert!(log.contains("Graphics: "), "{log}");
+    assert!(!log.contains("secret"), "{log}");
 }

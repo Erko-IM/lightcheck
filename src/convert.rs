@@ -1,6 +1,7 @@
 //! Converts pictures away from the window, a few at a time.
 
 use crate::color::Named;
+use crate::report;
 use crate::write::{self, Plan};
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -188,6 +189,7 @@ impl Shared {
             && let Some((job, name)) = self.work.jobs.iter().zip(&self.names).nth(next())
         {
             // A picture that makes a decoder panic costs that picture only.
+            let _reading = report::reading(&job.from);
             let result = catch_unwind(AssertUnwindSafe(|| {
                 write::convert(job, name, &self.work, &self.stop)
             }));

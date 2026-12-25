@@ -143,7 +143,7 @@ impl Default for Settings {
 const FILE: &str = "settings.toml";
 
 /// Where each system keeps an app's settings.
-fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     let from = |name: &str| {
         std::env::var_os(name)
             .filter(|v| !v.is_empty())

@@ -796,6 +796,10 @@ mod tests {
         });
         assert_eq!(press(&mut core, SIZE, "Settings…"), [Act::Settings]);
         assert_eq!(core.ui.menu, None);
+        core.ui.side = Some(Side::Settings);
+        let whole = [900, 1400];
+        let (_, acts) = click(&mut core, whole, "Report a problem…");
+        assert_eq!(acts, [Act::Report]);
     }
 
     #[test]

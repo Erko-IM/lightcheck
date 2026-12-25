@@ -112,6 +112,10 @@ On a Mac it also opens the few more that macOS itself does, like PICT, KTX, ASTC
 
 It writes JPEG, HEIC, AVIF, JPEG XL, WebP, PNG, TIFF, GIF, BMP, ICO, PSD, JPEG 2000, OpenEXR, Radiance HDR, TGA, QOI and PPM. "lightcheck --formats" says what each of them can hold.
 
+### If something goes wrong
+
+Click "Report a problem…" at the bottom of the settings. It opens [the page for that](https://github.com/Erko-IM/lightcheck/issues) in your browser, and if lightcheck has ever crashed, it also shows you the log of it, crash-log.txt, to look at and attach. That one is next to lightcheck's settings and says when it was, which version, system and graphics card you have, where in the code it happened, and the message of the error. Of the file that was being read it only has the ending, never the name or the folder. Nothing is ever sent by itself.
+
 ## License
 
 This project is licensed under the GNU General Public License v3.0 (GPL-3.0) - see the [LICENSE](LICENSE) file for details.

@@ -15,6 +15,7 @@ use crate::loader::{self, Key, Loaded, Loader};
 use crate::open_with;
 use crate::pattern;
 use crate::picture::Picture;
+use crate::report;
 use crate::settings::{Order, Placed, Settings, Space, Wheel};
 use crate::ui;
 use crate::view::{Frame, Place, View, Zoom};
@@ -97,6 +98,7 @@ pub enum Act {
     OpenIn(PathBuf, Option<PathBuf>),
     Trash,
     Apply(Box<Settings>),
+    Report,
     Close,
     Leave,
     /// Only a Mac has a key for it that isn't the desktop's own.
@@ -711,7 +713,7 @@ impl App {
         }
     }
 
-    /// Why no window could be made, once the app is over.
+    /// Why there is no window to go on with, once the app is over.
     pub fn trouble(&self) -> Option<&str> {
         self.trouble.as_deref()
     }
@@ -1014,6 +1016,15 @@ impl App {
                     && !self.listing
                 {
                     self.list(path);
+                }
+            }
+            Act::Report => {
+                if let Some(shown) = &self.shown {
+                    let page = egui::OpenUrl::new_tab(report::ISSUES);
+                    shown.egui.egui_ctx().open_url(page);
+                }
+                if let Some(log) = report::log() {
+                    files::reveal(&log);
                 }
             }
             Act::Close if core.ui.menu.is_some() => core.ui.menu = None,
@@ -1383,6 +1394,10 @@ impl App {
                 NamedKey::Escape if !repeat => Act::Close,
                 NamedKey::F11 | NamedKey::Enter if !repeat => Act::FullScreen,
                 NamedKey::F1 if !repeat => Act::Keys,
+                // No keyboard has it, and tests/window.rs can't do this from
+                // outside.
+                #[cfg(debug_assertions)]
+                NamedKey::F24 => panic!("asked for by a key"),
                 _ => return None,
             },
             Pressed::Character(text) => match (text.to_lowercase().as_str(), command) {
@@ -1625,7 +1640,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Err(why) => {
-                self.trouble = Some(why);
+                self.trouble = Some(format!("It can't open a window: {why}"));
                 events.exit();
                 return;
             }

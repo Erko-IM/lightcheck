@@ -162,6 +162,10 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         if ui.button("Look for a newer version…").on_hover_text(hint).clicked() {
             ui.ctx().open_url(OpenUrl::new_tab(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases")));
         }
+        let hint = "Opens the page for it in your browser, and shows the log of crashes if there is one. Nothing is sent by itself.";
+        if ui.button("Report a problem…").on_hover_text(hint).clicked() {
+            acts.push(Act::Report);
+        }
     });
     if new != core.settings {
         acts.push(Act::Apply(Box::new(new)));
