@@ -3,7 +3,7 @@
 use crate::color::Named;
 use crate::convert::{Batch, Job, Work};
 use crate::folder;
-use crate::settings::Space;
+use crate::settings::{Order, Space};
 use crate::write::{Colors, Depth, KINDS, Keep, Loss, Plan};
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -154,7 +154,7 @@ fn parse(arguments: &[OsString]) -> Result<Work, String> {
     let mut all = Vec::new();
     for path in files {
         if path.is_dir() {
-            let inside = folder::inside(&path);
+            let inside = folder::inside(&path, Order::Name);
             all.extend(inside.map_err(|e| format!("{}: {e}", path.display()))?);
         } else {
             all.push(path);

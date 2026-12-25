@@ -1,13 +1,16 @@
 //! The other pictures in a picture's folder, in the order Explorer and
-//! Finder show them by name.
+//! Finder show them by name, or by when they were last written to.
 
 use crate::read;
-use std::cmp::Ordering;
+use crate::settings::Order;
+use std::cmp::{Ordering, Reverse};
+use std::fs::{self, DirEntry};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Every picture next to `path`, itself among them.
-pub fn around(path: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn around(path: &Path, order: Order) -> io::Result<Vec<PathBuf>> {
     let Some(folder) = path.parent().map(|p| {
         if p.as_os_str().is_empty() {
             Path::new(".")
@@ -17,12 +20,7 @@ pub fn around(path: &Path) -> io::Result<Vec<PathBuf>> {
     }) else {
         return Ok(vec![path.into()]);
     };
-    let mut all = inside(folder)?;
-    if !all.iter().any(|p| p.file_name() == path.file_name()) {
-        all.push(path.into());
-        sort(&mut all);
-    }
-    Ok(all)
+    listed(folder, Some(path), order)
 }
 
 /// A path with the name its file has on the disk. Finder gives the two parts of
@@ -40,19 +38,71 @@ pub fn as_stored(path: &Path) -> PathBuf {
 
 /// Every picture in a folder. One that can't be looked into isn't an empty
 /// one.
-pub fn inside(folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut all: Vec<PathBuf> = std::fs::read_dir(folder)?
+pub fn inside(folder: &Path, order: Order) -> io::Result<Vec<PathBuf>> {
+    listed(folder, None, order)
+}
+
+/// The same, and one that belongs to them whatever its name.
+fn listed(folder: &Path, also: Option<&Path>, order: Order) -> io::Result<Vec<PathBuf>> {
+    let found: Vec<DirEntry> = fs::read_dir(folder)?
         .flatten()
         .filter(|e| {
             // macOS leaves files that start so beside each on other disks.
             let hidden = e.file_name().to_string_lossy().starts_with('.');
             !hidden && e.file_type().is_ok_and(|kind| !kind.is_dir())
         })
-        .map(|e| e.path())
-        .filter(|p| read::known(p) || p.extension().is_none() && read::looks_known(p))
+        .filter(|e| {
+            let path = e.path();
+            read::known(&path) || path.extension().is_none() && read::looks_known(&path)
+        })
         .collect();
-    sort(&mut all);
-    Ok(all)
+    let mut all: Vec<(PathBuf, Option<SystemTime>)> = match order {
+        Order::Name => found.iter().map(|e| (e.path(), None)).collect(),
+        Order::Oldest | Order::Newest => with_times(&found),
+    };
+    if let Some(also) = also
+        && !all.iter().any(|(p, _)| p.file_name() == also.file_name())
+    {
+        let written = fs::metadata(also).and_then(|about| about.modified());
+        all.push((also.into(), written.ok()));
+    }
+    all.sort_by_cached_key(|(p, _)| {
+        Name::new(&p.file_name().unwrap_or_default().to_string_lossy())
+    });
+    // Those of one time stay in the order of their names.
+    match order {
+        Order::Name => {}
+        Order::Oldest => all.sort_by_key(|(_, written)| *written),
+        Order::Newest => all.sort_by_key(|(_, written)| Reverse(*written)),
+    }
+    Ok(all.into_iter().map(|(p, _)| p).collect())
+}
+
+/// When each was last written to. Only Windows says so while it lists a
+/// folder. Elsewhere it is one question a file, which a disk on the network
+/// answers after a moment each, and so several are asked at once.
+fn with_times(found: &[DirEntry]) -> Vec<(PathBuf, Option<SystemTime>)> {
+    const AT_ONCE: usize = 16;
+    let one = |e: &DirEntry| {
+        let path = e.path();
+        // Of a link, what counts is the picture it leads to.
+        let about = if e.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            fs::metadata(&path)
+        } else {
+            e.metadata()
+        };
+        (path, about.and_then(|about| about.modified()).ok())
+    };
+    std::thread::scope(|threads| {
+        let parts = found.chunks(found.len().div_ceil(AT_ONCE).max(64));
+        let parts: Vec<_> = parts
+            .map(|part| threads.spawn(move || part.iter().map(one).collect::<Vec<_>>()))
+            .collect();
+        let parts = parts.into_iter().map(|part| part.join());
+        parts
+            .flat_map(|part| part.expect("asking doesn't panic"))
+            .collect()
+    })
 }
 
 /// Why nothing in a folder can be listed, and where to change that.
@@ -70,10 +120,6 @@ pub fn closed(folder: &Path, why: &io::Error) -> String {
     } else {
         format!("The pictures in {name} can't be listed: {why}")
     }
-}
-
-fn sort(all: &mut [PathBuf]) {
-    all.sort_by_cached_key(|p| Name::new(&p.file_name().unwrap_or_default().to_string_lossy()));
 }
 
 /// A name in the parts it is compared by, so that IMG_10 comes after IMG_9.
@@ -179,14 +225,43 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            names(around(&folder.join("2.png")).unwrap()),
+            names(around(&folder.join("2.png"), Order::Name).unwrap()),
             ["1.jpg", "2.png", "10.TIF"]
         );
         assert_eq!(
-            names(around(&folder.join("odd")).unwrap()),
+            names(around(&folder.join("odd"), Order::Name).unwrap()),
             ["1.jpg", "2.png", "10.TIF", "odd"]
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn pictures_come_by_name_or_by_their_time() {
+        let folder = std::env::temp_dir().join(format!("lightcheck-order-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let day = |n: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(n * 86400);
+        // More than one thread is asked for, all of one time but for a few.
+        let many = (0..200).map(|i| (format!("IMG_{i}.jpg"), day(5)));
+        let few = [("b.png", 9), ("c.png", 2), ("odd", 7)].map(|(name, n)| (name.into(), day(n)));
+        let all: Vec<(String, SystemTime)> = many.chain(few).collect();
+        for (name, written) in &all {
+            let file = fs::File::create(folder.join(name)).unwrap();
+            file.set_modified(*written).unwrap();
+        }
+        let names = |order| -> Vec<String> {
+            let all = around(&folder.join("odd"), order).unwrap();
+            let name = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().into();
+            all.iter().map(name).collect()
+        };
+        let images: Vec<String> = (0..200).map(|i| format!("IMG_{i}.jpg")).collect();
+        let order = |before: &[&str], after: &[&str]| -> Vec<String> {
+            let [before, after] = [before, after].map(|some| some.iter().map(|s| s.to_string()));
+            before.chain(images.clone()).chain(after).collect()
+        };
+        assert_eq!(names(Order::Name), order(&["b.png", "c.png"], &["odd"]));
+        assert_eq!(names(Order::Oldest), order(&["c.png"], &["odd", "b.png"]));
+        assert_eq!(names(Order::Newest), order(&["b.png", "odd"], &["c.png"]));
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -205,7 +280,7 @@ mod tests {
         ] {
             std::fs::write(folder.join(name), bytes).unwrap();
         }
-        let found = inside(&folder).unwrap();
+        let found = inside(&folder, Order::Name).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         let names: Vec<_> = found.iter().filter_map(|p| p.file_name()).collect();
         assert_eq!(names, ["b.jpg", "IM000001", "IM000002"]);
@@ -214,7 +289,7 @@ mod tests {
     #[test]
     fn a_folder_that_is_shut_says_so_and_where_to_open_it() {
         let nowhere = std::env::temp_dir().join("lightcheck-nowhere");
-        let why = around(&nowhere.join("one.jpg")).unwrap_err();
+        let why = around(&nowhere.join("one.jpg"), Order::Name).unwrap_err();
         assert_eq!(why.kind(), io::ErrorKind::NotFound);
         assert!(closed(&nowhere, &why).contains("lightcheck-nowhere can't be listed"));
         let denied = io::Error::from(io::ErrorKind::PermissionDenied);

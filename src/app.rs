@@ -14,7 +14,7 @@ use crate::gpu::{self, Drawn, Gpu, Panels, Route, Wish};
 use crate::loader::{self, Key, Loaded, Loader};
 use crate::pattern;
 use crate::picture::Picture;
-use crate::settings::{Placed, Settings, Space, Wheel};
+use crate::settings::{Order, Placed, Settings, Space, Wheel};
 use crate::ui;
 use crate::view::{Frame, Place, View, Zoom};
 use crate::write::sheet::{Samples, Sheet};
@@ -41,7 +41,7 @@ pub enum Event {
     Open(Vec<PathBuf>),
     Found(Found),
     /// The pictures in a folder, listed for this one of them.
-    Listed(PathBuf, io::Result<Vec<PathBuf>>),
+    Listed(PathBuf, Order, io::Result<Vec<PathBuf>>),
     /// One more picture is converted, or none will be any more.
     Converted,
 }
@@ -297,6 +297,12 @@ impl Core {
             self.ui.say(why.clone());
         }
         self.go_to((self.index as isize + by).rem_euclid(count) as usize, 0);
+    }
+
+    /// The picture shown, if its folder is in another order than it should be.
+    fn out_of_order(&self, order: Order) -> Option<PathBuf> {
+        let other = self.whole && self.settings.order != order;
+        self.files.get(self.index).filter(|_| other).cloned()
     }
 
     /// Asks for picture `index` of the list, and its neighbours after it.
@@ -671,7 +677,7 @@ impl App {
         }
         // Mostly this takes no time, and the first picture is read while the
         // window opens. A slow disk isn't waited for.
-        let proxy = self.proxy.clone();
+        let (proxy, order) = (self.proxy.clone(), self.core.settings.order);
         let (send, found) = std::sync::mpsc::sync_channel(0);
         std::thread::spawn(move || {
             let mut found = Found {
@@ -684,7 +690,7 @@ impl App {
                     found.files.push(path);
                     continue;
                 }
-                match folder::inside(&path) {
+                match folder::inside(&path, order) {
                     Ok(files) => found.files.extend(files),
                     Err(why) => found.closed = Some(folder::closed(&path, &why)),
                 }
@@ -719,10 +725,10 @@ impl App {
     /// the network, takes its time.
     fn list(&mut self, path: PathBuf) {
         self.listing = true;
-        let proxy = self.proxy.clone();
+        let (proxy, order) = (self.proxy.clone(), self.core.settings.order);
         std::thread::spawn(move || {
-            let files = folder::around(&path);
-            let _ = proxy.send_event(Event::Listed(path, files));
+            let files = folder::around(&path, order);
+            let _ = proxy.send_event(Event::Listed(path, order, files));
         });
     }
 
@@ -926,6 +932,12 @@ impl App {
                 };
                 if shows_same != old {
                     self.adapt();
+                }
+                // One that is being listed already is once more after that.
+                if let Some(path) = self.core.out_of_order(old.order)
+                    && !self.listing
+                {
+                    self.list(path);
                 }
             }
             Act::Close if core.ui.menu.is_some() => core.ui.menu = None,
@@ -1430,12 +1442,13 @@ impl ApplicationHandler<Event> for App {
                 self.found(found);
                 self.redraw();
             }
-            Event::Listed(path, files) => {
+            Event::Listed(path, order, files) => {
                 self.listing = false;
                 let core = &mut self.core;
                 let current = core.files.get(core.index).cloned();
-                if current.as_ref() != Some(&path) {
-                    // One has gone on since, or thrown one away: once more.
+                if current.as_ref() != Some(&path) || order != core.settings.order {
+                    // One has gone on since, thrown one away or asked for
+                    // another order: once more.
                     if core.whole
                         && let Some(current) = current
                     {
@@ -1663,6 +1676,18 @@ fn same(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::picture::{About, Full, Level, Turn};
+
+    #[test]
+    fn a_folder_is_listed_again_for_another_order_and_a_selection_is_not() {
+        let mut core = Core::new(Settings::default(), || {});
+        let one = PathBuf::from("1.jpg");
+        (core.files, core.whole) = (vec![one.clone()], true);
+        assert_eq!(core.out_of_order(Order::Name), None);
+        core.settings.order = Order::Newest;
+        assert_eq!(core.out_of_order(Order::Name), Some(one));
+        core.whole = false;
+        assert_eq!(core.out_of_order(Order::Name), None);
+    }
 
     #[test]
     fn a_folder_is_converted_without_what_was_made_from_it() {

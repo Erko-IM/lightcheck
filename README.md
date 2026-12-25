@@ -48,6 +48,7 @@ On a Mac, macOS asks the first time you open a picture from Downloads, Desktop, 
 - "z", or the padlock among the buttons, keeps the zoom and the place for the pictures you go to next, to find the sharp one of a burst. It stays on until you switch it off or close lightcheck.
 - On a Mac's touchpad, pinching zooms, two fingers move a picture that is larger than the window, and a double tap with two fingers does what a double-click does. Two fingers move it under Wayland on Linux as well.
 - Down and space go on to the next picture like right does, up and backspace go back like left, and Home and End go to the first and last picture of the folder.
+- In the settings you can have a folder go by date, oldest or newest first, instead of by name. The date is the one Explorer and Finder show as modified, which for a photo straight out of a camera is when it was taken.
 - "f", Enter, F11 or the middle button is full screen. Esc goes back out of that, or out of whatever else is open, and with nothing open it closes lightcheck.
 - "r" turns the picture, "shift+r" the other way. That goes for looking at it and for converting, the file itself stays as it is.
 - "i" shows what the photo says about itself: camera, lens, exposure, place, and its colour space, plus the values under the pointer.

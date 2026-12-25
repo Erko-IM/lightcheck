@@ -3,7 +3,7 @@
 use super::{QUIET, facts};
 use crate::app::{Act, Core};
 use crate::color::Named;
-use crate::settings::{Background, Converter, Depth, Settings, Space, Wheel};
+use crate::settings::{Background, Converter, Depth, Order, Settings, Space, Wheel};
 use egui::{ComboBox, RichText, ScrollArea, Ui};
 
 pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
@@ -102,6 +102,17 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
                     ui.selectable_value(&mut new.untagged, named, named.name());
                 }
             });
+
+        pick(
+            ui,
+            "Order in a folder",
+            &mut new.order,
+            &[
+                (Order::Name, "By name"),
+                (Order::Oldest, "Oldest first"),
+                (Order::Newest, "Newest first"),
+            ],
+        );
 
         #[cfg(windows)]
         choose_as_default(ui);

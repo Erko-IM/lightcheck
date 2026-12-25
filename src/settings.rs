@@ -21,6 +21,8 @@ pub struct Settings {
     pub preview: Space,
     /// What a picture that doesn't say is taken to be in.
     pub untagged: Named,
+    /// Of the pictures in a folder.
+    pub order: Order,
     pub background: Background,
     pub wheel: Wheel,
     /// Buttons that go away when the pointer rests.
@@ -93,6 +95,16 @@ pub enum Wheel {
     Browse,
 }
 
+/// By their names, or by when their files were last written to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Order {
+    #[default]
+    Name,
+    Oldest,
+    Newest,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Placed {
     pub x: i32,
@@ -111,6 +123,7 @@ impl Default for Settings {
             dither: true,
             preview: Space::Named(Named::Srgb),
             untagged: Named::Srgb,
+            order: Order::Name,
             background: Background::Dark,
             wheel: Wheel::Zoom,
             fade: true,
