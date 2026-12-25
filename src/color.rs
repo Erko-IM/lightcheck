@@ -152,6 +152,14 @@ fn set_colorants(profile: &mut ColorProfile, m: Matrix) {
     ) = (column(0), column(1), column(2));
 }
 
+/// The profile of a screen of which no more is known than its primaries and
+/// white, as xy.
+fn of_primaries(xy: [[f64; 2]; 4]) -> Option<ColorProfile> {
+    let mut profile = Named::Srgb.profile();
+    set_colorants(&mut profile, adapted(xy)?);
+    Some(profile)
+}
+
 fn set_curve(profile: &mut ColorProfile, curve: ToneReprCurve) {
     profile.red_trc = Some(curve.clone());
     profile.green_trc = Some(curve.clone());
@@ -453,6 +461,11 @@ impl Source {
             to_xyz: adapted(xy)?,
             ..Source::linear(Named::Srgb)
         })
+    }
+
+    /// The space of a `Screen::of` the same.
+    pub fn of(xy: [[f64; 2]; 4]) -> Option<Source> {
+        Source::from_profile(of_primaries(xy)?, "its own primaries".into())
     }
 
     /// XYZ as it is, in which the white given as xy is to look white.
@@ -819,9 +832,7 @@ impl Screen {
 
     /// One of which no more is known than its primaries and white, as xy.
     pub fn of(xy: [[f64; 2]; 4]) -> Option<Screen> {
-        let mut profile = Named::Srgb.profile();
-        set_colorants(&mut profile, adapted(xy)?);
-        Screen::from_profile(&profile)
+        Screen::from_profile(&of_primaries(xy)?)
     }
 
     /// Whether a picture's values, of so many levels, are this screen's own

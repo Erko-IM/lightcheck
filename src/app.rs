@@ -628,8 +628,10 @@ impl Core {
             (Space::File(path), _) => std::fs::read(path)
                 .ok()
                 .and_then(|icc| Source::from_icc(&icc)),
-            (Space::Automatic, Some(icc)) => Source::from_icc(icc),
-            (Space::Automatic, None) => None,
+            (Space::Automatic, icc) => {
+                let said = self.display.own().and_then(Source::of);
+                said.or_else(|| Source::from_icc(icc.as_ref()?))
+            }
         };
         // Only a space of matrix and curves has values to start from.
         let own = own.filter(|own| matches!(own.kind, Kind::Curves(_)));
@@ -2509,6 +2511,37 @@ mod tests {
         // the new one is there.
         assert_eq!(read([80, 60], Some([320, 240])), None);
         assert_eq!(read([320, 240], None), Some(8.0));
+    }
+
+    /// Or steps would come out wider than the screen's.
+    #[test]
+    fn the_test_for_10_bits_is_in_the_screens_own_colours() {
+        let srgb = Arc::new(Named::Srgb.profile().encode().unwrap());
+        let p3 = Arc::new(Named::DisplayP3.profile().encode().unwrap());
+        let white = [0.3135, 0.3291];
+        let wide = [[0.6797, 0.3154], [0.2100, 0.7100], [0.1523, 0.0498], white];
+        for (profile, primaries) in [
+            (None, None),
+            (None, Some(wide)),
+            // What Windows has for a screen without one.
+            (Some(srgb), Some(wide)),
+            (Some(p3), Some(wide)),
+        ] {
+            let mut core = Core::new(Settings::default(), || {});
+            core.display = Display {
+                title: profile.as_ref().and_then(|icc| crate::color::title(icc)),
+                profile,
+                primaries,
+                ..Display::default()
+            };
+            let (picture, _) = core.make_pattern(core.frame([640, 480], 1.0));
+            let route = gpu::route(&core.wish(), |_, _| false);
+            let (look, _) = gpu::look(&core.wish(), &route, false, false);
+            let draw::Output::Screen(screen) = look.output else {
+                panic!("the colours are matched here");
+            };
+            assert!(screen.has(&picture.source, 1024), "{:?}", core.display);
+        }
     }
 
     #[test]
