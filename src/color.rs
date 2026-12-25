@@ -574,12 +574,17 @@ impl Source {
         matches!(&self.kind, Kind::Curves([curve, ..]) if curve.at(1.0) > 1.01)
     }
 
-    /// Whether it is ProPhoto RGB, or light in its primaries, whatever the
-    /// file calls it.
-    pub fn is_prophoto(&self) -> bool {
-        let (own, wide) = (self.to_xyz.as_flattened(), prophoto());
-        let mut pairs = own.iter().zip(wide.as_flattened());
+    /// Whether it has a space's primaries, whatever the file calls it.
+    pub fn has_primaries_of(&self, space: Named) -> bool {
+        let (own, space) = (self.to_xyz.as_flattened(), colorants(&space.profile()));
+        let mut pairs = own.iter().zip(space.as_flattened());
         matches!(self.kind, Kind::Curves(_)) && pairs.all(|(a, b)| (a - b).abs() < 2e-3)
+    }
+
+    /// Whether it is light as high dynamic range files have it.
+    pub fn is_scrgb(&self) -> bool {
+        matches!(&self.kind, Kind::Curves(curves) if curves.iter().all(Curve::is_straight))
+            && self.has_primaries_of(Named::Srgb)
     }
 
     /// A profile that says what space this is, for RGB: the file's own, or

@@ -38,6 +38,15 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         if !some.is_empty() {
             ui.label(RichText::new(some).color(QUIET));
         }
+        let count = core.jobs().len();
+        let made = core.files.len().saturating_sub(count);
+        if core.ui.all && made > 0 {
+            let text = match made {
+                1 => "1 that lightcheck just made from another is left out.".into(),
+                _ => format!("{made} that lightcheck just made from others are left out."),
+            };
+            ui.label(RichText::new(text).color(QUIET));
+        }
         plan(ui, &mut new.convert, core);
 
         ui.label("Save");
@@ -67,10 +76,10 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
             Some(batch) if !batch.over() => running(ui, batch, acts),
             over => {
                 let ready = core.shown.is_some() || core.ui.all;
-                let text = if core.ui.all {
-                    format!("Convert {} pictures", core.files.len())
-                } else {
-                    "Convert".into()
+                let text = match count {
+                    _ if !core.ui.all => "Convert".into(),
+                    1 => "Convert 1 picture".into(),
+                    _ => format!("Convert {count} pictures"),
                 };
                 let button = egui::Button::new(RichText::new(text).size(15.0));
                 let wide = vec2(ui.available_width(), 34.0);
@@ -235,7 +244,7 @@ fn result(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {
     ui.add_space(6.0);
     match &done.made[..] {
         [] => {}
-        [one] => {
+        [(_, one)] => {
             let size = std::fs::metadata(one)
                 .map_or(String::new(), |m| format!(", {}", State::size(m.len())));
             ui.label(format!(
@@ -247,7 +256,18 @@ fn result(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {
             ui.label(format!("{} saved", many.len()));
         }
     }
-    if let Some(last) = done.made.last()
+    if let (left @ 1.., Some(kind)) = (done.left, find(&batch.plan().format)) {
+        let format = kind.name;
+        ui.label(match left {
+            1 => format!("1 is in {format} format already and left as it is"),
+            _ => format!("{left} are in {format} format already and left as they are"),
+        });
+        if kind.loses(batch.plan()) {
+            let text = "To have one compressed again, pick \"This picture\".";
+            ui.label(RichText::new(text).color(QUIET));
+        }
+    }
+    if let Some((_, last)) = done.made.last()
         && ui.button(format!("Show in {}", files::MANAGER)).clicked()
     {
         acts.push(Act::Reveal(last.clone()));

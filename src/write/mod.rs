@@ -24,7 +24,7 @@ mod webp;
 mod tga;
 
 use crate::color::Named;
-use crate::convert::Job;
+use crate::convert::{Job, Work};
 use crate::picture::{Full, Picture};
 use crate::read::{self, Ask, Input};
 use crate::settings::Space;
@@ -411,6 +411,15 @@ impl Default for Plan {
 }
 
 impl Kind {
+    /// Whether a file read as this format is of this kind.
+    fn reads(&self, format: &str) -> bool {
+        match self.id {
+            "psd" => format.starts_with("PSD") || format.starts_with("PSB"),
+            "ppm" => matches!(format, "PPM" | "PGM"),
+            _ => format == self.name,
+        }
+    }
+
     /// Whether a file written so has other values than went in.
     pub fn loses(&self, plan: &Plan) -> bool {
         match self.loss {
@@ -421,26 +430,43 @@ impl Kind {
     }
 }
 
-/// Writes a picture as another file, next to it or in `folder`, and says
-/// where, and what was left out. No file is ever written over, and one that
-/// doesn't read back as it should isn't kept.
+/// What a new file made of this one is called, before the dot.
+pub fn stem(from: &Path) -> String {
+    // What follows the last dot can be a part of the name itself, as in those
+    // that scanners number.
+    let stem = if read::known(from) {
+        from.file_stem()
+    } else {
+        from.file_name()
+    };
+    stem.unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Writes a picture as another file called `name`, next to it or in the folder
+/// for all, and says where, and what was left out. No file is ever written
+/// over, and one that doesn't read back as it should isn't kept. `None` for
+/// one that is left as it is.
 pub fn convert(
     job: &Job,
-    folder: Option<&Path>,
-    plan: &Plan,
-    untagged: Named,
+    name: &str,
+    work: &Work,
     stop: &AtomicBool,
-) -> Result<(PathBuf, Option<String>), String> {
+) -> Result<Option<(PathBuf, Option<String>)>, String> {
+    let plan = &work.plan;
     let kind = find(&plan.format).ok_or_else(|| format!("no format is called {}", plan.format))?;
     let from = &job.from;
     let ask = Ask {
         page: job.page,
-        untagged,
+        untagged: work.untagged,
         stop,
     };
     let picture = Input::open(from, stop)
         .and_then(|input| input.read(&ask))
         .map_err(|e| e.to_string())?;
+    if work.spares && kind.reads(picture.format) && sheet::stays(&picture, plan, kind, job.quarters)
+    {
+        return Ok(None);
+    }
     if kind.moves && picture.cut {
         return Err("it moves for longer than fits in memory".into());
     }
@@ -458,23 +484,16 @@ pub fn convert(
     }
     let bytes = Arc::new(bytes);
     check(&bytes, &sheet, kind, plan, &ask)?;
-    let folder = folder.or(from.parent()).unwrap_or(Path::new("."));
+    let folder = work.folder.as_deref().or(from.parent());
+    let folder = folder.unwrap_or(Path::new("."));
     let folder = if folder.as_os_str().is_empty() {
         Path::new(".")
     } else {
         folder
     };
-    // What follows the last dot can be a part of the name itself, as in those
-    // that scanners number.
-    let stem = if read::known(from) {
-        from.file_stem()
-    } else {
-        from.file_name()
-    };
-    let stem = stem.unwrap_or_default().to_string_lossy();
     let path =
-        keep(folder, &stem, kind.end, &bytes).map_err(|e| format!("{}: {e}", folder.display()))?;
-    Ok((path, left_out))
+        keep(folder, name, kind.end, &bytes).map_err(|e| format!("{}: {e}", folder.display()))?;
+    Ok(Some((path, left_out)))
 }
 
 /// What of a file doesn't go into the new one, where that isn't all of it.
@@ -654,6 +673,47 @@ mod tests {
     }
 
     #[test]
+    fn what_is_written_is_of_its_kind_and_would_stay_so() {
+        let stop = AtomicBool::new(false);
+        let written = |kind: &Kind, plan: &Plan| {
+            let depth = plan.depth.unwrap_or(kind.depths[0]);
+            let sheet = if depth == Depth::Float {
+                let mut sheet = Sheet::of([16, 16], 3, sheet::Samples::Float(vec![0.5; 768]));
+                sheet.icc = Named::Srgb.profile().encode().ok();
+                sheet
+            } else {
+                trial::sheet([16, 16], 3, depth.bits(), |i| i * 7)
+            };
+            let input = Input {
+                bytes: Arc::new((kind.encode)(&sheet, plan, &stop).unwrap()),
+                end: kind.end.into(),
+            };
+            let ask = Ask {
+                page: 0,
+                untagged: Named::Srgb,
+                stop: &stop,
+            };
+            input.read_here(&ask).unwrap()
+        };
+        for kind in KINDS {
+            for depth in kind.depths.iter().copied().map(Some).chain([None]) {
+                for keep in [Keep::Everything, Keep::Nothing] {
+                    let plan = Plan {
+                        depth,
+                        keep,
+                        ..Plan::new(kind.id)
+                    };
+                    let picture = written(kind, &plan);
+                    assert!(kind.reads(picture.format), "{}", picture.format);
+                    assert!(sheet::stays(&picture, &plan, kind, 0), "{plan:?}");
+                    let others = KINDS.iter().filter(|other| other.reads(picture.format));
+                    assert_eq!(others.count(), 1, "{}", kind.name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_space_picked_for_few_bits_reads_back_as_it_went_in() {
         let folder = std::env::temp_dir().join(format!("lightcheck-wide-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
@@ -673,9 +733,16 @@ mod tests {
             depth: Some(Depth::Eight),
             ..Plan::new("png")
         };
-        let made = convert(&job, None, &plan, Named::Srgb, &stop);
+        let work = Work {
+            jobs: Vec::new(),
+            plan,
+            folder: None,
+            untagged: Named::Srgb,
+            spares: false,
+        };
+        let made = convert(&job, "wide", &work, &stop);
         fs::remove_dir_all(&folder).unwrap();
-        made.unwrap();
+        assert!(made.unwrap().is_some());
     }
 
     #[test]

@@ -90,6 +90,26 @@ pub fn read(exif: &[u8]) -> (Facts, Turn) {
     (facts, turn)
 }
 
+/// Whether it has anything about where the photo was taken, or can't be made
+/// out. Many cameras have a part for that with nothing but its version in it.
+pub fn has_place(exif: &[u8]) -> bool {
+    const VERSION: u16 = 0;
+    Tags::new(exif).is_none_or(|(tags, first)| {
+        let gps = tags.directory(first).inner(GPS);
+        gps.is_some_and(|gps| gps.entries.iter().any(|e| e.tag != VERSION))
+    })
+}
+
+/// Whether it tells nothing of the photo itself, only which way up it goes and
+/// how large it comes out on paper, which every TIFF has to say.
+pub fn tells_nothing(exif: &[u8]) -> bool {
+    let plain = |e: &Entry| matches!(e.tag, ORIENTATION | 0x011a | 0x011b | 0x0128);
+    Tags::new(exif).is_some_and(|(tags, first)| {
+        // A second one is a small copy of the photo.
+        matches!(&tags.directories(first)[..], [one] if !one.cut && one.entries.iter().all(plain))
+    })
+}
+
 /// The space a photo that has no profile says it is in. The standard has a
 /// number for sRGB only. Cameras tell of Adobe RGB by the name of a rule for
 /// their files, and some by a number of their own.
@@ -460,6 +480,14 @@ mod tests {
         );
         assert_eq!(tags.whole(&entries[1], 0), Some(77));
         assert_eq!(tags.u32(first + 2 + 24), Some(0));
+    }
+
+    #[test]
+    fn a_size_on_paper_tells_nothing_of_a_photo() {
+        let dots = of_dots([300.0; 2]).unwrap();
+        assert!(tells_nothing(&dots));
+        assert!(!tells_nothing(&sample()));
+        assert!(!tells_nothing(&dots[..20]), "it could be anything");
     }
 
     #[test]

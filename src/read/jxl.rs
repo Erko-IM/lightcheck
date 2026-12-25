@@ -141,6 +141,7 @@ impl File<'_> {
         let about = About {
             format: "JPEG XL",
             bits: shape.bits,
+            said_bits: shape.said_bits,
             float: shape.float,
             turn: Turn::from_exif(self.info.orientation as u32),
             stays,
@@ -298,6 +299,7 @@ struct Shape {
     colors: usize,
     alpha: Alpha,
     bits: u32,
+    said_bits: Option<u32>,
     float: bool,
     way: Way,
 }
@@ -340,6 +342,7 @@ impl Shape {
                 colors: 3,
                 alpha,
                 bits,
+                said_bits: None,
                 float,
                 way: Way::Light(Source {
                     name: own.name,
@@ -349,6 +352,7 @@ impl Shape {
             });
         }
         let whole = !float && bits <= 16 && colors < 4;
+        let said = bits;
         let bits = match bits {
             // Fewer are spread over all 8.
             ..=8 => 8,
@@ -368,6 +372,7 @@ impl Shape {
             colors,
             alpha,
             bits,
+            said_bits: (said > 8 && said != bits).then_some(said),
             float,
             way,
         })

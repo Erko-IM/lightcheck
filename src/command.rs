@@ -176,6 +176,7 @@ fn parse(arguments: &[OsString]) -> Result<Work, String> {
         plan,
         folder,
         untagged: Named::Srgb,
+        spares: false,
     })
 }
 
@@ -212,7 +213,7 @@ pub fn convert(arguments: &[OsString]) -> ExitCode {
         }
         let over = batch.over();
         let done = batch.done();
-        for path in &done.made[made..] {
+        for (_, path) in &done.made[made..] {
             say(stdout(), path.display());
         }
         for (path, why) in done.part[part..].iter().chain(&done.failed[failed..]) {

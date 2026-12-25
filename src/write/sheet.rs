@@ -2,8 +2,8 @@
 //! and depth. What doesn't have to change goes over untouched, value for
 //! value.
 
-use super::{Colors, Depth, Kind, Plan};
-use crate::color::{self, Named, Said, Source, Target};
+use super::{Colors, Depth, Keep, Kind, Plan};
+use crate::color::{self, Named, Said, Screen, Source, Target};
 use crate::exif;
 use crate::picture::{Alpha, Coded, Full, Picture, Sample, Turn};
 use crate::settings::Space;
@@ -386,9 +386,53 @@ fn instead(picture: &Picture, kind: &Kind, depth: Depth) -> Option<Named> {
     };
     let wide = match space {
         Some(space) => space == Named::ProPhoto,
-        None => said(picture).is_prophoto(),
+        None => said(picture).has_primaries_of(Named::ProPhoto),
     };
     if wide && !deep { Some(room) } else { space }
+}
+
+/// Whether a picture that is of this kind of file already would stay as large,
+/// as deep, in the same colours and with the same details. That it would be
+/// stored upright, and be compressed once more, is no reason to do it, nor is
+/// it that a new file wouldn't have the others in this one.
+pub fn stays(picture: &Picture, plan: &Plan, kind: &Kind, quarters: u8) -> bool {
+    let source = &said(picture);
+    let depth = depth_for(picture, plan, kind);
+    // Bits that are picked are compared with those the file says it has.
+    let bits = picked(plan, kind).and(picture.said_bits);
+    let bits = bits.unwrap_or(picture.bits);
+    let deep_as_it_is = depth == best_depth(bits, picture.float, kind.depths)
+        && depth.bits() >= bits
+        && (depth == Depth::Float) == picture.float;
+    let is = |space: Named| Screen::named(space).has(source, 256);
+    let colors = match (kind.colors, &plan.space) {
+        (Colors::Light, _) => source.is_scrgb(),
+        (Colors::Srgb, _) => is(Named::Srgb),
+        (_, Space::Automatic) => instead(picture, kind, depth).is_none_or(is),
+        (_, Space::Named(space)) => is(*space),
+        (_, Space::File(path)) => std::fs::read(path).is_ok_and(|icc| {
+            matches!(&source.said, Said::Icc(own) if **own == icc)
+                || Screen::from_icc(&icc).is_some_and(|screen| screen.has(source, 256))
+        }),
+    };
+    let (exif, xmp) = (picture.exif.as_deref(), picture.xmp.as_deref());
+    let details = match plan.keep {
+        _ if !kind.details => true,
+        Keep::Everything => true,
+        Keep::AllButPlace => {
+            let same = |xmp| {
+                xmp::for_upright(xmp, false)
+                    .is_some_and(|new| Some(new) == xmp::for_upright(xmp, true))
+            };
+            !exif.is_some_and(exif::has_place) && xmp.is_none_or(same)
+        }
+        Keep::Nothing => exif.is_none_or(exif::tells_nothing) && xmp.is_none(),
+    };
+    quarters.is_multiple_of(4)
+        && fitted(picture.size, plan.longest) == picture.size
+        && deep_as_it_is
+        && colors
+        && details
 }
 
 /// The file's own values, only made more or fewer bits.
@@ -721,8 +765,9 @@ mod tests {
     use super::*;
     use crate::color::Kind;
     use crate::color::Table;
+    use crate::exif::{Block, Value};
     use crate::picture::{About, Level};
-    use crate::write::{Keep, find};
+    use crate::write::find;
 
     fn picture(
         size: [usize; 2],
@@ -954,6 +999,61 @@ mod tests {
             let few = light(Source::linear(Named::ProPhoto), 12);
             assert!(want.starts_with(&own_space(&few, &plan, kind)));
         }
+    }
+
+    #[test]
+    fn a_picture_stays_unless_something_about_it_would_change() {
+        let gps = |tags: &[u16]| {
+            let tags = tags.iter().map(|&tag| (tag, Value::text("1")));
+            Block(vec![(0x8825, Value::Block(Block(tags.collect())))]).file()
+        };
+        let photo = |space, exif: Option<Vec<u8>>| {
+            let mut photo = picture([300, 20], 8, space, |x, _| [x as u16; 3]);
+            let icc = Source::named(space).rgb_icc().unwrap();
+            photo.source = Source::from_icc(&icc).unwrap();
+            photo.turn = Turn::from_exif(6);
+            photo.exif = exif;
+            photo
+        };
+        let srgb = photo(Named::Srgb, None);
+        let png = || Plan::new("png");
+        let stay =
+            |picture: &Picture, plan: &Plan| stays(picture, plan, find(&plan.format).unwrap(), 0);
+        let longest = |longest| Plan {
+            longest: Some(longest),
+            ..png()
+        };
+        let depth = |depth| Plan {
+            depth: Some(depth),
+            ..png()
+        };
+        let keep = |keep| Plan { keep, ..png() };
+        assert!(stay(&srgb, &png()));
+        assert!(!stays(&srgb, &png(), find("png").unwrap(), 1));
+        assert!(stay(&srgb, &longest(300)) && !stay(&srgb, &longest(299)));
+        assert!(stay(&srgb, &depth(Depth::Eight)) && !stay(&srgb, &depth(Depth::Sixteen)));
+        assert!(stay(&srgb, &plan(Space::Named(Named::Srgb))));
+        assert!(!stay(&srgb, &plan(Space::Named(Named::DisplayP3))));
+        assert!(stay(&srgb, &keep(Keep::Nothing)));
+        assert!(
+            !stay(&photo(Named::ProPhoto, None), &png()),
+            "8 bits are too few"
+        );
+
+        let printed = photo(Named::Srgb, exif::of_dots([300.0; 2]));
+        assert!(stay(&printed, &keep(Keep::Nothing)));
+
+        // Light, for a file that says more of its space than that.
+        let mut light = light(Source::linear(Named::Srgb), 16);
+        light.source.said = photo(Named::AdobeRgb, None).source.said;
+        assert!(stay(&light, &plan(Space::Named(Named::AdobeRgb))));
+        assert!(!stay(&light, &plan(Space::Named(Named::Srgb))));
+
+        let camera = photo(Named::AdobeRgb, Some(gps(&[0])));
+        assert!(stay(&camera, &keep(Keep::AllButPlace)));
+        assert!(!stay(&camera, &keep(Keep::Nothing)));
+        let placed = photo(Named::AdobeRgb, Some(gps(&[0, 1])));
+        assert!(stay(&placed, &png()) && !stay(&placed, &keep(Keep::AllButPlace)));
     }
 
     #[test]

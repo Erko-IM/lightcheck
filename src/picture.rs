@@ -32,6 +32,8 @@ pub struct Picture {
     pub source: Source,
     /// Of each sample as it is held: `Coded` has them in the low end.
     pub bits: u32,
+    /// How many the file says it has, if they are held in more.
+    pub said_bits: Option<u32>,
     pub float: bool,
     pub format: &'static str,
     pub facts: Facts,
@@ -65,6 +67,7 @@ pub struct Picture {
 pub struct About {
     pub format: &'static str,
     pub bits: u32,
+    pub said_bits: Option<u32>,
     pub float: bool,
     pub turn: Turn,
     pub facts: Facts,
@@ -237,6 +240,7 @@ impl Picture {
             turn: about.turn,
             source,
             bits: about.bits,
+            said_bits: about.said_bits,
             float: about.float,
             format: about.format,
             facts: about.facts,

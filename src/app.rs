@@ -19,7 +19,7 @@ use crate::ui;
 use crate::view::{Frame, Place, View, Zoom};
 use crate::write::sheet::{Samples, Sheet};
 use crate::write::{self, Depth, Plan};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -182,6 +182,8 @@ pub struct Core {
     pub view: View,
     /// Turned by hand, for as long as the app runs.
     quarters: HashMap<PathBuf, u8>,
+    /// The files made here, and what each was made from.
+    made: HashMap<PathBuf, PathBuf>,
     pub preview: bool,
     pub warn: bool,
     pub full_screen: bool,
@@ -216,6 +218,7 @@ impl Core {
             failed: None,
             view: View::default(),
             quarters: HashMap::new(),
+            made: HashMap::new(),
             preview: false,
             warn: false,
             full_screen: false,
@@ -475,7 +478,19 @@ impl Core {
         }
     }
 
-    /// What there is to convert: the picture shown, or all in the list.
+    /// Keeps in mind what came of a batch, once it is over.
+    pub fn remember(&mut self) {
+        if let Some(batch) = self.batch.as_ref().filter(|batch| batch.over()) {
+            for (from, to) in batch.done().made {
+                // Whatever others were made of under this name is gone.
+                self.made.retain(|_, source| *source != to);
+                self.made.insert(to, from);
+            }
+        }
+    }
+
+    /// What there is to convert: the picture shown, or all in the list but
+    /// those made here from others in it.
     pub fn jobs(&self) -> Vec<Job> {
         let job = |path: &PathBuf, page: usize| Job {
             from: path.clone(),
@@ -483,7 +498,19 @@ impl Core {
             quarters: self.quarters.get(path).copied().unwrap_or(0),
         };
         if self.ui.all {
-            return self.files.iter().map(|path| job(path, 0)).collect();
+            let here: HashSet<&PathBuf> = if self.made.is_empty() {
+                HashSet::new()
+            } else {
+                self.files.iter().collect()
+            };
+            let own =
+                |path: &&PathBuf| !self.made.get(*path).is_some_and(|from| here.contains(from));
+            return self
+                .files
+                .iter()
+                .filter(own)
+                .map(|path| job(path, 0))
+                .collect();
         }
         self.shown
             .iter()
@@ -823,12 +850,14 @@ impl App {
             }
             Act::Convert => core.ui.toggle(ui::Side::Convert),
             Act::StartConverting => {
+                core.remember();
                 let settings = &core.settings;
                 let work = Work {
                     jobs: core.jobs(),
                     plan: settings.convert.clone(),
                     folder: settings.convert_to.clone(),
                     untagged: settings.untagged,
+                    spares: core.ui.all,
                 };
                 let proxy = self.proxy.clone();
                 self.leaving = false;
@@ -1413,6 +1442,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::Converted => {
+                self.core.remember();
                 let core = &self.core;
                 // Those next to the originals are now in the folder too.
                 if core.whole
@@ -1613,6 +1643,55 @@ fn same(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::picture::{About, Full, Level};
+
+    #[test]
+    fn a_folder_is_converted_without_what_was_made_from_it() {
+        let mut core = Core::new(Settings::default(), || {});
+        core.ui.all = true;
+        core.files = ["1.cr2", "1.jpg", "2.cr2"].map(PathBuf::from).to_vec();
+        core.made.insert("1.jpg".into(), "1.cr2".into());
+        let jobs =
+            |core: &Core| -> Vec<PathBuf> { core.jobs().into_iter().map(|job| job.from).collect() };
+        assert_eq!(jobs(&core), ["1.cr2", "2.cr2"].map(PathBuf::from));
+        // On its own, as in a folder of new files, it is as good as any other.
+        core.files.remove(0);
+        assert_eq!(jobs(&core), ["1.jpg", "2.cr2"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn a_picture_converted_there_and_back_is_still_one_to_convert() {
+        let folder = std::env::temp_dir().join(format!("lightcheck-back-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let files = ["1.png", "1.bmp"].map(|name| folder.join(name));
+        let sheet = write::trial::sheet([8, 8], 3, 8, |i| i);
+        let encode = write::find("png").unwrap().encode;
+        let png = encode(&sheet, &Plan::new("png"), &AtomicBool::new(false));
+        std::fs::write(&files[0], png.unwrap()).unwrap();
+        let mut core = Core::new(Settings::default(), || {});
+        core.ui.all = true;
+        for (from, format) in [(&files[0], "bmp"), (&files[1], "png")] {
+            core.files = vec![from.clone()];
+            let work = Work {
+                jobs: core.jobs(),
+                plan: Plan::new(format),
+                folder: None,
+                untagged: Named::Srgb,
+                spares: true,
+            };
+            let batch = Batch::start(work, || {});
+            while !batch.over() {
+                std::thread::yield_now();
+            }
+            assert_eq!(batch.done().made.len(), 1, "{:?}", batch.done().failed);
+            core.batch = Some(batch);
+            core.remember();
+            std::fs::remove_file(from).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        core.files = files.to_vec();
+        let jobs: Vec<PathBuf> = core.jobs().into_iter().map(|job| job.from).collect();
+        assert_eq!(jobs, files[1..]);
+    }
 
     #[test]
     fn what_is_read_anew_stays_where_it_was() {
