@@ -25,20 +25,19 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
             );
         }
         let ours = core.route.is_none_or(|route| !route.system);
-        if new.screen == Space::Automatic && ours && core.display.unknown() {
-            let nearest = core.display.nearest();
-            let more = match nearest {
-                None => "If it shows more colours than that, pick what it is above.".into(),
-                Some(Named::Srgb) => "The screen says that is about what it shows.".into(),
-                Some(space) => format!("The screen says it shows about {}. Pick that, unless it is switched to a mode for sRGB.", space.name()),
+        let unknown = new.screen == Space::Automatic && ours && core.display.unknown();
+        let own = unknown && core.display.own().is_some();
+        if own {
+            ui.label("The system gives no profile for this screen, so the colours are matched to what the screen says it shows. If you have switched it to a mode for sRGB, pick sRGB above.");
+        } else if unknown {
+            let more = if core.display.nearest().is_none() {
+                "If it shows more colours than that, pick what it is above."
+            } else {
+                "The screen says that is about what it shows."
             };
             ui.label(format!("The system gives no profile for this screen, so it is taken for sRGB. {more}"));
-            if let Some(space) = nearest.filter(|space| *space != Named::Srgb)
-                && ui.button(format!("Take it for {}", space.name())).clicked()
-            {
-                new.screen = Space::Named(space);
-            }
-        } else if let Some(covers) = core.covers {
+        }
+        if let Some(covers) = core.covers.filter(|_| own || !unknown) {
             let part = |(space, part): (Named, f64)| format!("{:.0}% of {}", part * 100.0, space.name());
             let [a, b, c] = covers.map(part);
             ui.label(RichText::new(format!("Shows {a}, {b} and {c}.")).color(QUIET));

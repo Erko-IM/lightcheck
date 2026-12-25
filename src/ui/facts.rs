@@ -194,7 +194,12 @@ pub fn screen(core: &Core) -> String {
         return format!("{name}{hdr}, 16 bits, colours matched by {system}");
     }
     let profile = match &core.settings.screen {
-        Space::Automatic if display.unknown() => "sRGB, as it has no profile".into(),
+        Space::Automatic if display.unknown() => {
+            match display.nearest().filter(|_| display.own().is_some()) {
+                Some(space) => format!("what it says it shows, about {}", space.name()),
+                None => "sRGB, as it has no profile".into(),
+            }
+        }
         Space::Automatic => match &display.title {
             Some(title) => format!("its profile, {title}"),
             None => "its profile".into(),

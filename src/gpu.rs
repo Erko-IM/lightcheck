@@ -617,11 +617,16 @@ fn offers(
 pub fn look(wish: &Wish, route: &Route, preview: bool, warn: bool) -> (Look, Option<String>) {
     let (settings, mut problem) = (wish.settings, None);
     let display = wish.display;
-    let of_system = || match (&display.profile, display.primaries) {
-        (Some(icc), _) => Screen::from_icc(icc),
-        // Colours that nobody else matches aren't matched to what the screen
-        // says either, as it may be switched to show others.
-        (None, primaries) => primaries.filter(|_| route.system).and_then(Screen::of),
+    let of_system = || {
+        // A system that matches the colours goes by all that a screen without a
+        // profile says of itself.
+        let said = if route.system && display.profile.is_none() {
+            display.primaries
+        } else {
+            display.own()
+        };
+        said.and_then(Screen::of)
+            .or_else(|| Screen::from_icc(display.profile.as_ref()?))
     };
     let own = match &settings.screen {
         // The system matches them to what it knows of the screen, whatever is
@@ -688,6 +693,7 @@ pub fn look(wish: &Wish, route: &Route, preview: bool, warn: bool) -> (Look, Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::{apply, inverse, title};
 
     fn wide(format: TextureFormat, space: SurfaceColorSpace) -> bool {
         match format {
@@ -727,20 +733,56 @@ mod tests {
     }
 
     #[test]
-    fn a_screen_is_not_taken_at_its_word_where_the_colours_are_matched_here() {
-        let settings = Settings::default();
-        let display = Display {
-            primaries: Some(Named::AdobeRgb.primaries()),
-            ..Display::default()
+    fn a_wide_screen_without_a_profile_gets_the_colours_it_says_it_shows() {
+        let screen = |primaries, profile: Option<Named>, picked| {
+            let settings = Settings {
+                screen: picked,
+                ..Settings::default()
+            };
+            let icc = profile.map(|space| Arc::new(space.profile().encode().unwrap()));
+            let display = Display {
+                title: icc.as_ref().and_then(|icc| title(icc)),
+                profile: icc,
+                primaries: Some(primaries),
+                ..Display::default()
+            };
+            let wish = Wish {
+                settings: &settings,
+                display: &display,
+                full_screen: false,
+            };
+            let (look, _) = look(&wish, &route(&wish, plain), false, false);
+            let Output::Screen(screen) = look.output else {
+                panic!("the colours are matched here");
+            };
+            // The reddest red of Display P3, and a grey.
+            let reach = Screen::named(Named::DisplayP3);
+            let light = |rgb| apply(&inverse(reach.from_xyz).unwrap(), rgb);
+            [[1.0, 0.0, 0.0], [0.5; 3]]
+                .map(|rgb| screen.encode(light(rgb)).map(|v| (v * 255.0).round() as u8))
         };
-        let wish = Wish {
-            settings: &settings,
-            display: &display,
-            full_screen: false,
-        };
-        let (look, _) = look(&wish, &route(&wish, plain), false, false);
-        let covers = look.gamut.map(|gamut| gamut.covers(Named::AdobeRgb));
-        assert!(covers.is_some_and(|part| part < 0.8));
+        let p3 = Named::DisplayP3.primaries();
+        let matched = [[255, 0, 0], [188; 3]];
+        let automatic = || Space::Automatic;
+        assert_eq!(screen(p3, None, automatic()), matched);
+        // Windows' profile for a screen it knows nothing of.
+        assert_eq!(screen(p3, Some(Named::Srgb), automatic()), matched);
+        // Someone knows better.
+        let adobe = screen(p3, Some(Named::AdobeRgb), automatic());
+        assert_ne!(adobe, matched);
+        assert_eq!(screen(p3, None, Space::Named(Named::AdobeRgb)), adobe);
+        // Whatever a screen for sRGB says, it gets what every app sends it.
+        let plain = [
+            [0.6455, 0.3301],
+            [0.3096, 0.6172],
+            [0.1523, 0.0732],
+            [0.3135, 0.3291],
+        ];
+        let srgb = screen(p3, None, Space::Named(Named::Srgb));
+        assert_eq!(screen(plain, None, automatic()), srgb);
+        // Zeros but for the white, which are of no colour.
+        let broken = [[0.0; 2], [0.0; 2], [0.0; 2], [0.3127, 0.3290]];
+        assert_eq!(screen(broken, None, automatic()), srgb);
     }
 
     #[test]

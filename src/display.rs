@@ -53,6 +53,14 @@ impl Display {
         self.profile.is_none() || self.title.as_ref().is_some_and(|t| t.starts_with("sRGB"))
     }
 
+    /// What the screen says of itself, where nobody else has said anything and
+    /// it shows more than sRGB. One for sRGB is never quite exact, and taking
+    /// it for just that is what every other app does.
+    pub fn own(&self) -> Option<[[f64; 2]; 4]> {
+        let wide = self.unknown() && self.nearest() != Some(Named::Srgb);
+        self.primaries.filter(|_| wide)
+    }
+
     /// The space nearest to what the screen says it shows.
     pub fn nearest(&self) -> Option<Named> {
         let own = self.primaries?;
@@ -509,5 +517,27 @@ mod tests {
             assert_eq!(display.nearest(), Some(want));
         }
         assert_eq!(Display::default().nearest(), None);
+    }
+
+    #[test]
+    fn a_screen_is_asked_only_where_nobody_knows_and_it_shows_more_than_srgb() {
+        let white = [0.3135, 0.3291];
+        // As Windows passes them on of a wide screen, and of one for sRGB.
+        let wide = [[0.6797, 0.3154], [0.2803, 0.6738], [0.1523, 0.0498], white];
+        let plain = [[0.6455, 0.3301], [0.3096, 0.6172], [0.1523, 0.0732], white];
+        let own = |primaries, title: Option<&str>| {
+            let display = Display {
+                profile: title.map(|_| Arc::default()),
+                title: title.map(Into::into),
+                primaries: Some(primaries),
+                ..Display::default()
+            };
+            display.own()
+        };
+        assert_eq!(own(wide, None), Some(wide));
+        assert_eq!(own(wide, Some("sRGB IEC61966-2.1")), Some(wide));
+        assert_eq!(own(wide, Some("Calibrated last week")), None);
+        assert_eq!(own(plain, None), None);
+        assert_eq!(Display::default().own(), None);
     }
 }
