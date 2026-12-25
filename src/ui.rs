@@ -1,0 +1,567 @@
+//! What floats over the picture: buttons that go away when the pointer
+//! rests, and a side with the settings, the facts about a photo, or
+//! converting it.
+//!
+//! All of it is grey. A coloured button next to a photo changes how the
+//! photo's colours look.
+
+mod convert;
+mod facts;
+mod settings;
+
+use crate::app::{Act, Core};
+use crate::files;
+use crate::settings::Space;
+use crate::view::{Frame as Room, Zoom};
+use egui::epaint::text::{FallbackRequest, FontInsert, FontProvider};
+use egui::{
+    Align, Align2, Color32, Context, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin,
+    RichText, Sense, Stroke, Ui, vec2,
+};
+use egui_phosphor::regular as icon;
+use egui_system_font_provider::SystemFontProvider;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Points across, for whichever side is open.
+const SIDE: f32 = 320.0;
+/// The pointer resting this long, the buttons go.
+const REST: Duration = Duration::from_millis(1800);
+
+const PANEL: Color32 = Color32::from_rgb(30, 30, 30);
+const FLOATING: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 235);
+const EDGE: Color32 = Color32::from_rgb(58, 58, 58);
+const TEXT: Color32 = Color32::from_rgb(225, 225, 225);
+const QUIET: Color32 = Color32::from_rgb(150, 150, 150);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Settings,
+    Convert,
+}
+
+pub struct State {
+    pub side: Option<Side>,
+    pub dragging: bool,
+    /// Converts the whole folder, not only the picture shown.
+    pub all: bool,
+    /// Where the menu is, while there is one, in points.
+    pub menu: Option<egui::Pos2>,
+    moved: Instant,
+    message: Option<(String, Instant)>,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            side: None,
+            dragging: false,
+            all: false,
+            menu: None,
+            moved: Instant::now(),
+            message: None,
+        }
+    }
+}
+
+impl State {
+    pub fn say(&mut self, message: String) {
+        self.message = Some((message, Instant::now()));
+    }
+
+    /// Takes back what no longer holds.
+    pub fn unsay(&mut self, these: &[&str]) {
+        self.message
+            .take_if(|(message, _)| these.contains(&message.as_str()));
+    }
+
+    pub fn toggle(&mut self, side: Side) {
+        self.side = if self.side == Some(side) {
+            None
+        } else {
+            Some(side)
+        };
+    }
+
+    pub fn moved(&mut self) {
+        self.moved = Instant::now();
+    }
+
+    /// The pointer went out of the window.
+    pub fn left(&mut self) {
+        self.moved = Instant::now().checked_sub(REST).unwrap_or(self.moved);
+    }
+
+    pub fn side_width(&self) -> f32 {
+        if self.side.is_some() { SIDE } else { 0.0 }
+    }
+
+    /// Bytes, for people.
+    pub fn size(bytes: u64) -> String {
+        match bytes {
+            0..1_000_000 => format!("{} KB", bytes.div_ceil(1000)),
+            1_000_000..10_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+            _ => format!("{:.0} MB", bytes as f64 / 1e6),
+        }
+    }
+}
+
+pub fn space_name(space: &Space) -> String {
+    match space {
+        Space::Automatic => String::new(),
+        Space::Named(named) => named.name().into(),
+        Space::File(path) => path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into(),
+    }
+}
+
+fn icons() -> FontFamily {
+    FontFamily::Name("icons".into())
+}
+
+/// The system's own font for its windows, egui's where there is none, and for
+/// a name in a script neither has, whatever font the system would take.
+fn fonts(context: &Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let own = if cfg!(target_os = "macos") {
+        "/System/Library/Fonts/SFNS.ttf"
+    } else {
+        r"C:\Windows\Fonts\segoeui.ttf"
+    };
+    if let Ok(font) = std::fs::read(own) {
+        fonts
+            .font_data
+            .insert("system".into(), Arc::new(egui::FontData::from_owned(font)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system".into());
+    }
+    fonts.font_data.insert(
+        "icons".into(),
+        Arc::new(egui_phosphor::Variant::Regular.font_data()),
+    );
+    fonts.families.insert(icons(), vec!["icons".into()]);
+    context.set_fonts(fonts);
+    context.add_font_provider(Arc::new(Others(OnceLock::new())));
+}
+
+/// Listing a system's fonts takes long, so only the first character that
+/// needs it does.
+struct Others(OnceLock<SystemFontProvider>);
+
+impl FontProvider for Others {
+    fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
+        self.0
+            .get_or_init(SystemFontProvider::new)
+            .font_for(request)
+    }
+}
+
+pub fn style(context: &Context) {
+    fonts(context);
+    // Control and plus is for the picture. egui would make all of its own
+    // things larger with it.
+    context.options_mut(|options| options.zoom_with_keyboard = false);
+    context.set_theme(egui::Theme::Dark);
+    context.all_styles_mut(|style| {
+        let visuals = &mut style.visuals;
+        visuals.panel_fill = PANEL;
+        visuals.window_fill = PANEL;
+        visuals.window_stroke = Stroke::new(1.0, EDGE);
+        visuals.override_text_color = Some(TEXT);
+        visuals.selection.bg_fill = Color32::from_rgb(96, 96, 96);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.hyperlink_color = TEXT;
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = CornerRadius::same(6);
+        }
+        style.spacing.item_spacing = vec2(8.0, 8.0);
+        style.spacing.button_padding = vec2(8.0, 4.0);
+    });
+}
+
+pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
+    let context = ui.ctx().clone();
+    if let Some(side) = core.ui.side {
+        let panel = egui::Panel::right("side")
+            .resizable(false)
+            .exact_size(SIDE)
+            .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(16)));
+        panel.show(ui, |ui| {
+            let corner = ui.max_rect().right_top();
+            match side {
+                Side::Settings => settings::show(ui, core, acts),
+                Side::Convert => convert::show(ui, core, acts),
+            }
+            let place = egui::Rect::from_center_size(corner + vec2(-9.0, 21.0), vec2(34.0, 34.0));
+            let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(place));
+            if button(&mut corner, icon::X, false, "Close  (Esc)") {
+                core.ui.side = None;
+            }
+        });
+    }
+    let scale = context.pixels_per_point();
+    let room = egui::Rect::from_min_size(
+        egui::pos2(frame.x as f32 / scale, frame.y as f32 / scale),
+        vec2(frame.w as f32 / scale, frame.h as f32 / scale),
+    );
+
+    if core.pattern.is_some() {
+        return pattern(&context, core, room, acts);
+    }
+    if core.shown.is_none() {
+        nothing(&context, core, room, acts);
+    }
+    if core.settings.info && core.shown.is_some() {
+        facts::show(&context, core, frame, room);
+    }
+
+    // The buttons are there while the pointer moves, or is on them.
+    let rested = core.ui.moved.elapsed();
+    let over = context.is_pointer_over_egui();
+    let wanted =
+        !core.ui.dragging && (!core.settings.fade || over || rested < REST || core.shown.is_none());
+    let there = context.animate_bool_with_time(Id::unique("buttons"), wanted, 0.12);
+    if there > 0.0 && !core.files.is_empty() {
+        buttons(&context, core, frame, room, there, acts);
+    }
+    if wanted && core.settings.fade && !over {
+        context.request_repaint_after(REST.saturating_sub(rested) + Duration::from_millis(10));
+    }
+    if core.ui.dragging {
+        context.set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if core.full_screen && !wanted && !over {
+        context.set_cursor_icon(egui::CursorIcon::None);
+    }
+    menu(&context, core, acts);
+    message(&context, core, room);
+}
+
+/// What there is to do with the file, where the picture was clicked.
+fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
+    let Some(at) = core.ui.menu else { return };
+    let shown = core.shown.as_ref();
+    let seen = core.seen().map(|key| key.path.clone());
+    let (reveal, trash) = (
+        format!("Show in {}", files::MANAGER),
+        format!("Move to the {}", files::TRASH),
+    );
+    let all = [
+        ("Open…", Some(Act::Open)),
+        ("Copy", shown.map(|_| Act::Copy)),
+        ("Convert…", shown.map(|_| Act::Convert)),
+        (&reveal, seen.clone().map(Act::Reveal)),
+        (&trash, seen.map(|_| Act::Trash)),
+    ];
+    // Away from the edges, so that a corner of it is at the pointer, and not
+    // an entry that a second click would then hit.
+    let middle = context.content_rect().center();
+    let side = |past: bool| if past { Align::Max } else { Align::Min };
+    let pivot = Align2([side(at.x > middle.x), side(at.y > middle.y)]);
+    let area = egui::Area::new(Id::unique("menu"))
+        .pivot(pivot)
+        .fixed_pos(at)
+        .order(egui::Order::Foreground);
+    let menu = area.show(context, |ui| {
+        Frame::menu(ui.style()).show(ui, |ui| {
+            ui.set_width(190.0);
+            ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                for (text, act) in all {
+                    if let Some(act) = act
+                        && ui.selectable_label(false, text).clicked()
+                    {
+                        acts.push(act);
+                        core.ui.menu = None;
+                    }
+                }
+            });
+        });
+    });
+    if menu.response.clicked_elsewhere() {
+        core.ui.menu = None;
+    }
+}
+
+/// A button that is an icon, and says what it does, with its key, on pointing
+/// at it.
+fn button(ui: &mut Ui, text: &str, on: bool, hint: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    let fill = if on {
+        Color32::from_gray(74)
+    } else if response.is_pointer_button_down_on() {
+        Color32::from_gray(66)
+    } else if response.hovered() {
+        Color32::from_gray(52)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::new(18.0, icons()),
+        TEXT,
+    );
+    response.on_hover_text(hint).clicked()
+}
+
+fn gap(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 34.0), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.y_range().shrink(8.0),
+        Stroke::new(1.0, EDGE),
+    );
+}
+
+fn buttons(
+    context: &Context,
+    core: &Core,
+    frame: Room,
+    room: egui::Rect,
+    there: f32,
+    acts: &mut Vec<Act>,
+) {
+    // Where the window is narrow, those give way that a key or the wheel does
+    // as well.
+    let mut left = room.width() - 210.0;
+    if left < 0.0 {
+        return;
+    }
+    let mut fits = |wide: f32| {
+        let fits = left >= wide;
+        left -= if fits { wide } else { 0.0 };
+        fits
+    };
+    let browses = core.files.len() > 1 && fits(150.0);
+    let page = core
+        .shown
+        .as_ref()
+        .map(|s| (s.key.page + 1, s.picture.pages));
+    let page = page.filter(|&(_, pages)| pages > 1 && fits(190.0));
+    let zooms = fits(140.0);
+    let bar = egui::Area::new(Id::unique("bar"))
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(room.center_bottom() - vec2(0.0, 18.0))
+        .constrain(false)
+        .order(egui::Order::Foreground);
+    bar.show(context, |ui| {
+        ui.set_opacity(there);
+        let panel = Frame::new()
+            .fill(FLOATING)
+            .stroke(Stroke::new(1.0, EDGE))
+            .corner_radius(14)
+            .inner_margin(Margin::symmetric(8, 5));
+        panel.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if browses {
+                    if button(ui, icon::CARET_LEFT, false, "Previous picture  (Left)") {
+                        acts.push(Act::Go(-1));
+                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(64.0, 34.0),
+                        Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!("{} / {}", core.index + 1, core.files.len()))
+                                    .color(QUIET),
+                            );
+                        },
+                    );
+                    if button(ui, icon::CARET_RIGHT, false, "Next picture  (Right)") {
+                        acts.push(Act::Go(1));
+                    }
+                    gap(ui);
+                }
+                if let Some((page, pages)) = page {
+                    if button(ui, icon::CARET_UP, false, "Previous page  (Page up)") {
+                        acts.push(Act::Page(-1));
+                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(104.0, 34.0),
+                        Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            ui.label(RichText::new(format!("Page {page} / {pages}")).color(QUIET));
+                        },
+                    );
+                    if button(ui, icon::CARET_DOWN, false, "Next page  (Page down)") {
+                        acts.push(Act::Page(1));
+                    }
+                    gap(ui);
+                }
+                if zooms {
+                    if button(ui, icon::MINUS, false, "Smaller  (-)") {
+                        acts.push(Act::ZoomOut);
+                    }
+                    let percent = core.place(frame).map_or(100.0, |place| place.scale * 100.0);
+                    let text = if percent < 10.0 {
+                        format!("{percent:.1}%")
+                    } else {
+                        format!("{percent:.0}%")
+                    };
+                    let label = egui::Button::new(RichText::new(text))
+                        .frame(false)
+                        .min_size(vec2(52.0, 34.0));
+                    if ui
+                        .add(label)
+                        .on_hover_text("Whole picture or 100%  (double-click the picture)")
+                        .clicked()
+                    {
+                        acts.push(if core.view.zoom == Zoom::Fit {
+                            Act::FullSize
+                        } else {
+                            Act::Fit
+                        });
+                    }
+                    if button(ui, icon::PLUS, false, "Larger  (+)") {
+                        acts.push(Act::ZoomIn);
+                    }
+                    gap(ui);
+                }
+                if button(
+                    ui,
+                    icon::ARROW_CLOCKWISE,
+                    false,
+                    "Rotate  (R, Shift+R the other way)",
+                ) {
+                    acts.push(Act::Rotate { clockwise: true });
+                }
+                if button(ui, icon::INFO, core.settings.info, "About this photo  (I)") {
+                    acts.push(Act::Info);
+                }
+                if button(
+                    ui,
+                    icon::EXPORT,
+                    core.ui.side == Some(Side::Convert),
+                    "Convert to another format  (E)",
+                ) {
+                    acts.push(Act::Convert);
+                }
+                gap(ui);
+                if button(
+                    ui,
+                    icon::GEAR_SIX,
+                    core.ui.side == Some(Side::Settings),
+                    "Colours and settings  (S)",
+                ) {
+                    acts.push(Act::Settings);
+                }
+                let (picture, hint) = if core.full_screen {
+                    (icon::CORNERS_IN, "Back to a window  (F)")
+                } else {
+                    (icon::CORNERS_OUT, "Full screen  (F)")
+                };
+                if button(ui, picture, false, hint) {
+                    acts.push(Act::FullScreen);
+                }
+            });
+        });
+    });
+}
+
+/// What the test for 10 bits shows, and what to make of it.
+fn pattern(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>) {
+    let area = egui::Area::new(Id::unique("pattern"))
+        .pivot(Align2::CENTER_BOTTOM)
+        .constrain_to(room)
+        .fixed_pos(room.center_bottom() - vec2(0.0, 18.0));
+    area.show(context, |ui| {
+        let panel = Frame::new().fill(FLOATING).stroke(Stroke::new(1.0, EDGE)).corner_radius(12).inner_margin(Margin::same(14));
+        panel.show(ui, |ui| {
+            ui.set_max_width((room.width() - 30.0).min(460.0));
+            ui.label("Each colour has two ramps. The upper one has the steps 8 bits give, the lower one those of 10.");
+            ui.label("Steps in the upper and none in the lower: 10 bits reach your eyes. The same steps in both: something on the way cuts them to 8.");
+            ui.label(RichText::new(facts::screen(core)).color(QUIET));
+            if cfg!(windows) && !core.full_screen {
+                ui.label(RichText::new("Windows only lets 10 bits through in full screen, or with HDR or automatic colour management on.").color(QUIET));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    acts.push(Act::Pattern);
+                }
+                if ui.button(if core.full_screen { "Back to a window" } else { "Full screen" }).clicked() {
+                    acts.push(Act::FullScreen);
+                }
+            });
+        });
+    });
+}
+
+/// Without a picture: what to do about it.
+fn nothing(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>) {
+    let area = egui::Area::new(Id::unique("nothing"))
+        .pivot(Align2::CENTER_CENTER)
+        .constrain_to(room)
+        .fixed_pos(room.center());
+    area.show(context, |ui| {
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            ui.set_width(room.width().min(420.0));
+            if let Some((key, why)) = &core.failed {
+                let name = key.path.file_name().unwrap_or_default().to_string_lossy();
+                ui.label(RichText::new(name).size(17.0));
+                ui.label(RichText::new(why).color(QUIET));
+            } else if core.asked.is_some() {
+                // Most pictures are there before this could be read.
+                if core.since.elapsed() > Duration::from_millis(250) {
+                    ui.spinner();
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(260));
+                }
+            } else {
+                ui.label(
+                    RichText::new(icon::IMAGE)
+                        .font(FontId::new(56.0, icons()))
+                        .color(EDGE),
+                );
+                let text = if core.drops {
+                    "Drop a picture or a folder here"
+                } else {
+                    "No picture is open"
+                };
+                ui.label(RichText::new(text).size(17.0));
+                ui.add_space(6.0);
+                if ui.button("Open…").clicked() {
+                    acts.push(Act::Open);
+                }
+            }
+        });
+    });
+}
+
+fn message(context: &Context, core: &mut Core, room: egui::Rect) {
+    const SHOWN: Duration = Duration::from_secs(4);
+    let Some((text, since)) = &core.ui.message else {
+        return;
+    };
+    if since.elapsed() > SHOWN {
+        core.ui.message = None;
+        return;
+    }
+    context
+        .request_repaint_after(SHOWN.saturating_sub(since.elapsed()) + Duration::from_millis(10));
+    egui::Area::new(Id::unique("message"))
+        .pivot(Align2::CENTER_TOP)
+        .constrain_to(room)
+        .fixed_pos(room.center_top() + vec2(0.0, 18.0))
+        .interactable(false)
+        .show(context, |ui| {
+            let panel = Frame::new()
+                .fill(FLOATING)
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(14, 9));
+            panel.show(ui, |ui| ui.label(text));
+        });
+}

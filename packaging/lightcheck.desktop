@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories=Graphics;2DGraphics;Photography;Viewer;
+Comment=Fast photo viewer and converter with true colours
+Exec=lightcheck %F
+Icon=lightcheck
+Name=lightcheck
+Terminal=false
+Type=Application
+MimeType=image/jpeg;image/heif;image/heic;image/avif;image/jxl;image/webp;image/png;image/apng;image/tiff;image/gif;image/bmp;image/x-bmp;image/x-ms-bmp;image/rle;image/jp2;image/jpx;image/j2c;image/x-jp2-codestream;image/jph;image/jphc;image/jxr;image/vnd.ms-photo;image/svg+xml;image/svg+xml-compressed;image/vnd.adobe.photoshop;image/x-psd;image/x-xcf;application/x-krita;image/openraster;application/vnd.comicbook+zip;image/x-exr;image/vnd.radiance;image/x-hdr;image/dpx;image/vnd.ms-dds;image/x-dds;application/dicom;application/fits;image/fits;image/jls;image/x-tga;image/x-targa;image/vnd.microsoft.icon;image/x-icon;image/x-win-bitmap;application/x-navi-animation;image/x-icns;image/vnd.zbrush.pcx;image/x-pcx;image/x-portable-anymap;image/x-portable-bitmap;image/x-portable-graymap;image/x-portable-pixmap;image/x-portable-arbitrarymap;image/x-pfm;image/x-phm;image/qoi;image/x-sgi;image/x-rgb;image/x-sun-raster;image/x-cmu-raster;image/x-ilbm;image/x-xpixmap;image/x-xbitmap;image/vnd.wap.wbmp;image/x-farbfeld;image/x-dcraw;image/x-adobe-dng;image/x-canon-cr2;image/x-canon-cr3;image/x-canon-crw;image/x-nikon-nef;image/x-nikon-nrw;image/x-sony-arw;image/x-sony-sr2;image/x-sony-srf;image/x-fuji-raf;image/x-olympus-orf;image/x-panasonic-rw;image/x-panasonic-rw2;image/x-pentax-pef;image/x-samsung-srw;image/x-sigma-x3f;image/x-kodak-dcr;image/x-kodak-kdc;image/x-kodak-k25;image/x-minolta-mrw;image/x-minolta-mdc;image/x-phaseone-iiq;image/x-mamiya-mef;image/x-leaf-mos;image/x-hasselblad-3fr;image/x-hasselblad-fff;image/x-epson-erf;

@@ -1,0 +1,769 @@
+//! Draws a picture, and the panels over it, in a screen's own colours.
+//!
+//! The picture goes to the GPU in tiles, only those in sight and at the size
+//! nearest above the one they are shown at, so a picture of any size draws
+//! as fast as the window is small.
+
+use crate::color::{self, CUBE, CURVE, Matrix, Named, Proof, Screen};
+use crate::picture::{Area, Light, Part, Picture};
+use crate::view::Place;
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use wgpu::util::{BufferInitDescriptor, DeviceExt};
+
+/// Pixels of a picture in a tile, across and down.
+const TILE: usize = 512;
+/// And around it, for the filter to reach into.
+const AROUND: usize = 5;
+/// Memory for tiles. Those in sight stay, whatever they take.
+const ROOM: usize = 512 << 20;
+/// From this many screen pixels per picture pixel on, pixels show as squares.
+const SQUARES: f64 = 4.0;
+
+/// How colours leave for the screen.
+#[derive(Clone)]
+pub enum Output {
+    /// As this screen's own values.
+    Screen(Arc<Screen>),
+    /// As light, for the system to turn into the screen's values.
+    Extended {
+        /// In what the system counts light in.
+        white: f32,
+        /// The screen gets brighter than that.
+        past: bool,
+    },
+}
+
+#[derive(Clone)]
+pub struct Look {
+    pub output: Output,
+    /// What the screen can show, whoever converts, if that is known.
+    pub gamut: Option<Arc<Screen>>,
+    pub proof: Option<Arc<Proof>>,
+    /// Mark what the screen, or the one previewed, can't show.
+    pub warn: bool,
+    /// Values per channel, to spread the rounding to them. `None` leaves
+    /// rounding to whoever does it.
+    pub levels: Option<u32>,
+    /// The light behind the picture.
+    pub behind: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LookData {
+    to_screen: [[f32; 4]; 3],
+    to_proof: [[f32; 4]; 3],
+    proof_to_screen: [[f32; 4]; 3],
+    to_gamut: [[f32; 4]; 3],
+    ui_to_screen: [[f32; 4]; 3],
+    behind: f32,
+    squares: f32,
+    step: f32,
+    extended: f32,
+    proof: u32,
+    warn: u32,
+    cube: u32,
+    peak: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TileData {
+    place: [f32; 4],
+    turn: [f32; 4],
+    offset: [f32; 2],
+    bounds: [f32; 4],
+    reach: f32,
+}
+
+pub struct Scene<'a> {
+    pub picture: Option<(&'a Picture, u64, Place)>,
+    /// The panels, as a texture the size of the target.
+    pub ui: Option<&'a wgpu::BindGroup>,
+    pub size: [u32; 2],
+}
+
+struct Tile {
+    group: wgpu::BindGroup,
+    size: [usize; 2],
+    used: u64,
+    bytes: usize,
+}
+
+type Key = (u64, usize, usize, usize);
+
+pub struct Painter {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
+    pictures: wgpu::RenderPipeline,
+    panels: wgpu::RenderPipeline,
+    looks: wgpu::BindGroupLayout,
+    pixels: wgpu::BindGroupLayout,
+    data: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    look: Look,
+    tiles: HashMap<Key, Tile>,
+    frame: u64,
+}
+
+impl Painter {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        look: Look,
+    ) -> Painter {
+        let texture = |binding, dimension| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let looks = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("look"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(size_of::<LookData>() as u64),
+                    },
+                    count: None,
+                },
+                texture(1, wgpu::TextureViewDimension::D2),
+                texture(2, wgpu::TextureViewDimension::D3),
+                texture(3, wgpu::TextureViewDimension::D3),
+            ],
+        });
+        let pixels = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pixels"),
+            entries: &[texture(0, wgpu::TextureViewDimension::D2)],
+        });
+        let data = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("look"),
+            size: size_of::<LookData>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (pictures, panels) = pipelines(device, &looks, &pixels, format);
+        let group = look_group(device, queue, &looks, &data, &look);
+        Painter {
+            device: device.clone(),
+            queue: queue.clone(),
+            format,
+            pictures,
+            panels,
+            looks,
+            pixels,
+            data,
+            group,
+            look,
+            tiles: HashMap::new(),
+            frame: 0,
+        }
+    }
+
+    pub fn set_format(&mut self, format: wgpu::TextureFormat) {
+        if format != self.format {
+            self.format = format;
+            (self.pictures, self.panels) =
+                pipelines(&self.device, &self.looks, &self.pixels, format);
+        }
+    }
+
+    pub fn set_look(&mut self, look: Look) {
+        self.group = look_group(&self.device, &self.queue, &self.looks, &self.data, &look);
+        self.look = look;
+    }
+
+    /// A texture for this to draw from, as the tiles and the panels are.
+    pub fn group(&self, texture: &wgpu::Texture) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pixels"),
+            layout: &self.pixels,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &texture.create_view(&Default::default()),
+                ),
+            }],
+        })
+    }
+
+    /// Lets go of every tile but those of these pictures.
+    pub fn keep_only(&mut self, ids: &[u64]) {
+        self.tiles.retain(|key, _| ids.contains(&key.0));
+    }
+
+    /// Draws the scene, and says whether all of it is there. Tiles that took
+    /// longer than `patience` to come are missing, with a coarser copy of the
+    /// picture in their place, and another call goes on with them.
+    pub fn draw(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        to: &wgpu::TextureView,
+        scene: &Scene,
+        patience: Duration,
+    ) -> bool {
+        self.frame += 1;
+        let mut done = true;
+        let mut shown: Vec<Key> = Vec::new();
+        let mut places: Vec<TileData> = Vec::new();
+        self.queue
+            .write_buffer(&self.data, 0, bytemuck::bytes_of(&self.look_data(scene)));
+        if let Some((picture, id, place)) = scene.picture {
+            let level = best_level(picture, place.scale);
+            let wanted = in_sight(picture, id, level, place, scene.size);
+            // The largest copy that is few enough tiles to always be there.
+            let small = |l: usize| picture.level_size(l).iter().all(|&side| side <= TILE * 2);
+            let base = (level..picture.levels())
+                .find(|&l| small(l))
+                .unwrap_or(level);
+            let start = Instant::now();
+            if base != level && wanted.iter().any(|key| !self.tiles.contains_key(key)) {
+                let under = in_sight(picture, id, base, place, scene.size);
+                self.load(picture, &under, None);
+                shown.extend(under);
+            }
+            done = self.load(picture, &wanted, Some((start, patience)));
+            shown.extend(
+                wanted
+                    .into_iter()
+                    .filter(|key| self.tiles.contains_key(key)),
+            );
+            for key in &shown {
+                let tile = self
+                    .tiles
+                    .get_mut(key)
+                    .expect("only loaded tiles are listed");
+                tile.used = self.frame;
+                places.push(tile_data(picture, *key, tile.size, place, scene.size));
+            }
+        }
+        let instances = (!places.is_empty()).then(|| {
+            self.device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("tiles"),
+                contents: bytemuck::cast_slice(&places),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        let clear = self.background();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("picture"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: to,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &self.group, &[]);
+        if let Some(instances) = &instances {
+            pass.set_pipeline(&self.pictures);
+            pass.set_vertex_buffer(0, instances.slice(..));
+            for (i, key) in shown.iter().enumerate() {
+                pass.set_bind_group(1, &self.tiles[key].group, &[]);
+                pass.draw(0..4, i as u32..i as u32 + 1);
+            }
+        }
+        if let Some(ui) = scene.ui {
+            pass.set_pipeline(&self.panels);
+            pass.set_bind_group(1, ui, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        drop(pass);
+        self.forget();
+        done
+    }
+
+    /// Loads what is missing, nearest the middle first, until time is up.
+    fn load(
+        &mut self,
+        picture: &Picture,
+        keys: &[Key],
+        limit: Option<(Instant, Duration)>,
+    ) -> bool {
+        use rayon::prelude::*;
+        let missing: Vec<Key> = keys
+            .iter()
+            .copied()
+            .filter(|key| !self.tiles.contains_key(key))
+            .collect();
+        for some in missing.chunks(8) {
+            if limit.is_some_and(|(start, patience)| start.elapsed() > patience) {
+                return false;
+            }
+            let parts: Vec<_> = hands().install(|| {
+                let cut = some.par_iter().map(|key| {
+                    let area = with_around(picture, *key);
+                    (*key, area, picture.part(key.1, area))
+                });
+                cut.collect()
+            });
+            for (key, area, part) in parts {
+                let texture = self.upload(&part, area);
+                let pixel = match part {
+                    Part::Half(..) => size_of::<Light>(),
+                    Part::Whole(_) => size_of::<[f32; 4]>(),
+                };
+                let tile = Tile {
+                    group: self.group(&texture),
+                    size: [area.w, area.h],
+                    used: self.frame,
+                    bytes: area.w * area.h * pixel,
+                };
+                self.tiles.insert(key, tile);
+            }
+        }
+        true
+    }
+
+    fn upload(&self, part: &Part, area: Area) -> wgpu::Texture {
+        let (format, bytes, row): (_, &[u8], _) = match part {
+            Part::Half(light, stride) => (
+                wgpu::TextureFormat::Rgba16Float,
+                bytemuck::cast_slice(light),
+                stride * size_of::<Light>(),
+            ),
+            Part::Whole(light) => (
+                wgpu::TextureFormat::Rgba32Float,
+                bytemuck::cast_slice(light),
+                area.w * size_of::<[f32; 4]>(),
+            ),
+        };
+        let size = wgpu::Extent3d {
+            width: area.w as u32,
+            height: area.h as u32,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tile"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row as u32),
+            rows_per_image: None,
+        };
+        self.queue
+            .write_texture(texture.as_image_copy(), bytes, layout, size);
+        texture
+    }
+
+    /// Past what is kept, the tiles longest out of sight go.
+    fn forget(&mut self) {
+        let mut held: usize = self.tiles.values().map(|t| t.bytes).sum();
+        if held <= ROOM {
+            return;
+        }
+        let mut ages: Vec<(u64, usize)> = self.tiles.values().map(|t| (t.used, t.bytes)).collect();
+        ages.sort_unstable();
+        let mut oldest = 0;
+        for (used, bytes) in ages {
+            if held <= ROOM {
+                break;
+            }
+            held -= bytes;
+            oldest = used + 1;
+        }
+        let now = self.frame;
+        self.tiles.retain(|_, t| t.used >= oldest || t.used == now);
+    }
+
+    fn background(&self) -> wgpu::Color {
+        let grey = f64::from(self.look.behind);
+        let [r, g, b] = match &self.look.output {
+            Output::Extended { white, .. } => [grey * f64::from(*white); 3],
+            Output::Screen(screen) => screen
+                .encode(color::apply(
+                    &color::colorants(&Named::Srgb.profile()),
+                    [grey; 3],
+                ))
+                .map(f64::from),
+        };
+        wgpu::Color { r, g, b, a: 1.0 }
+    }
+
+    fn look_data(&self, scene: &Scene) -> LookData {
+        let look = &self.look;
+        let srgb = color::colorants(&Named::Srgb.profile());
+        let to_xyz = scene
+            .picture
+            .map_or(srgb, |(picture, ..)| picture.source.to_xyz);
+        let (from_xyz, extended) = match &look.output {
+            Output::Screen(screen) => (screen.from_xyz, 0.0),
+            Output::Extended { white, .. } => (color::scrgb_from_xyz(), *white),
+        };
+        let through = |a: &Matrix, b: &Matrix| columns(&color::multiply(a, b));
+        let proof = look.proof.as_deref();
+        // Dither would only add noise to values the screen has exactly.
+        let exact = scene.picture.is_some_and(|(picture, ..)| {
+            let Output::Screen(screen) = &look.output else {
+                return false;
+            };
+            let few = |levels| picture.bits < 32 && 1 << picture.bits <= levels;
+            proof.is_none()
+                && look.levels.is_some_and(few)
+                && screen.has(&picture.source, 1 << picture.bits)
+        });
+        LookData {
+            to_screen: through(&from_xyz, &to_xyz),
+            to_proof: proof.map_or([[0.0; 4]; 3], |p| through(&p.to, &to_xyz)),
+            proof_to_screen: proof.map_or([[0.0; 4]; 3], |p| through(&from_xyz, &p.from)),
+            to_gamut: match &look.gamut {
+                Some(gamut) => through(&gamut.from_xyz, &to_xyz),
+                None => [[0.0; 4]; 3],
+            },
+            ui_to_screen: through(&from_xyz, &srgb),
+            behind: look.behind,
+            // A shade to either side, so that they show on any background.
+            squares: if look.behind > 0.2 {
+                look.behind * 0.7
+            } else {
+                look.behind + 0.04
+            },
+            step: look
+                .levels
+                .filter(|_| !exact)
+                .map_or(0.0, |levels| 1.0 / (levels - 1) as f32),
+            extended,
+            proof: proof.map_or(0, |p| if p.cube.is_some() { 2 } else { 1 }),
+            warn: look.warn.into(),
+            cube: matches!(&look.output, Output::Screen(s) if s.cube.is_some()).into(),
+            peak: match &look.output {
+                Output::Extended { past: true, .. } => 0.0,
+                _ => scene.picture.map_or(1.0, |(picture, ..)| picture.peak),
+            },
+        }
+    }
+}
+
+/// Threads for what the window waits for. Those that everything else shares may
+/// be deep in reading a picture next to this one, and take on nothing new
+/// until they are done with it.
+pub fn hands() -> &'static rayon::ThreadPool {
+    static HANDS: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    HANDS.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(8))
+            .thread_name(|i| format!("drawer {i}"))
+            .build()
+            .expect("the system starts threads")
+    })
+}
+
+/// The smallest copy that still has a pixel for each of the screen's.
+fn best_level(picture: &Picture, scale: f64) -> usize {
+    let halvings = (1.0 / scale).log2().floor().max(0.0) as usize;
+    halvings.min(picture.levels() - 1)
+}
+
+/// From a point of the screen to one of a level's pixels.
+fn to_level(picture: &Picture, level: usize, place: Place) -> ([[f64; 2]; 2], [f64; 2]) {
+    let (m, t) = place.turn.back(picture.size.map(|v| v as f64));
+    let shrink = (1u64 << level) as f64;
+    let by = 1.0 / (place.scale * shrink);
+    let offset = [0, 1].map(|i| {
+        let from = place.offset;
+        (-(m[i][0] * from[0] + m[i][1] * from[1]) / place.scale + t[i]) / shrink
+    });
+    (m.map(|row| row.map(|v| v * by)), offset)
+}
+
+fn in_sight(picture: &Picture, id: u64, level: usize, place: Place, window: [u32; 2]) -> Vec<Key> {
+    let (m, t) = to_level(picture, level, place);
+    let [left, top, right, bottom] = place.edges();
+    let [w, h] = window.map(f64::from);
+    let (x, y) = ([left.max(0.0), right.min(w)], [top.max(0.0), bottom.min(h)]);
+    if x[0] >= x[1] || y[0] >= y[1] {
+        return Vec::new();
+    }
+    let at = |i: usize, sx: f64, sy: f64| m[i][0] * sx + m[i][1] * sy + t[i];
+    let size = picture.level_size(level);
+    let range = |i: usize| {
+        let (a, b) = (at(i, x[0], y[0]), at(i, x[1], y[1]));
+        let last = (size[i] - 1) as f64;
+        let tile = |v: f64| v.clamp(0.0, last) as usize / TILE;
+        tile(a.min(b))..=tile(a.max(b))
+    };
+    let across = range(0);
+    let mut keys: Vec<Key> = range(1)
+        .flat_map(|y| across.clone().map(move |x| (id, level, x, y)))
+        .collect();
+    let middle = [0, 1].map(|i| at(i, w / 2.0, h / 2.0) / TILE as f64 - 0.5);
+    let far = |key: &Key| (key.2 as f64 - middle[0]).hypot(key.3 as f64 - middle[1]);
+    keys.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    keys
+}
+
+/// The tile's own pixels and those around it, as far as there are any.
+fn with_around(picture: &Picture, (_, level, x, y): Key) -> Area {
+    let [w, h] = picture.level_size(level);
+    let start = |i: usize| (i * TILE).saturating_sub(AROUND);
+    let end = |i: usize, side: usize| ((i + 1) * TILE + AROUND).min(side);
+    let (x0, y0) = (start(x), start(y));
+    Area {
+        x: x0,
+        y: y0,
+        w: end(x, w) - x0,
+        h: end(y, h) - y0,
+    }
+}
+
+fn tile_data(
+    picture: &Picture,
+    key: Key,
+    size: [usize; 2],
+    place: Place,
+    window: [u32; 2],
+) -> TileData {
+    let (_, level, x, y) = key;
+    let (m, t) = to_level(picture, level, place);
+    let from = with_around(picture, key);
+    // Its corners among the picture's full-size pixels, then on the screen.
+    let full = |i: usize, side: usize| (((i * TILE) << level).min(side)) as f64;
+    let [w, h] = picture.size;
+    let corners = [[full(x, w), full(y, h)], [full(x + 1, w), full(y + 1, h)]];
+    let (back, moved) = place.turn.back([w as f64, h as f64]);
+    let on_screen = corners.map(|p| {
+        // The turn is undone by its transpose, being quarters and mirrors.
+        let p = [p[0] - moved[0], p[1] - moved[1]];
+        [0, 1].map(|i| (back[0][i] * p[0] + back[1][i] * p[1]) * place.scale + place.offset[i])
+    });
+    let [sw, sh] = window.map(f64::from);
+    let near = |i: usize| on_screen[0][i].min(on_screen[1][i]);
+    let far = |i: usize| on_screen[0][i].max(on_screen[1][i]);
+    // Of one that stands in for the real one, no pixel is worth a look.
+    let squares = place.scale >= SQUARES && picture.real.is_none();
+    let reach = if place.scale == 1.0 || squares {
+        0.0
+    } else {
+        1.0 / (place.scale * (1u64 << level) as f64)
+    };
+    TileData {
+        place: [
+            near(0) / sw * 2.0 - 1.0,
+            1.0 - near(1) / sh * 2.0,
+            far(0) / sw * 2.0 - 1.0,
+            1.0 - far(1) / sh * 2.0,
+        ]
+        .map(|v| v as f32),
+        turn: [m[0][0], m[1][0], m[0][1], m[1][1]].map(|v| v as f32),
+        offset: [(t[0] - from.x as f64) as f32, (t[1] - from.y as f64) as f32],
+        bounds: [0.0, 0.0, (size[0] - 1) as f32, (size[1] - 1) as f32],
+        reach: reach as f32,
+    }
+}
+
+fn columns(m: &Matrix) -> [[f32; 4]; 3] {
+    [0, 1, 2].map(|c| [m[0][c] as f32, m[1][c] as f32, m[2][c] as f32, 0.0])
+}
+
+fn pipelines(
+    device: &wgpu::Device,
+    looks: &wgpu::BindGroupLayout,
+    pixels: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    let module = device.create_shader_module(wgpu::include_wgsl!("draw.wgsl"));
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("draw"),
+        bind_group_layouts: &[Some(looks), Some(pixels)],
+        immediate_size: 0,
+    });
+    let attributes = wgpu::vertex_attr_array![
+        0 => Float32x4, 1 => Float32x4, 2 => Float32x2, 3 => Float32x4, 4 => Float32
+    ];
+    let tiles = wgpu::VertexBufferLayout {
+        array_stride: size_of::<TileData>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &attributes,
+    };
+    let make = |vertex: &str,
+                fragment: &str,
+                buffers: &[Option<wgpu::VertexBufferLayout>],
+                topology,
+                blend| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(fragment),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some(vertex),
+                compilation_options: Default::default(),
+                buffers,
+            },
+            primitive: wgpu::PrimitiveState {
+                topology,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(fragment),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let strip = wgpu::PrimitiveTopology::TriangleStrip;
+    let list = wgpu::PrimitiveTopology::TriangleList;
+    let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+    (
+        make("tile_corner", "tile_pixel", &[Some(tiles)], strip, None),
+        make("whole_corner", "ui_pixel", &[], list, over),
+    )
+}
+
+fn look_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    data: &wgpu::Buffer,
+    look: &Look,
+) -> wgpu::BindGroup {
+    let nothing = vec![[0f32; 4]; 8];
+    let texture = |values: &[[f32; 4]], size: [usize; 3], dimension| {
+        let size = wgpu::Extent3d {
+            width: size[0] as u32,
+            height: size[1] as u32,
+            depth_or_array_layers: size[2] as u32,
+        };
+        let descriptor = wgpu::TextureDescriptor {
+            label: Some("look"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        };
+        let bytes = bytemuck::cast_slice(values);
+        let texture =
+            device.create_texture_with_data(queue, &descriptor, Default::default(), bytes);
+        texture.create_view(&Default::default())
+    };
+    let grid = |cube: Option<&Vec<[f32; 4]>>| match cube {
+        Some(cube) => texture(cube, [CUBE; 3], wgpu::TextureDimension::D3),
+        None => texture(&nothing, [2; 3], wgpu::TextureDimension::D3),
+    };
+    let screen = match &look.output {
+        Output::Screen(screen) => Some(screen),
+        Output::Extended { .. } => None,
+    };
+    let curve = match screen {
+        Some(screen) => texture(&screen.curve, [CURVE, 1, 1], wgpu::TextureDimension::D2),
+        None => texture(&nothing, [8, 1, 1], wgpu::TextureDimension::D2),
+    };
+    let cube = grid(screen.and_then(|s| s.cube.as_ref()));
+    let proof = grid(look.proof.as_ref().and_then(|p| p.cube.as_ref()));
+    let view = |binding, view| wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    };
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("look"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: data.as_entire_binding(),
+            },
+            view(1, &curve),
+            view(2, &cube),
+            view(3, &proof),
+        ],
+    })
+}
+
+/// Draws a scene into memory.
+#[cfg(any(test, feature = "lab"))]
+pub fn into_memory(painter: &mut Painter, scene: &Scene) -> Vec<u8> {
+    let [width, height] = scene.size;
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = painter.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("memory"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: painter.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let pixel = painter
+        .format
+        .block_copy_size(None)
+        .expect("a plain colour format");
+    let row = (width * pixel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = painter.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("memory"),
+        size: u64::from(row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = painter.device.create_command_encoder(&Default::default());
+    let view = texture.create_view(&Default::default());
+    while !painter.draw(&mut encoder, &view, scene, Duration::from_secs(60)) {}
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    painter.queue.submit([encoder.finish()]);
+    buffer.map_async(wgpu::MapMode::Read, .., |result| {
+        result.expect("the picture reads back")
+    });
+    painter
+        .device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .expect("the GPU finishes");
+    let bytes = buffer.get_mapped_range(..).expect("the picture reads back");
+    bytes
+        .chunks_exact(row as usize)
+        .flat_map(|r| &r[..(width * pixel) as usize])
+        .copied()
+        .collect()
+}

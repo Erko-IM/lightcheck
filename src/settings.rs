@@ -1,0 +1,208 @@
+//! What is kept from one run to the next, in a file made to be read and
+//! edited by hand too.
+
+use crate::color::Named;
+use crate::write::Plan;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::{fs, io};
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Settings {
+    /// The colour space the screen is taken to have.
+    pub screen: Space,
+    /// Whether the system turns colours into the screen's, or lightcheck.
+    pub converter: Converter,
+    pub depth: Depth,
+    /// Spread rounding over neighbouring pixels, so that skies stay smooth.
+    pub dither: bool,
+    /// The space to preview pictures in when previewing is on.
+    pub preview: Space,
+    /// What a picture that doesn't say is taken to be in.
+    pub untagged: Named,
+    pub background: Background,
+    pub wheel: Wheel,
+    /// Buttons that go away when the pointer rests.
+    pub fade: bool,
+    pub info: bool,
+    pub window: Option<Placed>,
+    /// What was last picked for converting.
+    pub convert: Plan,
+    /// The folder converted pictures go to, if not next to the originals.
+    pub convert_to: Option<PathBuf>,
+}
+
+/// A colour space chosen by the user.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Space {
+    /// The one the system has for the screen.
+    #[default]
+    Automatic,
+    Named(Named),
+    /// An ICC profile.
+    File(PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Converter {
+    #[default]
+    Automatic,
+    System,
+    Lightcheck,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Depth {
+    #[default]
+    Automatic,
+    Eight,
+    Ten,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Background {
+    Black,
+    #[default]
+    Dark,
+    Grey,
+    White,
+}
+
+impl Background {
+    /// As light.
+    pub fn light(self) -> f32 {
+        match self {
+            Background::Black => 0.0,
+            Background::Dark => 0.012,
+            Background::Grey => 0.18,
+            Background::White => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Wheel {
+    #[default]
+    Zoom,
+    Browse,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Placed {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub maximized: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            screen: Space::Automatic,
+            converter: Converter::Automatic,
+            depth: Depth::Automatic,
+            dither: true,
+            preview: Space::Named(Named::Srgb),
+            untagged: Named::Srgb,
+            background: Background::Dark,
+            wheel: Wheel::Zoom,
+            fade: true,
+            info: false,
+            window: None,
+            convert: Plan::default(),
+            convert_to: None,
+        }
+    }
+}
+
+/// Where each system keeps an app's settings.
+fn folder() -> Option<PathBuf> {
+    let from = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(target_os = "macos") {
+        Some(from("HOME")?.join("Library/Application Support/lightcheck"))
+    } else if cfg!(windows) {
+        Some(from("APPDATA")?.join("lightcheck"))
+    } else {
+        Some(
+            from("XDG_CONFIG_HOME")
+                .or_else(|| Some(from("HOME")?.join(".config")))?
+                .join("lightcheck"),
+        )
+    }
+}
+
+impl Settings {
+    /// Those saved, or the defaults for a first run and for a file that can't
+    /// be read. One that can't is kept under another name, being edited by
+    /// hand perhaps.
+    pub fn load() -> Settings {
+        let Some(file) = folder().map(|f| f.join("settings.toml")) else {
+            return Settings::default();
+        };
+        let Ok(text) = fs::read_to_string(&file) else {
+            return Settings::default();
+        };
+        toml::from_str(&text).unwrap_or_else(|_| {
+            let _ = fs::rename(&file, file.with_extension("broken.toml"));
+            Settings::default()
+        })
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let folder = folder().ok_or(io::ErrorKind::NotFound)?;
+        fs::create_dir_all(&folder)?;
+        let text = toml::to_string(self).map_err(io::Error::other)?;
+        // Whole or not at all, also when two windows close at once.
+        let new = folder.join(format!("settings.{}.new", std::process::id()));
+        fs::write(&new, text)?;
+        fs::rename(&new, folder.join("settings.toml"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip_and_an_older_file() {
+        let settings = Settings {
+            screen: Space::File("/profiles/XG320U.icc".into()),
+            preview: Space::Named(Named::AdobeRgb),
+            window: Some(Placed {
+                x: -5,
+                y: 7,
+                w: 800,
+                h: 600,
+                maximized: true,
+            }),
+            convert: Plan {
+                longest: Some(3000),
+                space: Space::Named(Named::DisplayP3),
+                ..Plan::new("heic")
+            },
+            convert_to: Some("/converted".into()),
+            ..Settings::default()
+        };
+        let text = toml::to_string(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
+        let older: Settings = toml::from_str("dither = false").unwrap();
+        assert_eq!(
+            older,
+            Settings {
+                dither: false,
+                ..Settings::default()
+            }
+        );
+    }
+}

@@ -1,0 +1,668 @@
+//! The window's surface: which pixel format goes to the screen, who turns
+//! colours into the screen's, and putting a frame there.
+
+use crate::color::{Named, Proof, Screen};
+use crate::display::{Display, Managed};
+use crate::draw::{Look, Output, Painter, Scene};
+use crate::picture::Picture;
+use crate::settings::{Converter, Depth, Settings, Space};
+use crate::view::Place;
+use std::sync::Arc;
+use std::time::Duration;
+use wgpu::{CurrentSurfaceTexture, SurfaceColorSpace, TextureFormat};
+use winit::window::Window;
+
+/// How pixels go to the screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Route {
+    pub format: TextureFormat,
+    pub space: SurfaceColorSpace,
+    /// The system turns the colours into the screen's.
+    pub system: bool,
+    /// Values per channel, when the colours are turned here.
+    pub levels: Option<u32>,
+    /// What white is in the light a Wayland compositor is given.
+    pub white: f32,
+}
+
+/// What decides on a route.
+pub struct Wish<'a> {
+    pub settings: &'a Settings,
+    pub display: &'a Display,
+    pub full_screen: bool,
+}
+
+/// Whether this system can turn colours into the screen's, and well.
+///
+/// Windows only does with HDR or automatic colour management on. With both
+/// off it takes every screen for sRGB. On Linux a Wayland compositor that can
+/// offers the space for it.
+pub fn system_converts(display: &Display, extended: bool) -> bool {
+    extended && (!cfg!(windows) || display.managed != Managed::No)
+}
+
+pub fn route(wish: &Wish, offers: impl Fn(TextureFormat, SurfaceColorSpace) -> bool) -> Route {
+    let settings = wish.settings;
+    let extended = offers(
+        TextureFormat::Rgba16Float,
+        SurfaceColorSpace::ExtendedSrgbLinear,
+    );
+    // Windows, where it converts, lets nothing past itself: values made for a
+    // screen here it would take for sRGB, and turn a second time.
+    let system = system_converts(wish.display, extended)
+        && (cfg!(windows)
+            || match settings.converter {
+                Converter::Automatic => settings.screen == Space::Automatic,
+                Converter::System => true,
+                Converter::Lightcheck => false,
+            });
+    if system {
+        let (format, space) = (
+            TextureFormat::Rgba16Float,
+            SurfaceColorSpace::ExtendedSrgbLinear,
+        );
+        return Route {
+            format,
+            space,
+            system,
+            levels: None,
+            white: 1.0,
+        };
+    }
+    // Windows draws windows with 8 bits, and cuts off the rest of a deeper
+    // one without spreading it. Only full screen, or with Windows composing
+    // in light, do 10 bits arrive, and only where the graphics card sends the
+    // screen as many.
+    let arrives = !cfg!(windows)
+        || wish.display.bits.is_none_or(|bits| bits >= 10)
+            && (wish.full_screen || wish.display.managed != Managed::No);
+    let ten = match settings.depth {
+        Depth::Automatic => arrives,
+        Depth::Eight => false,
+        Depth::Ten => true,
+    };
+    let space = SurfaceColorSpace::Srgb;
+    let formats = [
+        TextureFormat::Rgb10a2Unorm,
+        TextureFormat::Bgra8Unorm,
+        TextureFormat::Rgba8Unorm,
+    ];
+    let format = formats[usize::from(!ten)..]
+        .iter()
+        .copied()
+        .find(|&format| offers(format, space))
+        .unwrap_or(TextureFormat::Bgra8Unorm);
+    let levels = if format == TextureFormat::Rgb10a2Unorm {
+        1024
+    } else {
+        256
+    };
+    Route {
+        format,
+        space,
+        system,
+        levels: Some(levels),
+        white: 1.0,
+    }
+}
+
+/// Mesa names light in which 1.0 is white to a Wayland compositor. From
+/// version 27 on it names Windows' own, in which white is 203 nits and 1.0 is
+/// 80 of them.
+fn white(driver: &str) -> f32 {
+    let version = driver
+        .strip_prefix("Mesa ")
+        .and_then(|rest| rest.split('.').next()?.parse::<u32>().ok());
+    if version.is_some_and(|version| version >= 27) {
+        203.0 / 80.0
+    } else {
+        1.0
+    }
+}
+
+pub struct Gpu {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
+    offered: wgpu::SurfaceCapabilities,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    route: Route,
+    white: f32,
+    painter: Painter,
+    panels: egui_wgpu::Renderer,
+    /// What the panels are drawn on, the size of the window.
+    sheet: Option<(wgpu::TextureView, wgpu::BindGroup, [u32; 2])>,
+}
+
+/// Puts the letters and symbols the panels need next on the GPU, and takes them
+/// off the list: egui stops a build with debug assertions over any left on it.
+pub fn upload(
+    renderer: &mut egui_wgpu::Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    textures: &mut egui::TexturesDelta,
+) {
+    for (id, deltas) in textures.set.drain() {
+        for delta in &deltas {
+            renderer.update_texture(device, queue, id, delta);
+        }
+    }
+}
+
+/// The panels, ready to be drawn.
+pub struct Panels {
+    pub shapes: Vec<egui::ClippedPrimitive>,
+    pub textures: egui::TexturesDelta,
+    pub scale: f32,
+}
+
+#[derive(PartialEq, Debug)]
+pub enum Drawn {
+    All,
+    /// More of the picture is on its way to the GPU.
+    Part,
+    /// The window is out of sight, or not ready.
+    Nothing,
+}
+
+impl Gpu {
+    pub fn new(
+        window: Arc<Window>,
+        wish: &Wish,
+        look: impl FnOnce(&Route) -> Look,
+    ) -> Result<Gpu, String> {
+        let mut wanted =
+            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(&window)));
+        wanted.backends = if cfg!(windows) {
+            // It takes 10 bits and HDR with every card, and Vulkan only where
+            // the card's driver does.
+            wgpu::Backends::DX12
+        } else if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        }
+        .with_env();
+        // Left to choose, it asks for a better one by its file's name alone,
+        // which Windows also looks for in the folder a picture is opened from.
+        wanted.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        // Shaders that check draws whose numbers lie in a buffer, of which
+        // there are none here, would only make the start slower.
+        wanted
+            .flags
+            .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+        let instance = wgpu::Instance::new(wanted);
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|e| e.to_string())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .map_err(|e| e.to_string())?;
+        let limits = adapter.limits();
+        let usual = wgpu::Limits::default().using_resolution(limits.clone());
+        let least = wgpu::Limits::downlevel_defaults().using_resolution(limits.clone());
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("lightcheck"),
+            required_limits: if usual.check_limits(&limits) {
+                usual
+            } else {
+                least
+            },
+            // Blocks sized for a game's textures would hold far more memory
+            // than there are tiles.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }))
+        .map_err(|e| e.to_string())?;
+        let offered = surface.get_capabilities(&adapter);
+        let white = white(&adapter.get_info().driver_info);
+        let route = Route {
+            white,
+            ..route(wish, offers(&offered))
+        };
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: route.format,
+            color_space: route.space,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: Vec::new(),
+        };
+        let painter = Painter::new(&device, &queue, route.format, look(&route));
+        let panels = egui_wgpu::Renderer::new(&device, SHEET, Default::default());
+        let gpu = Gpu {
+            window,
+            surface,
+            adapter,
+            offered,
+            device,
+            queue,
+            config,
+            route,
+            white,
+            painter,
+            panels,
+            sheet: None,
+        };
+        gpu.configure();
+        Ok(gpu)
+    }
+
+    /// The screen's own red, green, blue and white as xy, which only Windows
+    /// says.
+    pub fn primaries(&self) -> Option<[[f64; 2]; 4]> {
+        let said = self.surface.display_hdr_info(&self.adapter).chromaticity?;
+        let all = [said.red?, said.green?, said.blue?, said.white?];
+        // Zeros stand for not knowing.
+        let real = all.iter().flatten().all(|v| *v > 0.0);
+        real.then(|| all.map(|xy| xy.map(f64::from)))
+    }
+
+    /// Whether the system may be asked to turn the colours into the screen's.
+    pub fn system_converts(&self, display: &Display) -> bool {
+        system_converts(
+            display,
+            offers(&self.offered)(
+                TextureFormat::Rgba16Float,
+                SurfaceColorSpace::ExtendedSrgbLinear,
+            ),
+        )
+    }
+
+    pub fn route_for(&self, wish: &Wish) -> Route {
+        Route {
+            white: self.white,
+            ..route(wish, offers(&self.offered))
+        }
+    }
+
+    /// Takes on another route, or other colours on the same one.
+    pub fn adapt(&mut self, route: Route, look: Look) {
+        self.painter.set_look(look);
+        self.painter.set_format(route.format);
+        if route != self.route {
+            self.route = route;
+            (self.config.format, self.config.color_space) = (route.format, route.space);
+            self.configure();
+        }
+        #[cfg(target_os = "macos")]
+        self.tag_layer();
+    }
+
+    pub fn resize(&mut self, [width, height]: [u32; 2]) {
+        if width > 0 && height > 0 && [width, height] != [self.config.width, self.config.height] {
+            (self.config.width, self.config.height) = (width, height);
+            self.configure();
+        }
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        [self.config.width, self.config.height]
+    }
+
+    pub fn painter(&mut self) -> &mut Painter {
+        &mut self.painter
+    }
+
+    fn configure(&self) {
+        self.surface.configure(&self.device, &self.config);
+        #[cfg(target_os = "macos")]
+        self.tag_layer();
+    }
+
+    /// Tells macOS that values turned into the screen's own need nothing done
+    /// to them, by naming the screen's own space as theirs.
+    #[cfg(target_os = "macos")]
+    fn tag_layer(&self) {
+        // SAFETY: the layer is only told its colour space, which wgpu sets
+        // again itself whenever it configures the surface.
+        unsafe {
+            let Some(surface) = self.surface.as_hal::<wgpu::hal::api::Metal>() else {
+                return;
+            };
+            let layer = surface.render_layer().lock();
+            if self.route.system {
+                // Wide colours need no brighter-than-white range, and asking
+                // for it makes the whole screen shift.
+                layer.setWantsExtendedDynamicRangeContent(false);
+            } else if let Some(space) =
+                crate::display::mac_screen(&self.window).and_then(|s| s.colorSpace())
+            {
+                layer.setColorspace(space.CGColorSpace().as_deref());
+            }
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        picture: Option<(&Picture, u64, Place)>,
+        mut panels: Panels,
+        patience: Duration,
+    ) -> Drawn {
+        let new = &mut panels.textures;
+        upload(&mut self.panels, &self.device, &self.queue, new);
+        let frame = match self.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => {
+                Some(frame)
+            }
+            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
+                self.configure();
+                match self.surface.get_current_texture() {
+                    CurrentSurfaceTexture::Success(frame)
+                    | CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let drawn = frame.map(|frame| {
+            let size = self.size();
+            let used = !panels.shapes.is_empty();
+            if used {
+                self.draw_panels(&mut encoder, &panels, size);
+            }
+            let view = frame.texture.create_view(&Default::default());
+            let ui = self
+                .sheet
+                .as_ref()
+                .filter(|_| used)
+                .map(|(_, group, _)| group);
+            let done =
+                self.painter
+                    .draw(&mut encoder, &view, &Scene { picture, ui, size }, patience);
+            (frame, done)
+        });
+        self.queue.submit([encoder.finish()]);
+        for id in panels.textures.free.drain() {
+            self.panels.free_texture(&id);
+        }
+        match drawn {
+            Some((frame, done)) => {
+                self.window.pre_present_notify();
+                self.queue.present(frame);
+                if done { Drawn::All } else { Drawn::Part }
+            }
+            None => Drawn::Nothing,
+        }
+    }
+
+    fn draw_panels(&mut self, encoder: &mut wgpu::CommandEncoder, panels: &Panels, size: [u32; 2]) {
+        if self.sheet.as_ref().is_none_or(|(.., held)| *held != size) {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("panels"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SHEET,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let group = self.painter.group(&texture);
+            self.sheet = Some((texture.create_view(&Default::default()), group, size));
+        }
+        let (view, ..) = self.sheet.as_ref().expect("just made");
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: size,
+            pixels_per_point: panels.scale,
+        };
+        let first =
+            self.panels
+                .update_buffers(&self.device, &self.queue, encoder, &panels.shapes, &screen);
+        self.queue.submit(first);
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("panels"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        self.panels
+            .render(&mut pass.forget_lifetime(), &panels.shapes, &screen);
+    }
+}
+
+/// Panels are drawn in plain sRGB, and turned into the screen's colours with
+/// the picture.
+const SHEET: TextureFormat = TextureFormat::Rgba8Unorm;
+
+fn offers(
+    offered: &wgpu::SurfaceCapabilities,
+) -> impl Fn(TextureFormat, SurfaceColorSpace) -> bool {
+    move |format, space| {
+        space
+            .to_color_spaces()
+            .is_some_and(|space| offered.color_spaces(format).contains(space))
+    }
+}
+
+/// The colours to draw in, for a route, and what's in the way of those asked
+/// for.
+pub fn look(wish: &Wish, route: &Route, preview: bool, warn: bool) -> (Look, Option<String>) {
+    let (settings, mut problem) = (wish.settings, None);
+    let display = wish.display;
+    let of_system = || match (&display.profile, display.primaries) {
+        (Some(icc), _) => Screen::from_icc(icc),
+        (None, primaries) => primaries.and_then(Screen::of),
+    };
+    let own = match &settings.screen {
+        // The system matches them to what it knows of the screen, whatever is
+        // set here.
+        _ if route.system => of_system(),
+        Space::Automatic => of_system(),
+        Space::Named(space) => Some(Screen::named(*space)),
+        Space::File(path) => {
+            let read = std::fs::read(path)
+                .ok()
+                .and_then(|icc| Screen::from_icc(&icc));
+            if read.is_none() {
+                problem = Some(format!(
+                    "{} can't be used as a screen's profile",
+                    path.display()
+                ));
+            }
+            read.or_else(of_system)
+        }
+    };
+    let mut gamut = own.map(Arc::new);
+    let output = if route.system {
+        let white = match wish.display.managed {
+            // Windows counts in units of 80 nits.
+            Managed::Hdr { white } => white / 80.0,
+            _ => route.white,
+        };
+        Output::Extended {
+            white,
+            past: matches!(wish.display.managed, Managed::Hdr { .. }),
+        }
+    } else {
+        let screen = gamut.get_or_insert_with(|| Arc::new(Screen::named(Named::Srgb)));
+        Output::Screen(Arc::clone(screen))
+    };
+    let proof = preview.then(|| match &settings.preview {
+        Space::Automatic => None,
+        Space::Named(space) => Some(Proof::named(*space)),
+        Space::File(path) => {
+            let read = std::fs::read(path)
+                .ok()
+                .and_then(|icc| Proof::from_icc(&icc));
+            if read.is_none() {
+                problem = Some(format!("{} can't be previewed", path.display()));
+            }
+            read
+        }
+    });
+    let look = Look {
+        output,
+        gamut,
+        proof: proof.flatten().map(Arc::new),
+        warn,
+        levels: route.levels.filter(|_| settings.dither),
+        behind: settings.background.light(),
+    };
+    (look, problem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(format: TextureFormat, space: SurfaceColorSpace) -> bool {
+        match format {
+            TextureFormat::Rgba16Float => space == SurfaceColorSpace::ExtendedSrgbLinear,
+            TextureFormat::Rgb10a2Unorm | TextureFormat::Bgra8Unorm => {
+                space == SurfaceColorSpace::Srgb
+            }
+            _ => false,
+        }
+    }
+
+    fn plain(format: TextureFormat, space: SurfaceColorSpace) -> bool {
+        format == TextureFormat::Bgra8Unorm && space == SurfaceColorSpace::Srgb
+    }
+
+    #[test]
+    fn what_a_screen_shows_is_only_said_where_it_is_known() {
+        let settings = Settings::default();
+        let mut display = Display {
+            managed: Managed::Yes,
+            ..Display::default()
+        };
+        let known = |display: &Display| {
+            let wish = Wish {
+                settings: &settings,
+                display,
+                full_screen: false,
+            };
+            let (look, _) = look(&wish, &route(&wish, wide), false, false);
+            look.gamut.map(|gamut| gamut.covers(Named::AdobeRgb))
+        };
+        assert_eq!(known(&display), None);
+        display.primaries = Some(Named::AdobeRgb.primaries());
+        assert!(known(&display).is_some_and(|part| part > 0.999));
+        display.primaries = Some(Named::Srgb.primaries());
+        assert!(known(&display).is_some_and(|part| (0.7..0.8).contains(&part)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_matches_the_colours_whatever_is_set_where_it_does_at_all() {
+        let settings = Settings {
+            screen: Space::Named(Named::AdobeRgb),
+            converter: Converter::Lightcheck,
+            ..Settings::default()
+        };
+        let display = Display {
+            managed: Managed::Yes,
+            ..Display::default()
+        };
+        let wish = Wish {
+            settings: &settings,
+            display: &display,
+            full_screen: false,
+        };
+        assert!(route(&wish, wide).system);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_screen_named_by_hand_is_never_left_to_the_system() {
+        let settings = Settings {
+            screen: Space::Named(Named::AdobeRgb),
+            ..Settings::default()
+        };
+        let display = Display {
+            managed: Managed::Yes,
+            ..Display::default()
+        };
+        let wish = Wish {
+            settings: &settings,
+            display: &display,
+            full_screen: true,
+        };
+        let route = route(&wish, wide);
+        assert!(!route.system);
+        assert_eq!(
+            (route.format, route.levels),
+            (TextureFormat::Rgb10a2Unorm, Some(1024))
+        );
+    }
+
+    #[test]
+    fn a_system_that_converts_gets_light_and_no_dither() {
+        let settings = Settings::default();
+        let display = Display {
+            managed: Managed::Yes,
+            ..Display::default()
+        };
+        let wish = Wish {
+            settings: &settings,
+            display: &display,
+            full_screen: false,
+        };
+        let route = route(&wish, wide);
+        assert_eq!(
+            (route.format, route.system, route.levels),
+            (TextureFormat::Rgba16Float, true, None)
+        );
+    }
+
+    #[test]
+    fn a_plain_surface_still_works() {
+        let settings = Settings {
+            depth: Depth::Ten,
+            ..Settings::default()
+        };
+        let display = Display::default();
+        let wish = Wish {
+            settings: &settings,
+            display: &display,
+            full_screen: true,
+        };
+        let route = route(&wish, plain);
+        assert_eq!(
+            (route.format, route.system, route.levels),
+            (TextureFormat::Bgra8Unorm, false, Some(256))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_window_gets_eight_bits_and_full_screen_ten() {
+        let settings = Settings::default();
+        let display = Display::default();
+        let format = |full_screen| {
+            route(
+                &Wish {
+                    settings: &settings,
+                    display: &display,
+                    full_screen,
+                },
+                wide,
+            )
+            .format
+        };
+        assert_eq!(format(false), TextureFormat::Bgra8Unorm);
+        assert_eq!(format(true), TextureFormat::Rgb10a2Unorm);
+    }
+}

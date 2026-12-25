@@ -1,0 +1,168 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! Fast photo viewer that shows and converts pictures in their true colours.
+
+mod app;
+#[cfg(any(test, feature = "lab"))]
+mod broken;
+mod color;
+mod command;
+mod convert;
+mod display;
+mod draw;
+#[cfg(test)]
+mod drawtest;
+mod exif;
+mod files;
+mod finder;
+mod folder;
+mod gpu;
+mod loader;
+#[cfg(target_os = "macos")]
+mod memory;
+mod pattern;
+mod picture;
+#[cfg(feature = "lab")]
+mod pixels;
+mod read;
+mod settings;
+#[cfg(feature = "lab")]
+mod shot;
+mod table;
+mod tags;
+mod ui;
+mod view;
+mod write;
+mod xmp;
+
+use app::{App, Event};
+use std::ffi::OsString;
+use std::io::stdout;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use winit::event_loop::EventLoop;
+
+fn main() -> ExitCode {
+    // Windows also looks for libraries in the folder an app is started in, which
+    // is that of the photo, whoever put what else there.
+    // SAFETY: the name is empty, which takes that folder out, and ends in a zero.
+    #[cfg(windows)]
+    let _ =
+        unsafe { windows::Win32::System::LibraryLoader::SetDllDirectoryW(windows::core::w!("")) };
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let first = arguments
+        .first()
+        .and_then(|first| first.to_str())
+        .unwrap_or_default();
+    if first.starts_with('-') {
+        command::attach_terminal();
+    }
+    let rest = arguments.get(1..).unwrap_or_default();
+    match first {
+        "--version" => command::say(stdout(), concat!("lightcheck ", env!("CARGO_PKG_VERSION"))),
+        "--help" => command::say(stdout(), command::HELP),
+        "--formats" => command::formats(),
+        "--convert" => return command::convert(rest),
+        "--time" => return timed(rest),
+        #[cfg(feature = "lab")]
+        "--shot" => return shot::command(rest),
+        #[cfg(feature = "lab")]
+        "--break" => return broken::command(rest),
+        #[cfg(feature = "lab")]
+        "--pixels" => return pixels::command(rest),
+        _ if first.starts_with('-') && !first.starts_with("-psn") => {
+            eprintln!("lightcheck: {first} is not something it knows, --help says what is");
+            return ExitCode::from(2);
+        }
+        _ => {
+            // Launched from Finder, macOS may add its own number for the process.
+            let files = arguments
+                .iter()
+                .filter(|a| !a.to_string_lossy().starts_with("-psn"));
+            return window(files.map(PathBuf::from).collect());
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn window(files: Vec<PathBuf>) -> ExitCode {
+    match run(files) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("lightcheck: {why}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("lightcheck can't open a window")
+                .set_description(&why)
+                .show();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(files: Vec<PathBuf>) -> Result<(), String> {
+    let events = EventLoop::<Event>::with_user_event()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let proxy = events.create_proxy();
+    let _listener = finder::Listener::new({
+        let proxy = proxy.clone();
+        move |files| {
+            let _ = proxy.send_event(Event::Open(files));
+        }
+    });
+    let mut app = App::new(settings::Settings::load(), proxy);
+    // Reading starts now, so that the picture and the window are ready about
+    // the same time.
+    app.open(files);
+    events.run_app(&mut app).map_err(|e| e.to_string())?;
+    app.trouble().map_or(Ok(()), |why| Err(why.into()))
+}
+
+/// `--time`: how long each file takes to be ready to draw, the first time and
+/// at best in five.
+fn timed(files: &[OsString]) -> ExitCode {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut fine = true;
+    for path in files.iter().map(Path::new) {
+        let ask = read::Ask {
+            page: 0,
+            untagged: color::Named::Srgb,
+            stop: &stop,
+        };
+        let mut times = Vec::new();
+        let mut said = String::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let picture = read::Input::open(path, &stop).and_then(|input| input.read(&ask));
+            let picture = picture.map(picture::Picture::ready);
+            times.push(start.elapsed().as_secs_f64() * 1e3);
+            said = match picture {
+                Ok(p) => {
+                    let [w, h] = p.upright();
+                    let more = [(p.pages, "pages"), (p.frames(), "frames")]
+                        .iter()
+                        .filter(|(count, _)| *count > 1)
+                        .map(|(count, what)| format!(", {count} {what}"))
+                        .collect::<String>();
+                    format!(
+                        "{w} x {h}, {}, {} bits, {}{more}",
+                        p.format, p.bits, p.source.name
+                    )
+                }
+                Err(why) => {
+                    fine = false;
+                    why.to_string()
+                }
+            };
+        }
+        let (first, best) = (times[0], times.iter().copied().fold(f64::MAX, f64::min));
+        let path = path.display();
+        let line = format_args!("{first:6.0} ms first, {best:4.0} at best  {path}  {said}");
+        command::say(std::io::stdout(), line);
+    }
+    if fine {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

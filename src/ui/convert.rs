@@ -1,0 +1,260 @@
+//! Converting the picture on the screen, or all in its folder.
+
+use super::settings::{pick, space, title};
+use super::{QUIET, State};
+use crate::app::{Act, Core};
+use crate::convert::Batch;
+use crate::files;
+use crate::write::sheet::fitted;
+use crate::write::{Colors, Depth, KINDS, Keep, Loss, Plan, find};
+use egui::{ComboBox, DragValue, ProgressBar, RichText, ScrollArea, Slider, Ui, vec2};
+
+pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
+    let mut new = core.settings.clone();
+    ScrollArea::vertical().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        title(ui, "Convert");
+        core.ui.all &= core.files.len() > 1;
+        if core.files.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut core.ui.all, false, "This picture");
+                ui.selectable_value(
+                    &mut core.ui.all,
+                    true,
+                    format!("All {} here", core.files.len()),
+                );
+            });
+        }
+        let page = core
+            .shown
+            .as_ref()
+            .map(|s| (s.key.page + 1, s.picture.pages));
+        let some = match page {
+            _ if core.ui.all => "Of a file with several pages, the first.".into(),
+            Some((page, pages)) if pages > 1 => format!("Page {page} of its {pages}."),
+            _ => String::new(),
+        };
+        if !some.is_empty() {
+            ui.label(RichText::new(some).color(QUIET));
+        }
+        plan(ui, &mut new.convert, core);
+
+        ui.label("Save");
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(new.convert_to.is_none(), "Next to the original")
+                .clicked()
+            {
+                new.convert_to = None;
+            }
+            let name = new
+                .convert_to
+                .as_ref()
+                .map(|to| to.file_name().unwrap_or(to.as_os_str()).to_string_lossy());
+            let text = name.map_or("In a folder…".into(), |name| format!("In {name}"));
+            if ui
+                .selectable_label(new.convert_to.is_some(), text)
+                .clicked()
+                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+            {
+                new.convert_to = Some(folder);
+            }
+        });
+
+        ui.add_space(10.0);
+        match &core.batch {
+            Some(batch) if !batch.over() => running(ui, batch, acts),
+            over => {
+                let ready = core.shown.is_some() || core.ui.all;
+                let text = if core.ui.all {
+                    format!("Convert {} pictures", core.files.len())
+                } else {
+                    "Convert".into()
+                };
+                let button = egui::Button::new(RichText::new(text).size(15.0));
+                let wide = vec2(ui.available_width(), 34.0);
+                if ui
+                    .add_enabled_ui(ready, |ui| ui.add_sized(wide, button))
+                    .inner
+                    .clicked()
+                {
+                    acts.push(Act::StartConverting);
+                }
+                if let Some(batch) = over {
+                    result(ui, batch, acts);
+                }
+            }
+        }
+    });
+    if new != core.settings {
+        acts.push(Act::Apply(Box::new(new)));
+    }
+}
+
+fn plan(ui: &mut Ui, plan: &mut Plan, core: &Core) {
+    let kind = find(&plan.format).unwrap_or(&KINDS[0]);
+    ui.label("To");
+    ComboBox::from_id_salt("format")
+        .selected_text(kind.name)
+        .width(ui.available_width())
+        .height(420.0)
+        .show_ui(ui, |ui| {
+            for kind in KINDS {
+                ui.selectable_value(&mut plan.format, kind.id.into(), kind.name);
+            }
+        });
+    if kind.loss == Loss::Either {
+        ui.checkbox(&mut plan.lossless, "Every pixel exact, in a larger file");
+    }
+    if kind.loses(plan) {
+        ui.label("Quality");
+        ui.spacing_mut().slider_width = ui.available_width() - 60.0;
+        ui.add(Slider::new(&mut plan.quality, 1..=100));
+    }
+    if kind.depths.len() > 1 {
+        ui.label("Bits per colour");
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut plan.depth, None, "As the picture has");
+            for &depth in kind.depths {
+                let text = if depth == Depth::Float {
+                    "Float".into()
+                } else {
+                    depth.bits().to_string()
+                };
+                ui.selectable_value(&mut plan.depth, Some(depth), text);
+            }
+        });
+    }
+    match kind.colors {
+        Colors::Any | Colors::Hdr => space(
+            ui,
+            "into",
+            "Colour space",
+            &mut plan.space,
+            "The picture's own",
+        ),
+        Colors::Srgb => {
+            ui.label(RichText::new("In sRGB, as this format can't say otherwise.").color(QUIET));
+        }
+        Colors::Light => {
+            let text = if kind.id == "hdr" {
+                "As light in sRGB's colours, with room above white."
+            } else {
+                "As light, with room above white."
+            };
+            ui.label(RichText::new(text).color(QUIET));
+        }
+    }
+
+    ui.label("Size");
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(plan.longest.is_none(), "Full")
+            .clicked()
+        {
+            plan.longest = None;
+        }
+        if ui
+            .selectable_label(plan.longest.is_some(), "At most")
+            .clicked()
+        {
+            plan.longest = plan.longest.or(Some(3000));
+        }
+        if let Some(longest) = &mut plan.longest {
+            ui.add(
+                DragValue::new(longest)
+                    .range(16..=100_000)
+                    .speed(10.0)
+                    .suffix(" pixels long"),
+            );
+        }
+    });
+    if let Some(shown) = core
+        .shown
+        .as_ref()
+        .filter(|_| plan.longest.is_some() && !core.ui.all)
+    {
+        let [w, h] = fitted(shown.upright(), plan.longest);
+        ui.label(RichText::new(format!("{w} x {h}")).color(QUIET));
+    }
+    if kind.id == "ico" {
+        ui.label(RichText::new("In an icon's sizes, 256 x 256 at most.").color(QUIET));
+    }
+
+    if !kind.details {
+        ui.label("Photo details");
+        ui.label(RichText::new("None: this format is written without them.").color(QUIET));
+        return;
+    }
+    pick(
+        ui,
+        "Photo details",
+        &mut plan.keep,
+        &[
+            (Keep::Everything, "Keep"),
+            (Keep::AllButPlace, "Without the place"),
+            (Keep::Nothing, "None"),
+        ],
+    );
+}
+
+fn running(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {
+    let (count, total) = (batch.done().count(), batch.total());
+    if total > 1 {
+        ui.add(ProgressBar::new(count as f32 / total as f32).text(format!("{count} of {total}")));
+    } else {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Converting");
+        });
+    }
+    if batch.stopped() {
+        ui.label(RichText::new("Stopping").color(QUIET));
+    } else if ui.button("Stop").clicked() {
+        acts.push(Act::StopConverting);
+    }
+}
+
+fn result(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {
+    let done = batch.done();
+    ui.add_space(6.0);
+    match &done.made[..] {
+        [] => {}
+        [one] => {
+            let size = std::fs::metadata(one)
+                .map_or(String::new(), |m| format!(", {}", State::size(m.len())));
+            ui.label(format!(
+                "Saved as {}{size}",
+                one.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        many => {
+            ui.label(format!("{} saved", many.len()));
+        }
+    }
+    if let Some(last) = done.made.last()
+        && ui.button(format!("Show in {}", files::MANAGER)).clicked()
+    {
+        acts.push(Act::Reveal(last.clone()));
+    }
+    if batch.stopped() {
+        ui.label(RichText::new("Stopped").color(QUIET));
+    }
+    // The rest would only make the panel slow.
+    const LISTED: usize = 50;
+    for (all, what) in [
+        (&done.part, "only in part"),
+        (&done.failed, "not converted"),
+    ] {
+        if !all.is_empty() {
+            ui.label(format!("{} {what}:", all.len()));
+        }
+        for (path, why) in all.iter().take(LISTED) {
+            ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+            ui.label(RichText::new(why).color(QUIET));
+        }
+        if all.len() > LISTED {
+            ui.label(format!("and {} more", all.len() - LISTED));
+        }
+    }
+}

@@ -1,0 +1,6 @@
+/target
+.DS_Store
+lightcheck-setup.exe
+lightcheck.deb
+lightcheck.AppImage
+lightcheck.dmg

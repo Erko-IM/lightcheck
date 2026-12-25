@@ -1,0 +1,227 @@
+//! The window itself, on Windows. All other tests draw without one, so only
+//! this one shows that what they draw gets to the screen.
+#![cfg(windows)]
+
+use std::fs;
+use std::path::Path;
+use std::process::{Child, Command};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR};
+
+/// Asks for something again and again until it is there.
+fn wait<T>(seconds: u64, mut ask: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(there) = ask() {
+            return Some(there);
+        }
+        if start.elapsed() > Duration::from_secs(seconds) {
+            return None;
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+fn find(title: &str) -> Option<HWND> {
+    // SAFETY: the title lives until the call is over.
+    unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(title)) }.ok()
+}
+
+/// The picture: a quarter each of red, green, blue and white.
+const FOUR: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
+
+/// What the screen shows of the inside of a window.
+struct Shot {
+    size: [usize; 2],
+    /// Blue, green, red and a byte that means nothing, from the top down.
+    pixels: Vec<u8>,
+}
+
+impl Shot {
+    fn of(window: HWND) -> Shot {
+        let (mut inside, mut corner) = (RECT::default(), POINT::default());
+        // SAFETY: all that is made here is given back here, and there is as
+        // much room for the pixels as the header says.
+        unsafe {
+            GetClientRect(window, &raw mut inside).expect("a window that is open");
+            let _ = ClientToScreen(window, &raw mut corner);
+            let (w, h) = (inside.right, inside.bottom);
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            let before = SelectObject(memory, bitmap.into());
+            let copied = BitBlt(
+                memory,
+                0,
+                0,
+                w,
+                h,
+                Some(screen),
+                corner.x,
+                corner.y,
+                SRCCOPY,
+            );
+            SelectObject(memory, before);
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let size = [w as usize, h as usize];
+            let mut pixels = vec![0; size[0] * size[1] * 4];
+            let to = Some(pixels.as_mut_ptr().cast());
+            GetDIBits(
+                memory,
+                bitmap,
+                0,
+                h as u32,
+                to,
+                &raw mut info,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory);
+            ReleaseDC(None, screen);
+            copied.expect("a screen that can be copied");
+            Shot { size, pixels }
+        }
+    }
+
+    /// Red, green and blue so far from the middle.
+    fn at(&self, x: isize, y: isize) -> [u8; 3] {
+        let [w, h] = self.size;
+        let (x, y) = (
+            (w / 2).saturating_add_signed(x),
+            (h / 2).saturating_add_signed(y),
+        );
+        let p = &self.pixels[(y.min(h - 1) * w + x.min(w - 1)) * 4..][..3];
+        [p[2], p[1], p[0]]
+    }
+
+    /// Where it isn't the picture in the middle, as high as the window: the
+    /// place, what is there and what belongs there.
+    fn wrong(&self) -> Vec<([isize; 2], [u8; 3], [u8; 3])> {
+        let edge = self.size[1] as isize / 2;
+        let row = |x: isize| [[-x, -50], [x, -50], [-x, 50], [x, 50]];
+        let mut places: Vec<_> = row(50).into_iter().zip(FOUR).collect();
+        places.extend(row(edge - 20).into_iter().zip(FOUR));
+        places.extend([-1, 1].map(|side| ([side * (edge + 20), 0], [0; 3])));
+        // A screen has colours of its own, but red stays more red than others.
+        let right = |(got, want): (u8, u8)| if want > 0 { got > 160 } else { got < 110 };
+        places
+            .into_iter()
+            .map(|(at, want)| (at, self.at(at[0], at[1]), want))
+            .filter(|(_, got, want)| !got.iter().copied().zip(*want).all(right))
+            .collect()
+    }
+
+    /// Into the build's folder, for a person to look at.
+    fn save(&self, name: &str) {
+        let folder = Path::new(env!("CARGO_BIN_EXE_lightcheck"))
+            .parent()
+            .unwrap();
+        let file = fs::File::create(folder.join(name)).unwrap();
+        let mut png = png::Encoder::new(file, self.size[0] as u32, self.size[1] as u32);
+        png.set_color(png::ColorType::Rgb);
+        let pixels = self.pixels.as_chunks::<4>().0;
+        let pixels: Vec<u8> = pixels.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
+        let mut png = png.write_header().unwrap();
+        png.write_image_data(&pixels).unwrap();
+    }
+}
+
+/// Gone with the test, however that ends.
+struct App(Child);
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_picture_gets_to_the_screen() {
+    // SAFETY: a call without anything of ours in it.
+    if unsafe { GetPixel(GetDC(None), 0, 0) }.0 == CLR_INVALID {
+        eprintln!("nobody is logged in to see a window, so there is none to test");
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("lightcheck-window-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    // Larger than any window, so that it always fills one from top to bottom.
+    let side = 2400;
+    let quarter = |i: usize| i % side / (side / 2) + i / side / (side / 2) * 2;
+    let pixels = (0..side * side).flat_map(|i| FOUR[quarter(i)]);
+    let mut picture = format!("P6\n{side} {side}\n255\n").into_bytes();
+    picture.extend(pixels);
+    fs::write(folder.join("four.ppm"), picture).unwrap();
+
+    let start = Command::new(env!("CARGO_BIN_EXE_lightcheck"))
+        .arg(folder.join("four.ppm"))
+        // Where it keeps its settings, as nobody's own are to matter.
+        .env("APPDATA", &folder)
+        .spawn();
+    let mut app = App(start.unwrap());
+    let window = wait(60, || {
+        assert!(find("lightcheck can't open a window").is_none(), "it can't");
+        find("four.ppm - lightcheck")
+    });
+    let window = window.expect("a window with the picture's name");
+    // The screen itself is looked at, so nothing may lie on the window.
+    let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: a window and numbers.
+    unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, still) }.unwrap();
+
+    let fills = |not: [usize; 2], name: &str| {
+        let there = wait(30, || {
+            Some(Shot::of(window)).filter(|shot| shot.size != not && shot.wrong().is_empty())
+        });
+        let shot = there.unwrap_or_else(|| {
+            let shot = Shot::of(window);
+            shot.save(name);
+            panic!("{name}, {:?}, shows {:?}", shot.size, shot.wrong());
+        });
+        shot.save(name);
+        shot.size
+    };
+    let size = fills([0; 2], "window.png");
+
+    // Lower and wider, so that the picture before stretched onto it, which
+    // Windows shows until there is a new one, isn't taken for the new one.
+    let in_place = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: a window and numbers.
+    unsafe { SetWindowPos(window, None, 0, 0, 700, 300, in_place) }.unwrap();
+    fills(size, "window-flat.png");
+
+    // Pressed and never let go: a release sent like this would overtake the
+    // letter that Windows makes of the press.
+    let press_s = || {
+        // SAFETY: a message with no more than numbers in it.
+        unsafe { PostMessageW(Some(window), WM_KEYDOWN, WPARAM(0x53), LPARAM(0x1f_0001)) }.unwrap();
+    };
+    press_s();
+    // The picture makes room for them.
+    let settings = wait(10, || (!Shot::of(window).wrong().is_empty()).then_some(()));
+    assert!(settings.is_some(), "the settings don't open");
+    sleep(Duration::from_secs(1));
+    Shot::of(window).save("window-settings.png");
+    press_s();
+    fills([0; 2], "window-again.png");
+
+    // SAFETY: a message without anything in it.
+    unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    let end = wait(20, || app.0.try_wait().unwrap());
+    assert!(end.expect("a closed window ends it").success());
+    let _ = fs::remove_dir_all(&folder);
+}

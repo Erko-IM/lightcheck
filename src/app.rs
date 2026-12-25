@@ -1,0 +1,1560 @@
+//! The app: what is open, what is on the screen, and what each key, click
+//! and turn of the wheel does.
+//!
+//! `Core` knows nothing of windows, so that all of it can also be drawn into
+//! memory. `App` puts it in one.
+
+use crate::color::{Kind, Named, Source};
+use crate::convert::{Batch, Job, Work};
+use crate::display::{Display, Managed};
+use crate::draw::{self, Look};
+use crate::files;
+use crate::folder;
+use crate::gpu::{self, Drawn, Gpu, Panels, Route, Wish};
+use crate::loader::{self, Key, Loaded, Loader};
+use crate::pattern;
+use crate::picture::Picture;
+use crate::settings::{Placed, Settings, Space, Wheel};
+use crate::ui;
+use crate::view::{Frame, Place, View, Zoom};
+use crate::write::sheet::{Samples, Sheet};
+use crate::write::{self, Depth, Plan};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{
+    ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent,
+};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::keyboard::{Key as Pressed, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::monitor::MonitorHandle;
+use winit::window::{Fullscreen, Theme, Window, WindowId};
+
+/// What happens away from the window.
+pub enum Event {
+    Loaded,
+    Open(Vec<PathBuf>),
+    /// The pictures among all that was to be opened, and whether that was one
+    /// folder.
+    Found(Vec<PathBuf>, bool),
+    /// The pictures in a folder, listed for this one of them.
+    Listed(PathBuf, Vec<PathBuf>),
+    /// One more picture is converted, or none will be any more.
+    Converted,
+}
+
+/// What a key, a button or a menu asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    Open,
+    Go(isize),
+    First,
+    Last,
+    Page(isize),
+    Fit,
+    FullSize,
+    ZoomIn,
+    ZoomOut,
+    Rotate { clockwise: bool },
+    FullScreen,
+    Preview,
+    Warn,
+    Pattern,
+    Settings,
+    Info,
+    Convert,
+    StartConverting,
+    StopConverting,
+    Copy,
+    Reveal(PathBuf),
+    Trash,
+    Apply(Box<Settings>),
+    Close,
+}
+
+/// The picture on the screen.
+pub struct OnScreen {
+    pub key: Key,
+    pub picture: Arc<Picture>,
+    pub id: u64,
+    /// Why the picture itself can't be read, where this is only the small one
+    /// its file has for a quick look.
+    pub only: Option<String>,
+    /// Of a moving picture, which one is on, and since when.
+    pub frame: usize,
+    since: Instant,
+}
+
+const PREVIEW_ONLY: &str =
+    "Only the preview kept in this file. The picture itself can't be read, see the info  (I)";
+/// Said when a file ends before its picture does.
+const CUT_SHORT: &str = "Part of this picture is missing, as its file ends early";
+
+impl OnScreen {
+    fn new(key: Key, picture: Arc<Picture>, id: u64) -> OnScreen {
+        OnScreen {
+            key,
+            picture,
+            id,
+            only: None,
+            frame: 0,
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether this is only one to look at until the real one is there.
+    fn stands_in(&self) -> bool {
+        self.picture.real.is_some() && self.only.is_none()
+    }
+
+    /// How large the picture is as stored, which it is from the start: one to
+    /// look at until the real one is there stands in for it.
+    pub fn size(&self) -> [usize; 2] {
+        match self.picture.real {
+            Some(real) if self.stands_in() => real,
+            _ => self.picture.size,
+        }
+    }
+
+    /// The same as it is meant to be seen.
+    pub fn upright(&self) -> [usize; 2] {
+        self.picture.turn.turned(self.size())
+    }
+
+    /// What is to be drawn now, and its number.
+    pub fn now(&self) -> (&Picture, u64) {
+        (self.picture.frame(self.frame), self.id + self.frame as u64)
+    }
+
+    /// Moves a moving picture on to where it is by now. Gives how long until
+    /// it moves again.
+    fn play(&mut self) -> Option<Duration> {
+        if self.picture.frames() == 1 {
+            return None;
+        }
+        loop {
+            let stays = self
+                .picture
+                .frame(self.frame)
+                .stays
+                .max(Duration::from_millis(5));
+            let left = stays.saturating_sub(self.since.elapsed());
+            if !left.is_zero() {
+                return Some(left);
+            }
+            self.frame = (self.frame + 1) % self.picture.frames();
+            self.since += stays;
+            // Out of sight for a while, it goes on from where it was.
+            if self.since.elapsed() > stays + Duration::from_secs(1) {
+                self.since = Instant::now();
+            }
+        }
+    }
+}
+
+pub struct Core {
+    pub settings: Settings,
+    pub display: Display,
+    pub files: Vec<PathBuf>,
+    pub index: usize,
+    /// The list is all there is in a folder, rather than what was picked.
+    pub whole: bool,
+    /// Asked for, and there once it has loaded.
+    pub asked: Option<Key>,
+    pub shown: Option<OnScreen>,
+    /// The test for 10 bits, over whatever is open.
+    pub pattern: Option<(Picture, [u32; 2])>,
+    pub failed: Option<(Key, String)>,
+    pub view: View,
+    /// Turned by hand, for as long as the app runs.
+    quarters: HashMap<PathBuf, u8>,
+    pub preview: bool,
+    pub warn: bool,
+    pub full_screen: bool,
+    /// Files can be dropped on the window, which winit can't take on Wayland.
+    pub drops: bool,
+    pub route: Option<Route>,
+    /// How much of these spaces the screen shows, 0 to 1, if that is known.
+    pub covers: Option<[(Named, f64); 3]>,
+    pub system_converts: bool,
+    pub problem: Option<String>,
+    pub ui: ui::State,
+    pub batch: Option<Batch>,
+    pub loader: Loader,
+    /// When the picture asked for was.
+    pub since: Instant,
+    pub pointer: [f64; 2],
+}
+
+impl Core {
+    pub fn new(settings: Settings, wake: impl Fn() + Send + Sync + 'static) -> Core {
+        Core {
+            loader: Loader::new(settings.untagged, wake),
+            settings,
+            display: Display::default(),
+            files: Vec::new(),
+            index: 0,
+            whole: false,
+            asked: None,
+            shown: None,
+            pattern: None,
+            failed: None,
+            view: View::default(),
+            quarters: HashMap::new(),
+            preview: false,
+            warn: false,
+            full_screen: false,
+            drops: true,
+            route: None,
+            covers: None,
+            system_converts: false,
+            problem: None,
+            ui: ui::State::default(),
+            batch: None,
+            since: Instant::now(),
+            pointer: [0.0; 2],
+        }
+    }
+
+    pub fn wish(&self) -> Wish<'_> {
+        Wish {
+            settings: &self.settings,
+            display: &self.display,
+            full_screen: self.full_screen,
+        }
+    }
+
+    pub fn look(&mut self, route: &Route) -> Look {
+        let wish = self.wish();
+        let (preview, warn) = (self.preview, self.warn);
+        let (mut look, problem) = draw::hands().install(|| gpu::look(&wish, route, preview, warn));
+        self.route = Some(*route);
+        self.problem = problem;
+        self.covers = look.gamut.as_ref().map(|gamut| {
+            [Named::AdobeRgb, Named::DisplayP3, Named::Srgb]
+                .map(|space| (space, gamut.covers(space)))
+        });
+        if self.pattern.is_some() {
+            // Spread out, the steps it is about would be gone.
+            (look.levels, look.proof, look.warn) = (None, None, false);
+        }
+        look
+    }
+
+    /// Asks for picture `index` of the list, and its neighbours after it.
+    pub fn go_to(&mut self, index: usize, page: usize) {
+        let Some(path) = self.files.get(index) else {
+            return;
+        };
+        // The one in the direction of travel is the likelier next.
+        let forward = index >= self.index;
+        self.index = index;
+        let key = Key {
+            path: path.clone(),
+            page,
+        };
+        let mut keys = vec![key.clone()];
+        let count = self.files.len();
+        let (one, other) = if forward {
+            (1, count - 1)
+        } else {
+            (count - 1, 1)
+        };
+        for step in [one, other] {
+            let near = Key {
+                path: self.files[(index + step) % count].clone(),
+                page: 0,
+            };
+            if !keys.contains(&near) {
+                keys.push(near);
+            }
+        }
+        self.asked = Some(key);
+        self.since = Instant::now();
+        self.loader.want(keys);
+        self.arrived();
+    }
+
+    /// Puts the picture asked for on the screen, if it is there by now. Gives
+    /// whether anything is new on it.
+    pub fn arrived(&mut self) -> bool {
+        let Some(key) = self.asked.clone() else {
+            return false;
+        };
+        let loaded = self.loader.get(&key);
+        loaded.is_some_and(|loaded| self.put(key, loaded))
+    }
+
+    fn put(&mut self, key: Key, loaded: Loaded) -> bool {
+        let on = self.shown.as_ref().filter(|on| on.key == key);
+        let next = match loaded {
+            // Read anew, what is on stays until all of the new one is there.
+            Loaded::Early(..) if on.is_some() => return false,
+            Loaded::Picture(picture, id) | Loaded::Early(picture, id) => {
+                OnScreen::new(key, picture, id)
+            }
+            Loaded::Only(picture, id, why) => OnScreen {
+                only: Some(why),
+                ..OnScreen::new(key, picture, id)
+            },
+            Loaded::Failed(why) => {
+                self.ui.unsay(&[PREVIEW_ONLY, CUT_SHORT]);
+                self.shown = None;
+                self.failed = Some((key, why));
+                return true;
+            }
+        };
+        if let Some(on) = on {
+            if on.id == next.id && on.only == next.only {
+                return false;
+            }
+            // It may be of another size now: the same part of it stays in
+            // sight.
+            self.view.resized(on.upright()[0], next.upright()[0]);
+        } else {
+            let quarters = self.quarters.get(&next.key.path).copied().unwrap_or(0);
+            self.view = View {
+                quarters,
+                ..View::default()
+            };
+        }
+        // What was said of the last picture isn't true of this one.
+        self.ui.unsay(&[PREVIEW_ONLY, CUT_SHORT]);
+        if next.only.is_some() {
+            self.ui.say(PREVIEW_ONLY.into());
+        } else if next.picture.short {
+            self.ui.say(CUT_SHORT.into());
+        }
+        loader::let_go(self.shown.replace(next));
+        self.failed = None;
+        true
+    }
+
+    /// The part of the window left for the picture.
+    pub fn frame(&self, [w, h]: [u32; 2], scale: f64) -> Frame {
+        let side = f64::from(self.ui.side_width()) * scale;
+        Frame {
+            x: 0.0,
+            y: 0.0,
+            w: (f64::from(w) - side).max(1.0),
+            h: f64::from(h).max(1.0),
+        }
+    }
+
+    pub fn place(&self, frame: Frame) -> Option<Place> {
+        let shown = self.shown.as_ref()?;
+        Some(self.view.place(shown.size(), shown.picture.turn, frame))
+    }
+
+    fn zoom_to(&mut self, scale: f64, at: [f64; 2], frame: Frame) {
+        if let Some(place) = self.place(frame) {
+            self.view.zoom_to(scale, at, place, frame);
+        }
+    }
+
+    /// Zooms by a factor around the pointer. Going down past all of the
+    /// picture ends at it.
+    pub fn zoom_by(&mut self, factor: f64, at: [f64; 2], frame: Frame) {
+        let Some(place) = self.place(frame) else {
+            return;
+        };
+        let fit = View::fit(place.size, frame);
+        let scale = place.scale * factor;
+        // 100% is easy to miss, and what one mostly looks for.
+        let passes = |stop: f64| {
+            (place.scale < stop && scale > stop) || (place.scale > stop && scale < stop)
+        };
+        if factor < 1.0 && place.scale >= fit && scale <= fit {
+            self.view.zoom = Zoom::Fit;
+        } else {
+            self.zoom_to(if passes(1.0) { 1.0 } else { scale }, at, frame);
+        }
+    }
+
+    pub fn step_zoom(&mut self, up: bool, frame: Frame) {
+        if let Some(place) = self.place(frame) {
+            let fit = View::fit(place.size, frame);
+            let scale = View::step(place.scale, up, fit);
+            if (scale - fit).abs() < 1e-9 {
+                self.view.zoom = Zoom::Fit;
+            } else {
+                self.zoom_to(
+                    scale,
+                    [frame.x + frame.w / 2.0, frame.y + frame.h / 2.0],
+                    frame,
+                );
+            }
+        }
+    }
+
+    pub fn fit_or_full(&mut self, at: [f64; 2], frame: Frame) {
+        let Some(place) = self.place(frame) else {
+            return;
+        };
+        if (place.scale - 1.0).abs() < 1e-9 && View::fit(place.size, frame) < 1.0 {
+            self.view.zoom = Zoom::Fit;
+        } else {
+            self.zoom_to(1.0, at, frame);
+        }
+    }
+
+    /// The test for 10 bits, a pixel of it on each of the screen's.
+    fn make_pattern(&self, frame: Frame) -> (Picture, [u32; 2]) {
+        let size = [frame.w as u32, frame.h as u32];
+        let own = match (&self.settings.screen, &self.display.profile) {
+            (Space::Named(space), _) => Some(Source::named(*space)),
+            (Space::File(path), _) => std::fs::read(path)
+                .ok()
+                .and_then(|icc| Source::from_icc(&icc)),
+            (Space::Automatic, Some(icc)) => Source::from_icc(icc),
+            (Space::Automatic, None) => None,
+        };
+        // Only a space of matrix and curves has values to start from.
+        let own = own.filter(|own| matches!(own.kind, Kind::Curves(_)));
+        let own = own.unwrap_or_else(|| Source::named(Named::Srgb));
+        let picture = || pattern::picture(size.map(|v| v as usize), own).ready();
+        (draw::hands().install(picture), size)
+    }
+
+    fn rotate(&mut self, clockwise: bool) {
+        self.view.rotate(clockwise);
+        if let Some(shown) = &self.shown {
+            self.quarters
+                .insert(shown.key.path.clone(), self.view.quarters);
+        }
+    }
+
+    /// What there is to convert: the picture shown, or all in the list.
+    pub fn jobs(&self) -> Vec<Job> {
+        let job = |path: &PathBuf, page: usize| Job {
+            from: path.clone(),
+            page,
+            quarters: self.quarters.get(path).copied().unwrap_or(0),
+        };
+        if self.ui.all {
+            return self.files.iter().map(|path| job(path, 0)).collect();
+        }
+        self.shown
+            .iter()
+            .map(|shown| job(&shown.key.path, shown.key.page))
+            .collect()
+    }
+
+    /// The picture for the clipboard, where everyone takes it for sRGB.
+    fn copied(&self) -> Option<egui::ColorImage> {
+        let shown = self.shown.as_ref()?;
+        let plan = Plan {
+            depth: Some(Depth::Eight),
+            space: Space::Named(Named::Srgb),
+            ..Plan::new("png")
+        };
+        // Of a moving picture, only the first is copied.
+        let kind = write::Kind {
+            moves: false,
+            ..*write::find(&plan.format)?
+        };
+        let (never, quarters) = (AtomicBool::new(false), self.view.quarters);
+        let sheet = || Sheet::new(&shown.picture, &plan, &kind, quarters, &never);
+        let sheet = draw::hands().install(sheet).ok()?;
+        let Samples::Eight(samples) = &sheet.samples else {
+            return None;
+        };
+        Some(if sheet.channels == 4 {
+            egui::ColorImage::from_rgba_unmultiplied(sheet.size, samples)
+        } else {
+            egui::ColorImage::from_rgb(sheet.size, samples)
+        })
+    }
+
+    /// The picture on the screen, or the one whose name is there because it
+    /// can't be read. `None` while the title already names another.
+    pub fn seen(&self) -> Option<&Key> {
+        let failed = self.failed.as_ref().map(|(key, _)| key);
+        let seen = self.shown.as_ref().map(|shown| &shown.key).or(failed);
+        seen.filter(|key| self.files.get(self.index) == Some(&key.path))
+    }
+
+    /// Takes the picture seen off the list, as its file is gone.
+    fn forget(&mut self) {
+        if self.seen().is_none() {
+            return;
+        }
+        (self.shown, self.failed) = (None, None);
+        self.files.remove(self.index);
+        self.asked = None;
+        if !self.files.is_empty() {
+            self.go_to(self.index.min(self.files.len() - 1), 0);
+        }
+    }
+}
+
+struct Shown {
+    window: Arc<Window>,
+    gpu: Gpu,
+    egui: egui_winit::State,
+}
+
+pub struct App {
+    pub core: Core,
+    proxy: EventLoopProxy<Event>,
+    shown: Option<Shown>,
+    modifiers: ModifiersState,
+    /// Where the pointer was, while it drags the picture.
+    dragging: Option<[f64; 2]>,
+    click: Option<(Instant, [f64; 2])>,
+    /// How far a swipe across has gone, and whether it has turned the page.
+    swipe: (f64, bool),
+    /// When the fingers of a swipe were taken off. macOS lets it glide on from
+    /// there, which reaches us as another one's start.
+    let_go: Option<Instant>,
+    gliding: bool,
+    /// How far a wheel has turned towards the next picture, 1 being there.
+    turned: f32,
+    /// Files let go of over the window, which come one at a time.
+    dropped: Vec<PathBuf>,
+    /// The screen the window is on.
+    screen: Option<MonitorHandle>,
+    wake_at: Option<Instant>,
+    placed: Option<Placed>,
+    /// Settings that changed since they were saved.
+    unsaved: bool,
+    /// A folder is being listed.
+    listing: bool,
+    /// Asked to close while pictures were being converted.
+    leaving: bool,
+    /// When the screen was last asked whether HDR is on.
+    looked: Instant,
+    trouble: Option<String>,
+}
+
+impl App {
+    pub fn new(settings: Settings, proxy: EventLoopProxy<Event>) -> App {
+        let loaded = proxy.clone();
+        App {
+            core: Core::new(settings, move || {
+                let _ = loaded.send_event(Event::Loaded);
+            }),
+            proxy,
+            shown: None,
+            modifiers: ModifiersState::empty(),
+            dragging: None,
+            click: None,
+            swipe: (0.0, false),
+            let_go: None,
+            gliding: false,
+            turned: 0.0,
+            dropped: Vec::new(),
+            screen: None,
+            wake_at: None,
+            placed: None,
+            unsaved: false,
+            listing: false,
+            leaving: false,
+            looked: Instant::now(),
+            trouble: None,
+        }
+    }
+
+    /// Why no window could be made, once the app is over.
+    pub fn trouble(&self) -> Option<&str> {
+        self.trouble.as_deref()
+    }
+
+    /// One picture brings its folder along. Several, and folders, are looked
+    /// at on their own.
+    pub fn open(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let whole = paths.len() == 1;
+        if whole && !paths[0].is_dir() {
+            let path = std::path::absolute(&paths[0]).unwrap_or_else(|_| paths[0].clone());
+            let path = folder::as_stored(&path);
+            self.found(vec![path.clone()], true);
+            self.list(path);
+            return;
+        }
+        // Mostly this takes no time, and the first picture is read while the
+        // window opens. A slow disk isn't waited for.
+        let proxy = self.proxy.clone();
+        let (send, found) = std::sync::mpsc::sync_channel(0);
+        std::thread::spawn(move || {
+            let inside = |path: PathBuf| match path.is_dir() {
+                true => folder::inside(&path),
+                false => vec![path],
+            };
+            let files = paths.into_iter().flat_map(inside).collect();
+            if let Err(late) = send.send(files) {
+                let _ = proxy.send_event(Event::Found(late.0, whole));
+            }
+        });
+        if let Ok(files) = found.recv_timeout(Duration::from_millis(50)) {
+            self.found(files, whole);
+        }
+    }
+
+    fn found(&mut self, files: Vec<PathBuf>, whole: bool) {
+        if files.is_empty() {
+            self.core.ui.say("There are no pictures in there".into());
+            return;
+        }
+        self.core.files = files;
+        self.core.index = 0;
+        self.core.whole = whole;
+        self.core.go_to(0, 0);
+        self.title();
+    }
+
+    /// Lists a picture's folder away from the window: a slow disk, or one on
+    /// the network, takes its time.
+    fn list(&mut self, path: PathBuf) {
+        self.listing = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let files = folder::around(&path);
+            let _ = proxy.send_event(Event::Listed(path, files));
+        });
+    }
+
+    fn title(&self) {
+        let Some(shown) = &self.shown else { return };
+        let name = self
+            .core
+            .files
+            .get(self.core.index)
+            .and_then(|p| p.file_name());
+        let title = name.map_or("lightcheck".into(), |name| {
+            format!("{} - lightcheck", name.to_string_lossy())
+        });
+        shown.window.set_title(&title);
+    }
+
+    fn scale(&self) -> f64 {
+        self.shown
+            .as_ref()
+            .map_or(1.0, |shown| shown.window.scale_factor())
+    }
+
+    fn frame(&self) -> Frame {
+        let size = self
+            .shown
+            .as_ref()
+            .map_or([1, 1], |shown| shown.window.inner_size().into());
+        self.core.frame(size, self.scale())
+    }
+
+    fn redraw(&self) {
+        if let Some(shown) = &self.shown {
+            shown.window.request_redraw();
+        }
+    }
+
+    fn act(&mut self, act: Act, events: &ActiveEventLoop) {
+        let frame = self.frame();
+        let core = &mut self.core;
+        match act {
+            Act::Open => {
+                // As cameras write them too: Linux tells IMG_1.JPG from *.jpg.
+                let ends: Vec<String> = crate::read::ends()
+                    .flat_map(|end| [end.to_string(), end.to_uppercase()])
+                    .collect();
+                let mut dialog = rfd::FileDialog::new().add_filter("Pictures", &ends);
+                if !cfg!(target_os = "macos") {
+                    dialog = dialog.add_filter("All files", &["*"]);
+                }
+                if let Some(folder) = core.files.get(core.index).and_then(|p| p.parent()) {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(shown) = &self.shown {
+                    dialog = dialog.set_parent(&shown.window);
+                }
+                if let Some(files) = dialog.pick_files() {
+                    self.open(files);
+                }
+            }
+            Act::Go(by) if !core.files.is_empty() => {
+                let count = core.files.len() as isize;
+                core.go_to((core.index as isize + by).rem_euclid(count) as usize, 0);
+                self.title();
+            }
+            Act::Go(_) => {}
+            Act::First | Act::Last if !core.files.is_empty() => {
+                core.go_to(
+                    if act == Act::First {
+                        0
+                    } else {
+                        core.files.len() - 1
+                    },
+                    0,
+                );
+                self.title();
+            }
+            Act::First | Act::Last => {}
+            Act::Page(by) => {
+                if let Some(shown) = &core.shown {
+                    let (page, count) =
+                        (shown.key.page as isize + by, shown.picture.pages as isize);
+                    if (0..count).contains(&page) {
+                        core.go_to(core.index, page as usize);
+                    }
+                }
+            }
+            Act::Fit => core.view.zoom = Zoom::Fit,
+            Act::FullSize => {
+                let on_picture = self.shown.as_ref().is_some_and(|shown| {
+                    let context = shown.egui.egui_ctx();
+                    context.input(|i| i.pointer.has_pointer()) && !context.is_pointer_over_egui()
+                });
+                let middle = [frame.x + frame.w / 2.0, frame.y + frame.h / 2.0];
+                core.zoom_to(1.0, if on_picture { core.pointer } else { middle }, frame);
+            }
+            Act::ZoomIn | Act::ZoomOut => core.step_zoom(act == Act::ZoomIn, frame),
+            Act::Rotate { clockwise } => core.rotate(clockwise),
+            Act::FullScreen => {
+                if let Some(shown) = &self.shown {
+                    let to = (!core.full_screen).then_some(Fullscreen::Borderless(None));
+                    shown.window.set_fullscreen(to);
+                }
+            }
+            Act::Preview | Act::Warn => {
+                let on = if act == Act::Preview {
+                    &mut core.preview
+                } else {
+                    &mut core.warn
+                };
+                *on = !*on;
+                let on = *on;
+                core.ui.say(match (act == Act::Preview, on) {
+                    (true, true) => {
+                        format!("Previewed as {}", ui::space_name(&core.settings.preview))
+                    }
+                    (true, false) => "No preview".into(),
+                    (false, true) if core.covers.is_none() && !core.preview => {
+                        "The desktop doesn't say what this screen can show".into()
+                    }
+                    (false, true) => "Colours that don't fit are marked".into(),
+                    (false, false) => "Nothing is marked".into(),
+                });
+                self.adapt();
+            }
+            Act::Pattern => {
+                core.pattern = if core.pattern.is_some() {
+                    None
+                } else {
+                    Some(core.make_pattern(frame))
+                };
+                self.adapt();
+            }
+            Act::Settings => core.ui.toggle(ui::Side::Settings),
+            Act::Info => {
+                core.settings.info = !core.settings.info;
+            }
+            Act::Convert => core.ui.toggle(ui::Side::Convert),
+            Act::StartConverting => {
+                let settings = &core.settings;
+                let work = Work {
+                    jobs: core.jobs(),
+                    plan: settings.convert.clone(),
+                    folder: settings.convert_to.clone(),
+                    untagged: settings.untagged,
+                };
+                let proxy = self.proxy.clone();
+                self.leaving = false;
+                core.batch = Some(Batch::start(work, move || {
+                    let _ = proxy.send_event(Event::Converted);
+                }));
+            }
+            Act::StopConverting => {
+                if let Some(batch) = &core.batch {
+                    batch.stop();
+                }
+            }
+            Act::Copy if core.shown.as_ref().is_some_and(OnScreen::stands_in) => {
+                core.ui
+                    .say("This picture is still being read. Copy it in a moment".into());
+            }
+            Act::Copy => {
+                if let (Some(shown), Some(image)) = (&self.shown, core.copied()) {
+                    shown.egui.egui_ctx().copy_image(image);
+                    core.ui.say("Copied".into());
+                }
+            }
+            Act::Reveal(path) => files::reveal(&path),
+            Act::Trash => {
+                let Some(path) = core.seen().map(|key| key.path.clone()) else {
+                    return;
+                };
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                match files::trash(&path) {
+                    Ok(()) => {
+                        core.ui.say(format!("{name} is in the {}", files::TRASH));
+                        core.forget();
+                        self.title();
+                    }
+                    Err(why) => core
+                        .ui
+                        .say(format!("{name} can't go to the {}: {why}", files::TRASH)),
+                }
+            }
+            Act::Apply(settings) => {
+                let old = std::mem::replace(&mut core.settings, *settings);
+                let new = &core.settings;
+                if new.untagged != old.untagged {
+                    core.loader.again(new.untagged);
+                }
+                self.unsaved = true;
+                // How a picture is converted changes nothing on the screen.
+                let shows_same = Settings {
+                    convert: old.convert.clone(),
+                    convert_to: old.convert_to.clone(),
+                    ..new.clone()
+                };
+                if shows_same != old {
+                    self.adapt();
+                }
+            }
+            Act::Close if core.ui.menu.is_some() => core.ui.menu = None,
+            Act::Close => {
+                if core.pattern.is_some() {
+                    return self.act(Act::Pattern, events);
+                }
+                if core.ui.side.is_some() {
+                    core.ui.side = None;
+                } else if core.full_screen {
+                    self.act(Act::FullScreen, events);
+                } else {
+                    self.leave(events);
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    /// Takes on the settings, the screen the window is on, and full screen.
+    fn adapt(&mut self) {
+        let Some(shown) = &mut self.shown else { return };
+        self.screen = shown.window.current_monitor();
+        let mut display = Display::of(&shown.window);
+        if display.managed != Managed::No && display.profile.is_none() {
+            display.primaries = shown.gpu.primaries();
+        }
+        self.core.display = display;
+        self.core.system_converts = shown.gpu.system_converts(&self.core.display);
+        let route = {
+            let wish = self.core.wish();
+            shown.gpu.route_for(&wish)
+        };
+        let look = self.core.look(&route);
+        shown.gpu.adapt(route, look);
+        shown.window.request_redraw();
+    }
+
+    /// Windows doesn't say so when HDR is switched on or off under a window
+    /// that keeps the focus, and white is then too bright or too dark.
+    fn look_again(&mut self) {
+        if !cfg!(windows) || self.looked.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.looked = Instant::now();
+        let managed = self.shown.as_ref().map(|s| Display::of(&s.window).managed);
+        if managed.is_some_and(|managed| managed != self.core.display.managed) {
+            self.adapt();
+        }
+    }
+
+    /// Closes the window. While pictures are being converted it takes asking
+    /// twice, as those left would not be.
+    fn leave(&mut self, events: &ActiveEventLoop) {
+        let core = &mut self.core;
+        let running = core.batch.as_ref().filter(|batch| !batch.over());
+        if let Some(batch) = running
+            && !std::mem::replace(&mut self.leaving, true)
+        {
+            let (count, total) = (batch.done().count(), batch.total());
+            core.ui.side = Some(ui::Side::Convert);
+            core.ui.say(format!(
+                "{count} of {total} converted so far. Close again to stop"
+            ));
+            return self.redraw();
+        }
+        events.exit();
+    }
+
+    /// Notes where the window is, for the next run. In full screen it is
+    /// nowhere of its own.
+    fn note_place(&mut self) {
+        let Some(shown) = &self.shown else { return };
+        if self.core.full_screen || shown.window.is_minimized() == Some(true) {
+            return;
+        }
+        let maximized = shown.window.is_maximized();
+        let at = shown.window.outer_position().unwrap_or_default();
+        // As large as it looks: opened on a screen with another scale, it is
+        // made larger or smaller on its way to its own.
+        let size: LogicalSize<u32> = shown
+            .window
+            .inner_size()
+            .to_logical(shown.window.scale_factor());
+        let now = Placed {
+            x: at.x,
+            y: at.y,
+            w: size.width,
+            h: size.height,
+            maximized,
+        };
+        self.placed = Some(match self.placed {
+            // Maximized, it keeps the place it goes back to.
+            Some(before) if maximized => Placed {
+                maximized,
+                ..before
+            },
+            _ => now,
+        });
+    }
+
+    fn draw(&mut self, events: &ActiveEventLoop) {
+        let frame = self.frame();
+        let Some(shown) = &mut self.shown else { return };
+        shown.gpu.resize(shown.window.inner_size().into());
+        let context = shown.egui.egui_ctx().clone();
+        let input = shown.egui.take_egui_input(&shown.window);
+        let mut acts = Vec::new();
+        let core = &mut self.core;
+        let output = context.run_ui(input, |ui| ui::show(ui, core, frame, &mut acts));
+        shown
+            .egui
+            .handle_platform_output(&shown.window, output.platform_output);
+        let panels = Panels {
+            shapes: context.tessellate(output.shapes, output.pixels_per_point),
+            textures: output.textures_delta,
+            scale: output.pixels_per_point,
+        };
+        let more = !acts.is_empty();
+        for act in acts {
+            self.act(act, events);
+        }
+        // Not at every step of a slider being pulled.
+        if self.unsaved && !context.egui_is_using_pointer() {
+            self.unsaved = false;
+            let _ = self.core.settings.save();
+        }
+        let frame = self.frame();
+        if self
+            .core
+            .pattern
+            .as_ref()
+            .is_some_and(|(_, size)| *size != [frame.w as u32, frame.h as u32])
+        {
+            self.core.pattern = Some(self.core.make_pattern(frame));
+            if let Some(shown) = &mut self.shown {
+                shown.gpu.painter().keep_only(&[]);
+            }
+        }
+        let place = self.core.place(frame);
+        let moves = self.core.shown.as_mut().and_then(OnScreen::play);
+        let Some(shown) = &mut self.shown else { return };
+        let mut picture = self
+            .core
+            .shown
+            .as_ref()
+            .zip(place)
+            .map(|(on_screen, place)| {
+                let (picture, id) = on_screen.now();
+                (picture, id, place.of(picture.size))
+            });
+        if let Some((_, id, _)) = picture {
+            shown.gpu.painter().keep_only(&[0, id]);
+        }
+        if let Some((pattern, _)) = &self.core.pattern {
+            let whole = View {
+                zoom: Zoom::By(1.0),
+                ..View::default()
+            };
+            picture = Some((pattern, 0, whole.place(pattern.size, pattern.turn, frame)));
+        }
+        let drawn = shown.gpu.draw(picture, panels, Duration::from_millis(12));
+        if more || drawn == Drawn::Part {
+            shown.window.request_redraw();
+        }
+        let mut delay = output
+            .viewport_output
+            .values()
+            .map(|v| v.repaint_delay)
+            .chain(moves)
+            .min()
+            .unwrap_or(Duration::MAX);
+        if drawn == Drawn::Nothing {
+            // Out of sight, no screen sets the pace.
+            delay = delay.max(Duration::from_millis(250));
+        }
+        if delay.is_zero() {
+            shown.window.request_redraw();
+        } else {
+            self.wake_at = Instant::now().checked_add(delay);
+        }
+    }
+
+    fn make_window(&mut self, events: &ActiveEventLoop) -> Result<Shown, String> {
+        let screen = events
+            .primary_monitor()
+            .or_else(|| events.available_monitors().next());
+        let mut wanted = Window::default_attributes()
+            .with_title("lightcheck")
+            .with_theme(Some(Theme::Dark))
+            .with_min_inner_size(LogicalSize::new(360.0, 240.0))
+            .with_visible(cfg!(target_os = "macos"));
+        match self
+            .core
+            .settings
+            .window
+            .filter(|placed| on_a_screen(placed, events))
+        {
+            Some(placed) => {
+                self.placed = Some(placed);
+                wanted = wanted
+                    .with_position(PhysicalPosition::new(placed.x, placed.y))
+                    .with_inner_size(LogicalSize::new(placed.w, placed.h))
+                    .with_maximized(placed.maximized);
+            }
+            None => {
+                if let Some(screen) = screen {
+                    let (size, at) = (screen.size(), screen.position());
+                    let part = |side: u32| (f64::from(side) * 0.75) as u32;
+                    let inner = PhysicalSize::new(part(size.width), part(size.height));
+                    wanted = wanted
+                        .with_inner_size(inner.to_logical::<f64>(screen.scale_factor()))
+                        .with_position(PhysicalPosition::new(
+                            at.x + (size.width - inner.width) as i32 / 2,
+                            at.y + (size.height - inner.height) as i32 / 3,
+                        ));
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            const SIDE: u32 = 64;
+            let icon = include_bytes!(concat!(env!("OUT_DIR"), "/window-icon.rgba")).to_vec();
+            wanted = wanted.with_window_icon(winit::window::Icon::from_rgba(icon, SIDE, SIDE).ok());
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            // The name desktops find the entry among the apps by.
+            use winit::platform::{
+                wayland::WindowAttributesExtWayland,
+                x11::{ActiveEventLoopExtX11, WindowAttributesExtX11},
+            };
+            wanted = WindowAttributesExtWayland::with_name(wanted, "lightcheck", "lightcheck");
+            wanted = WindowAttributesExtX11::with_name(wanted, "lightcheck", "lightcheck");
+            // One that could be seen through has pixels of 8 bits a colour,
+            // whatever the screen's are.
+            wanted = wanted.with_transparent(events.is_x11() && crate::display::deep_x11());
+            self.core.drops = events.is_x11();
+        }
+        let window = Arc::new(events.create_window(wanted).map_err(|e| e.to_string())?);
+        self.core.display = Display::of(&window);
+        let core = &mut self.core;
+        let (settings, display) = (core.settings.clone(), core.display.clone());
+        let wish = Wish {
+            settings: &settings,
+            display: &display,
+            full_screen: false,
+        };
+        let gpu = Gpu::new(Arc::clone(&window), &wish, |route| core.look(route))?;
+        core.system_converts = gpu.system_converts(&core.display);
+        let context = egui::Context::default();
+        ui::style(&context);
+        let scale = Some(window.scale_factor() as f32);
+        let egui = egui_winit::State::new(
+            context,
+            egui::ViewportId::ROOT,
+            &window,
+            scale,
+            Some(Theme::Dark),
+            Some(8192),
+        );
+        Ok(Shown { window, gpu, egui })
+    }
+
+    fn key(&mut self, key: &Pressed, repeat: bool, events: &ActiveEventLoop) {
+        let command = if cfg!(target_os = "macos") {
+            self.modifiers.super_key()
+        } else {
+            self.modifiers.control_key()
+        };
+        let act = match key {
+            Pressed::Named(named) => match named {
+                NamedKey::ArrowRight
+                | NamedKey::ArrowDown
+                | NamedKey::Space
+                | NamedKey::BrowserForward => Act::Go(1),
+                // The key a Mac calls delete, with command as in Finder. Held
+                // down, it does nothing more.
+                NamedKey::Backspace if command && repeat => return,
+                NamedKey::Backspace if command => Act::Trash,
+                NamedKey::Delete if !repeat => Act::Trash,
+                NamedKey::ArrowLeft
+                | NamedKey::ArrowUp
+                | NamedKey::Backspace
+                | NamedKey::BrowserBack => Act::Go(-1),
+                NamedKey::PageDown => self.page_or_go(1),
+                NamedKey::PageUp => self.page_or_go(-1),
+                NamedKey::Home => Act::First,
+                NamedKey::End => Act::Last,
+                NamedKey::Escape if !repeat => Act::Close,
+                NamedKey::F11 | NamedKey::Enter if !repeat => Act::FullScreen,
+                _ => return,
+            },
+            Pressed::Character(text) => match (text.to_lowercase().as_str(), command) {
+                ("o", _) => Act::Open,
+                (",", true) | ("s", false) => Act::Settings,
+                ("q" | "w", true) => return self.leave(events),
+                ("m", true) if cfg!(target_os = "macos") => {
+                    if let Some(shown) = &self.shown {
+                        shown.window.set_minimized(true);
+                    }
+                    return;
+                }
+                ("+" | "=", _) => Act::ZoomIn,
+                ("-", _) => Act::ZoomOut,
+                ("0", _) => Act::Fit,
+                ("1", _) => Act::FullSize,
+                ("f", _) if !repeat => Act::FullScreen,
+                ("r", false) => Act::Rotate {
+                    clockwise: !self.modifiers.shift_key(),
+                },
+                ("i", _) => Act::Info,
+                ("p", false) => Act::Preview,
+                ("g", false) => Act::Warn,
+                ("t", false) => Act::Pattern,
+                ("e", _) => Act::Convert,
+                ("c", true) if !repeat => Act::Copy,
+                _ => return,
+            },
+            _ => return,
+        };
+        self.act(act, events);
+    }
+
+    /// Through a file's own pictures while there are more, and then on.
+    fn page_or_go(&self, by: isize) -> Act {
+        let more = self.core.shown.as_ref().is_some_and(|shown| {
+            (0..shown.picture.pages as isize).contains(&(shown.key.page as isize + by))
+        });
+        if more { Act::Page(by) } else { Act::Go(by) }
+    }
+
+    fn wheel(&mut self, delta: MouseScrollDelta, phase: TouchPhase, events: &ActiveEventLoop) {
+        const GLIDE: Duration = Duration::from_millis(50);
+        let frame = self.frame();
+        let at = self.core.pointer;
+        let zooms = self.modifiers.control_key() || self.modifiers.super_key();
+        match delta {
+            MouseScrollDelta::LineDelta(x, y) => {
+                let tilted = x.abs() > y.abs();
+                if tilted || (self.core.settings.wheel == Wheel::Browse && !zooms) {
+                    let by = if tilted { -x } else { -y };
+                    if by * self.turned < 0.0 {
+                        self.turned = 0.0;
+                    }
+                    // A touchpad turns it by a small part at a time.
+                    self.turned += by;
+                    if self.turned.abs() >= 1.0 {
+                        self.act(Act::Go(self.turned as isize), events);
+                        self.turned = 0.0;
+                    }
+                } else {
+                    self.core
+                        .zoom_by(1.25f64.powf(f64::from(y).clamp(-4.0, 4.0)), at, frame);
+                }
+            }
+            MouseScrollDelta::PixelDelta(by) => {
+                let scale = self.scale();
+                let place = self.core.place(frame);
+                let larger = place.is_some_and(|p| {
+                    p.size[0] * p.scale > frame.w + 1.0 || p.size[1] * p.scale > frame.h + 1.0
+                });
+                if zooms {
+                    self.core.zoom_by((by.y / scale / 200.0).exp(), at, frame);
+                } else if larger {
+                    if let Some(place) = place {
+                        self.core.view.pan([by.x, by.y], place, frame);
+                    }
+                } else {
+                    if phase == TouchPhase::Started {
+                        let glides = self.let_go.is_some_and(|at| at.elapsed() < GLIDE);
+                        if !glides {
+                            self.swipe = (0.0, false);
+                        }
+                        self.let_go = None;
+                        self.gliding = glides;
+                    }
+                    self.swipe.0 += by.x / scale;
+                    if !self.swipe.1 && self.swipe.0.abs() > 60.0 {
+                        self.swipe.1 = true;
+                        let on = if self.swipe.0 < 0.0 { 1 } else { -1 };
+                        self.act(Act::Go(on), events);
+                    }
+                    if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                        self.let_go = (!self.gliding).then(Instant::now);
+                        self.gliding = false;
+                    }
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    fn button(&mut self, button: MouseButton, pressed: bool, events: &ActiveEventLoop) {
+        const TWICE: Duration = Duration::from_millis(400);
+        let at = self.core.pointer;
+        match (button, pressed) {
+            (MouseButton::Left, true) => {
+                let near = |a: [f64; 2]| (a[0] - at[0]).hypot(a[1] - at[1]) < 6.0;
+                if self
+                    .click
+                    .take()
+                    .is_some_and(|(when, a)| when.elapsed() < TWICE && near(a))
+                {
+                    self.core.fit_or_full(at, self.frame());
+                } else {
+                    self.click = Some((Instant::now(), at));
+                    self.dragging = Some(at);
+                }
+            }
+            (MouseButton::Left, false) => self.dragging = None,
+            (MouseButton::Right, true) if self.core.pattern.is_none() => {
+                let scale = self.scale();
+                self.core.ui.menu =
+                    Some(egui::pos2((at[0] / scale) as f32, (at[1] / scale) as f32));
+            }
+            (MouseButton::Back, true) => self.act(Act::Go(-1), events),
+            (MouseButton::Forward, true) => self.act(Act::Go(1), events),
+            (MouseButton::Middle, true) => self.act(Act::FullScreen, events),
+            _ => {}
+        }
+        self.core.ui.dragging = self.dragging.is_some();
+        self.redraw();
+    }
+}
+
+/// Whether enough of a window's top would be in sight to take hold of.
+fn on_a_screen(placed: &Placed, events: &ActiveEventLoop) -> bool {
+    events.available_monitors().any(|screen| {
+        let (at, size) = (screen.position(), screen.size());
+        let (right, bottom) = (at.x + size.width as i32, at.y + size.height as i32);
+        placed.x + 100 < right
+            && placed.x + placed.w as i32 - 100 > at.x
+            && placed.y >= at.y - 10
+            && placed.y + 50 < bottom
+    })
+}
+
+impl ApplicationHandler<Event> for App {
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            self.wake_at = None;
+            self.redraw();
+        }
+    }
+
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.shown.is_some() {
+            return;
+        }
+        match self.make_window(events) {
+            Ok(shown) => {
+                #[cfg(target_os = "macos")]
+                crate::finder::quit_closes(&shown.window);
+                self.shown = Some(shown);
+            }
+            Err(why) => {
+                self.trouble = Some(why);
+                events.exit();
+                return;
+            }
+        }
+        self.title();
+        self.draw(events);
+        if let Some(shown) = &self.shown {
+            // Shown only now that it has something in it.
+            shown.window.set_visible(true);
+        }
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
+        match event {
+            Event::Loaded => {
+                if self.core.arrived() {
+                    self.redraw();
+                }
+            }
+            Event::Open(files) => {
+                self.open(files);
+                if let Some(shown) = &self.shown {
+                    // From the Dock too, where it would stay otherwise.
+                    shown.window.set_minimized(false);
+                    shown.window.focus_window();
+                }
+                self.redraw();
+            }
+            Event::Found(files, whole) => {
+                self.found(files, whole);
+                self.redraw();
+            }
+            Event::Listed(path, files) => {
+                self.listing = false;
+                let core = &mut self.core;
+                let current = core.files.get(core.index).cloned();
+                if current.as_ref() != Some(&path) {
+                    // One has gone on since, or thrown one away: once more.
+                    if core.whole
+                        && let Some(current) = current
+                    {
+                        self.list(current);
+                    }
+                } else if let Some(index) = files.iter().position(|p| same(p, &path)) {
+                    let page = core.asked.as_ref().map_or(0, |key| key.page);
+                    core.files = files;
+                    core.files[index] = path;
+                    core.index = index;
+                    core.go_to(index, page);
+                    self.redraw();
+                }
+            }
+            Event::Converted => {
+                let core = &self.core;
+                // Those next to the originals are now in the folder too.
+                if core.whole
+                    && core
+                        .batch
+                        .as_ref()
+                        .is_some_and(|batch| batch.over() && !batch.done().made.is_empty())
+                    && core.settings.convert_to.is_none()
+                    && let Some(path) = core.files.get(core.index)
+                {
+                    self.list(path.clone());
+                }
+                self.redraw();
+            }
+        }
+        let _ = events;
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Some(shown) = &mut self.shown else { return };
+        // macOS says that it is over only after the last change of size.
+        let now = shown.window.fullscreen().is_some();
+        if now != self.core.full_screen {
+            self.core.full_screen = now;
+            self.adapt();
+        }
+        let Some(shown) = &mut self.shown else { return };
+        if event == WindowEvent::RedrawRequested {
+            return self.draw(events);
+        }
+        let response = shown.egui.on_window_event(&shown.window, &event);
+        if response.repaint {
+            shown.window.request_redraw();
+        }
+        let over = shown.egui.egui_ctx().is_pointer_over_egui();
+        let typing = shown.egui.egui_ctx().text_edit_focused();
+        // Tab gives a button the focus, and then these two press it.
+        let presses = shown.egui.egui_ctx().egui_wants_keyboard_input()
+            && matches!(&event, WindowEvent::KeyboardInput { event, .. } if matches!(
+                event.logical_key,
+                Pressed::Named(NamedKey::Space | NamedKey::Enter)
+            ));
+        match event {
+            WindowEvent::CloseRequested => self.leave(events),
+            WindowEvent::Resized(_) => {
+                self.note_place();
+                self.redraw();
+            }
+            WindowEvent::Moved(_) => {
+                self.note_place();
+                // Dragged to another screen, which has other colours.
+                if let Some(shown) = &self.shown
+                    && shown.window.current_monitor() != self.screen
+                {
+                    self.adapt();
+                }
+            }
+            // The profile of a screen, or HDR, may have been switched in the
+            // meantime.
+            WindowEvent::Focused(true) => {
+                self.adapt();
+                // So may the pictures, by a program for editing them, and there
+                // may be more of them.
+                self.core.loader.look_again();
+                let core = &self.core;
+                if core.whole
+                    && !self.listing
+                    && let Some(path) = core.files.get(core.index)
+                {
+                    self.list(path.clone());
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.adapt(),
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::Occluded(false) => self.redraw(),
+            WindowEvent::DroppedFile(path) => self.dropped.push(path),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed && !typing && !presses => {
+                let key = latin(&event.logical_key, event.physical_key);
+                self.key(&key, event.repeat, events);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.look_again();
+                let at = [position.x, position.y];
+                self.core.pointer = at;
+                self.core.ui.moved();
+                if let Some(from) = self.dragging {
+                    let frame = self.frame();
+                    if let Some(place) = self.core.place(frame) {
+                        self.core
+                            .view
+                            .pan([at[0] - from[0], at[1] - from[1]], place, frame);
+                    }
+                    self.dragging = Some(at);
+                }
+                self.redraw();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.core.ui.left();
+                self.redraw();
+            }
+            WindowEvent::MouseWheel { delta, phase, .. } if !over => {
+                self.wheel(delta, phase, events)
+            }
+            WindowEvent::MouseInput { state, button, .. }
+                if !over || state == ElementState::Released =>
+            {
+                self.button(button, state == ElementState::Pressed, events);
+            }
+            WindowEvent::PinchGesture { delta, .. } if !over && delta.is_finite() => {
+                let (at, frame) = (self.core.pointer, self.frame());
+                self.core.zoom_by((1.0 + delta).clamp(0.5, 2.0), at, frame);
+                self.redraw();
+            }
+            WindowEvent::DoubleTapGesture { .. } if !over => {
+                self.core.fit_or_full(self.core.pointer, self.frame());
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    /// Also when macOS quits the app, which it does without closing the window.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(batch) = &self.core.batch {
+            // What is just being written would stay behind unfinished.
+            batch.stop();
+            let since = Instant::now();
+            while !batch.over() && since.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if let Some(placed) = self.placed {
+            self.core.settings.window = Some(placed);
+        }
+        let _ = self.core.settings.save();
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if !self.dropped.is_empty() {
+            let dropped = std::mem::take(&mut self.dropped);
+            self.open(dropped);
+            self.redraw();
+        }
+        events.set_control_flow(
+            self.wake_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
+    }
+}
+
+/// The key as a Latin keyboard would have it, where the layout in use has
+/// letters of another script on it.
+fn latin(key: &Pressed, place: PhysicalKey) -> Pressed {
+    use KeyCode::*;
+    let foreign = matches!(key, Pressed::Character(text) if !text.is_ascii());
+    let PhysicalKey::Code(code) = place else {
+        return key.clone();
+    };
+    let letter = match code {
+        KeyO => "o",
+        KeyS => "s",
+        KeyQ => "q",
+        KeyW => "w",
+        KeyF => "f",
+        KeyR => "r",
+        KeyI => "i",
+        KeyP => "p",
+        KeyG => "g",
+        KeyT => "t",
+        KeyE => "e",
+        KeyC => "c",
+        Digit0 => "0",
+        Digit1 => "1",
+        _ => return key.clone(),
+    };
+    if foreign {
+        Pressed::Character(letter.into())
+    } else {
+        key.clone()
+    }
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    a == b || a.file_name() == b.file_name()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picture::{About, Full, Level};
+
+    #[test]
+    fn what_is_read_anew_stays_where_it_was() {
+        let mut core = Core::new(Settings::default(), || {});
+        let frame = core.frame([800, 600], 1.0);
+        let mut id = 0;
+        let mut read = |size: [usize; 2], real: Option<[usize; 2]>| {
+            let light = vec![Default::default(); size[0] * size[1]];
+            let full = Full::Light(Level { size, light });
+            let source = Source::named(Named::Srgb);
+            let mut picture = Picture::new(size, source, full, About::default());
+            picture.real = real;
+            id += 1;
+            let new = if real.is_some() {
+                Loaded::Early(Arc::new(picture), id)
+            } else {
+                Loaded::Picture(Arc::new(picture), id)
+            };
+            let key = Key {
+                path: "one".into(),
+                page: 0,
+            };
+            core.put(key, new).then(|| {
+                if id == 1 {
+                    core.zoom_to(16.0, [400.0, 300.0], frame);
+                }
+                core.place(frame).unwrap().scale
+            })
+        };
+        // A small one first, for one four times as wide, and zoomed in there.
+        assert_eq!(read([40, 30], Some([160, 120])), Some(16.0));
+        assert_eq!(read([160, 120], None), Some(16.0));
+        // The file is saved anew, twice as large: the sharp one stays on until
+        // the new one is there.
+        assert_eq!(read([80, 60], Some([320, 240])), None);
+        assert_eq!(read([320, 240], None), Some(8.0));
+    }
+}

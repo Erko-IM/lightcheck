@@ -1,0 +1,147 @@
+[package]
+name = "lightcheck"
+version = "0.1.0"
+authors = ["Erko-IM"]
+edition = "2024"
+description = "Fast photo viewer and converter with true colours"
+publish = false
+
+[features]
+# For working on it: `--shot` draws the app without a window, and `--break`
+# has the readers read damaged files.
+lab = []
+
+[dependencies]
+brotli-decompressor = "6.0.1"
+bytemuck = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
+codecsls = "0.1.0"
+dds = { version = "0.2.0", default-features = false }
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-phosphor = "0.15.0"
+egui-wgpu = { version = "0.38.1", default-features = false }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
+egui_system_font_provider = "0.38.1"
+fax = "0.2.7"
+filtra_types = "0.1.1"
+flashraw = { version = "=0.7.0", default-features = false, features = ["jpegxl", "rayon", "simd"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+half = { version = "2.7.1", features = ["bytemuck"] }
+heifer = { version = "=1.9.0", default-features = false, features = ["avif", "heic"] }
+heifer-av1-dec = "=1.9.0"
+heifer-av1-enc = "=1.9.0"
+heifer-hevc-dec = "=1.9.0"
+heifer-hevc-enc = "=1.9.0"
+heifer-isobmff = "=1.9.0"
+jixel = { version = "0.5.17", default-features = false, features = ["avx", "neon", "sse"] }
+jxl = { version = "0.8.0", default-features = false, features = ["avx", "neon", "sse42"] }
+jxr = "=0.1.2"
+libjpeg-turbo-rs = "=0.10.2"
+memchr = "2.8.4"
+moxcms = { version = "0.9.3", default-features = false }
+png = "0.18.1"
+pollster = "0.4.0"
+primejpeg = "0.1.5"
+rayon = "1.12.0"
+resvg = { version = "0.51.0", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts"] }
+rfd = "0.18.0"
+ruzstd = "0.9.1"
+serde = { version = "1.0.229", features = ["derive"] }
+simplecss = "0.2.2"
+toml = "1.1.0"
+webp = { package = "ferrisma-libwebp", version = "0.4.0" }
+weezl = "0.1.12"
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
+winit = "0.30.13"
+zenflate = { version = "0.6.1", default-features = false, features = ["compress", "simd", "std"] }
+
+[build-dependencies]
+png = "0.18.1"
+winresource = { version = "0.1.31", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSColorSpace", "NSGraphics", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-core-graphics"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFData", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-core-services = { version = "0.3.2", default-features = false, features = ["AE", "AEDataModel", "AppleEvents"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSData",
+    "NSError",
+    "NSFileManager",
+    "NSNotification",
+    "NSString",
+    "NSURL",
+    "objc2-core-services",
+] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["CGImageSource", "CGImageProperties", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer", "objc2-core-graphics"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_UI_ColorSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
+x11rb = "0.14.0"
+
+# Of what a debugger could be told, only what names our own lines in a
+# backtrace: all of it takes gigabytes, on disk and in memory while linking.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# In one piece, these two take ten minutes and more than 2 GB each to build, and
+# are no faster for it.
+[profile.release.package.jixel]
+codegen-units = 16
+
+[profile.release.package.primejpeg]
+codegen-units = 16
+
+[package.metadata.packager]
+product-name = "lightcheck"
+publisher = "Erko-IM"
+identifier = "io.github.erko-im.lightcheck"
+category = "Photography"
+icons = ["packaging/icon.png"]
+resources = [{ src = "packaging/licences.txt", target = "licences.txt" }]
+before-packaging-command = "cargo build --release"
+out-dir = "target/packages"
+
+[package.metadata.packager.macos]
+# What Rust and the frameworks it links to need.
+minimum-system-version = "11.0"
+info-plist-path = "packaging/Info.plist"
+
+[package.metadata.packager.nsis]
+# Through the variable the Makefile sets, as cargo-packager puts the installer
+# together in a folder of its own.
+preinstall-section = '!include "$%LIGHTCHECK_PACKAGING%\associations.nsh"'
+
+[package.metadata.packager.deb]
+# A plain desktop entry rather than a template for cargo-packager to fill in,
+# so the AppImage the Makefile builds can take it as it is.
+desktop-template = "packaging/lightcheck.desktop"
+# What it is linked against, and what it loads by name as it starts: for X, and
+# Vulkan or OpenGL to draw with.
+depends = [
+    "libc6 (>= 2.35)",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcursor1",
+    "libxi6",
+    "libvulkan1 | libegl1",
+    "xdg-desktop-portal | zenity",
+]

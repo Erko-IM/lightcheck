@@ -1,0 +1,11 @@
+What lightcheck is made of besides its own code, and the licences of it.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} {{{crate.repository}}}{{/if}}
+{{/each}}
+================================================================================
+{{{text}}}
+{{/each}}

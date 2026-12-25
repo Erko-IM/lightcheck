@@ -1,0 +1,676 @@
+//! Turning pictures into files of another format.
+
+mod bmp;
+mod exr;
+mod gif;
+mod hdr;
+mod heif;
+mod icon;
+mod jp2;
+mod jpeg;
+mod jxl;
+mod palette;
+mod png;
+mod ppm;
+mod psd;
+mod qoi;
+pub mod sheet;
+mod tiff;
+
+#[cfg(test)]
+mod trial;
+mod webp;
+
+mod tga;
+
+use crate::color::Named;
+use crate::convert::Job;
+use crate::picture::{Full, Picture};
+use crate::read::{self, Ask, Input};
+use crate::settings::Space;
+use serde::{Deserialize, Serialize};
+use sheet::Sheet;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// A format pictures can be written in.
+pub struct Kind {
+    /// What the settings and the command line call it.
+    pub id: &'static str,
+    pub name: &'static str,
+    /// What a new file's name ends in.
+    pub end: &'static str,
+    pub depths: &'static [Depth],
+    pub loss: Loss,
+    pub colors: Colors,
+    /// Whether it can be of one channel.
+    pub gray: bool,
+    pub alpha: bool,
+    /// Whether it has room for what the photo says about itself.
+    pub details: bool,
+    /// Whether it can hold a moving picture. One that can't gets the first
+    /// of its frames.
+    pub moves: bool,
+    /// The whole file. Setting the flag stops one that takes long.
+    pub encode: fn(&Sheet, &Plan, &AtomicBool) -> Result<Vec<u8>, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Depth {
+    Eight,
+    Ten,
+    Twelve,
+    Sixteen,
+    Float,
+}
+
+impl Depth {
+    pub fn bits(self) -> u32 {
+        match self {
+            Depth::Eight => 8,
+            Depth::Ten => 10,
+            Depth::Twelve => 12,
+            Depth::Sixteen => 16,
+            Depth::Float => 32,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Depth::Eight => "8 bits",
+            Depth::Ten => "10 bits",
+            Depth::Twelve => "12 bits",
+            Depth::Sixteen => "16 bits",
+            Depth::Float => "Floating point",
+        }
+    }
+}
+
+/// Whether a format gives up detail to be small.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Loss {
+    Always,
+    /// Only if asked to.
+    Either,
+    Never,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Colors {
+    /// Those of whatever profile goes into it.
+    Any,
+    /// The same, and those for HDR, which it names by number.
+    Hdr,
+    /// It has no place to say, and everyone takes it for sRGB.
+    Srgb,
+    /// Light, in Rec. 709's primaries.
+    Light,
+}
+
+pub static KINDS: &[Kind] = &[
+    Kind {
+        id: "jpeg",
+        name: "JPEG",
+        end: "jpg",
+        depths: &[Depth::Eight],
+        loss: Loss::Always,
+        colors: Colors::Any,
+        gray: true,
+        alpha: false,
+        details: true,
+        moves: false,
+        encode: jpeg::encode,
+    },
+    Kind {
+        id: "png",
+        name: "PNG",
+        end: "png",
+        depths: &[Depth::Eight, Depth::Sixteen],
+        loss: Loss::Never,
+        colors: Colors::Hdr,
+        gray: true,
+        alpha: true,
+        details: true,
+        moves: true,
+        encode: png::encode,
+    },
+    Kind {
+        id: "heic",
+        name: "HEIC",
+        end: "heic",
+        depths: &[Depth::Eight, Depth::Ten],
+        loss: Loss::Always,
+        colors: Colors::Hdr,
+        gray: false,
+        alpha: true,
+        details: true,
+        moves: false,
+        encode: heif::heic,
+    },
+    Kind {
+        id: "avif",
+        name: "AVIF",
+        end: "avif",
+        depths: &[Depth::Eight, Depth::Ten],
+        loss: Loss::Either,
+        colors: Colors::Hdr,
+        gray: true,
+        alpha: true,
+        details: true,
+        moves: false,
+        encode: heif::avif,
+    },
+    Kind {
+        id: "jxl",
+        name: "JPEG XL",
+        end: "jxl",
+        // macOS 27 garbles those of 10 bits that are wide, unless their width
+        // divides by four. Those of 12 it doesn't.
+        depths: &[Depth::Eight, Depth::Twelve, Depth::Sixteen],
+        loss: Loss::Either,
+        colors: Colors::Hdr,
+        gray: true,
+        alpha: true,
+        details: true,
+        moves: false,
+        encode: jxl::encode,
+    },
+    Kind {
+        id: "webp",
+        name: "WebP",
+        end: "webp",
+        depths: &[Depth::Eight],
+        loss: Loss::Either,
+        colors: Colors::Any,
+        gray: false,
+        alpha: true,
+        details: true,
+        moves: true,
+        encode: webp::encode,
+    },
+    Kind {
+        id: "tiff",
+        name: "TIFF",
+        end: "tif",
+        depths: &[Depth::Eight, Depth::Sixteen, Depth::Float],
+        loss: Loss::Never,
+        colors: Colors::Any,
+        gray: true,
+        alpha: true,
+        details: true,
+        moves: false,
+        encode: tiff::encode,
+    },
+    Kind {
+        id: "psd",
+        name: "Photoshop",
+        end: "psd",
+        depths: &[Depth::Eight, Depth::Sixteen],
+        loss: Loss::Never,
+        colors: Colors::Any,
+        gray: true,
+        alpha: true,
+        details: true,
+        moves: false,
+        encode: psd::encode,
+    },
+    Kind {
+        id: "gif",
+        name: "GIF",
+        end: "gif",
+        depths: &[Depth::Eight],
+        loss: Loss::Always,
+        colors: Colors::Srgb,
+        gray: false,
+        alpha: true,
+        details: false,
+        moves: true,
+        encode: gif::encode,
+    },
+    Kind {
+        id: "jp2",
+        name: "JPEG 2000",
+        end: "jp2",
+        depths: &[Depth::Eight, Depth::Ten, Depth::Twelve, Depth::Sixteen],
+        loss: Loss::Either,
+        colors: Colors::Any,
+        gray: true,
+        alpha: true,
+        details: true,
+        moves: false,
+        encode: jp2::encode,
+    },
+    Kind {
+        id: "exr",
+        name: "OpenEXR",
+        end: "exr",
+        depths: &[Depth::Float],
+        loss: Loss::Never,
+        colors: Colors::Light,
+        gray: false,
+        alpha: true,
+        details: false,
+        moves: false,
+        encode: exr::encode,
+    },
+    Kind {
+        id: "hdr",
+        name: "Radiance HDR",
+        end: "hdr",
+        depths: &[Depth::Float],
+        loss: Loss::Never,
+        colors: Colors::Light,
+        gray: false,
+        alpha: false,
+        details: false,
+        moves: false,
+        encode: hdr::encode,
+    },
+    Kind {
+        id: "bmp",
+        name: "BMP",
+        end: "bmp",
+        depths: &[Depth::Eight],
+        loss: Loss::Never,
+        colors: Colors::Srgb,
+        gray: true,
+        alpha: true,
+        details: false,
+        moves: false,
+        encode: bmp::encode,
+    },
+    Kind {
+        id: "ico",
+        name: "Windows icon",
+        end: "ico",
+        depths: &[Depth::Eight],
+        loss: Loss::Never,
+        colors: Colors::Srgb,
+        gray: false,
+        alpha: true,
+        details: false,
+        moves: false,
+        encode: icon::encode,
+    },
+    Kind {
+        id: "tga",
+        name: "TGA",
+        end: "tga",
+        depths: &[Depth::Eight],
+        loss: Loss::Never,
+        colors: Colors::Srgb,
+        gray: true,
+        alpha: true,
+        details: false,
+        moves: false,
+        encode: tga::encode,
+    },
+    Kind {
+        id: "qoi",
+        name: "QOI",
+        end: "qoi",
+        depths: &[Depth::Eight],
+        loss: Loss::Never,
+        colors: Colors::Srgb,
+        gray: false,
+        alpha: true,
+        details: false,
+        moves: false,
+        encode: qoi::encode,
+    },
+    Kind {
+        id: "ppm",
+        name: "PPM",
+        end: "ppm",
+        depths: &[Depth::Eight, Depth::Sixteen],
+        loss: Loss::Never,
+        colors: Colors::Srgb,
+        gray: true,
+        alpha: false,
+        details: false,
+        moves: false,
+        encode: ppm::encode,
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static Kind> {
+    KINDS.iter().find(|kind| kind.id == id)
+}
+
+/// How to write pictures.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Plan {
+    /// A `Kind`'s id.
+    pub format: String,
+    /// 1 to 100, for a format that loses detail.
+    pub quality: u8,
+    /// For one that needn't.
+    pub lossless: bool,
+    /// `None` for what suits the picture.
+    pub depth: Option<Depth>,
+    /// `Automatic` for the picture's own.
+    pub space: Space,
+    /// Pixels along the longer side, if it is longer.
+    pub longest: Option<u32>,
+    pub keep: Keep,
+}
+
+/// What of a photo's details goes along.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Keep {
+    #[default]
+    Everything,
+    AllButPlace,
+    Nothing,
+}
+
+impl Keep {
+    fn anything(self) -> bool {
+        self != Keep::Nothing
+    }
+
+    fn place(self) -> bool {
+        self == Keep::Everything
+    }
+}
+
+impl Plan {
+    pub fn new(format: &str) -> Plan {
+        Plan {
+            format: format.into(),
+            quality: 90,
+            lossless: false,
+            depth: None,
+            space: Space::Automatic,
+            longest: None,
+            keep: Keep::Everything,
+        }
+    }
+
+    /// The setting of another scale that looks as good as a JPEG of this
+    /// quality, in between pairs of both that do.
+    fn quality_by(&self, pairs: &[[f32; 2]]) -> f32 {
+        let quality = f32::from(self.quality);
+        let next = pairs.partition_point(|[jpeg, _]| *jpeg < quality);
+        let next = next.clamp(1, pairs.len() - 1);
+        let ([from, low], [to, high]) = (pairs[next - 1], pairs[next]);
+        low + (high - low) * ((quality - from) / (to - from)).clamp(0.0, 1.0)
+    }
+}
+
+impl Default for Plan {
+    fn default() -> Plan {
+        Plan::new("jpeg")
+    }
+}
+
+impl Kind {
+    /// Whether a file written so has other values than went in.
+    pub fn loses(&self, plan: &Plan) -> bool {
+        match self.loss {
+            Loss::Always => true,
+            Loss::Either => !plan.lossless,
+            Loss::Never => false,
+        }
+    }
+}
+
+/// Writes a picture as another file, next to it or in `folder`, and says
+/// where, and what was left out. No file is ever written over, and one that
+/// doesn't read back as it should isn't kept.
+pub fn convert(
+    job: &Job,
+    folder: Option<&Path>,
+    plan: &Plan,
+    untagged: Named,
+    stop: &AtomicBool,
+) -> Result<(PathBuf, Option<String>), String> {
+    let kind = find(&plan.format).ok_or_else(|| format!("no format is called {}", plan.format))?;
+    let from = &job.from;
+    let ask = Ask {
+        page: job.page,
+        untagged,
+        stop,
+    };
+    let picture = Input::open(from, stop)
+        .and_then(|input| input.read(&ask))
+        .map_err(|e| e.to_string())?;
+    if kind.moves && picture.cut {
+        return Err("it moves for longer than fits in memory".into());
+    }
+    // Writing a large one takes several times its memory and keeps every core
+    // busy, so they go one after the other.
+    static ALONE: Mutex<()> = Mutex::new(());
+    let large = picture.weight() > 256 << 20;
+    let _alone = large.then(|| ALONE.lock().unwrap_or_else(|e| e.into_inner()));
+    let sheet = Sheet::new(&picture, plan, kind, job.quarters, stop)?;
+    let left_out = left_out(&picture, kind, job.page);
+    drop(picture);
+    let bytes = (kind.encode)(&sheet, plan, stop)?;
+    if stop.load(Ordering::Relaxed) {
+        return Err("stopped".into());
+    }
+    let bytes = Arc::new(bytes);
+    check(&bytes, &sheet, kind, plan, &ask)?;
+    let folder = folder.or(from.parent()).unwrap_or(Path::new("."));
+    let folder = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    // What follows the last dot can be a part of the name itself, as in those
+    // that scanners number.
+    let stem = if read::known(from) {
+        from.file_stem()
+    } else {
+        from.file_name()
+    };
+    let stem = stem.unwrap_or_default().to_string_lossy();
+    let path =
+        keep(folder, &stem, kind.end, &bytes).map_err(|e| format!("{}: {e}", folder.display()))?;
+    Ok((path, left_out))
+}
+
+/// What of a file doesn't go into the new one, where that isn't all of it.
+fn left_out(picture: &Picture, kind: &Kind, page: usize) -> Option<String> {
+    let (pages, frames) = (picture.pages, picture.frames());
+    if picture.short {
+        return Some("part of the picture is missing, as the file ends early".into());
+    }
+    if pages > 1 {
+        return Some(format!("only picture {} of the {pages} in it", page + 1));
+    }
+    if kind.moves && picture.cut {
+        return Some(format!(
+            "only its first {frames} frames, as no more fit in memory"
+        ));
+    }
+    (frames > 1 && !kind.moves).then(|| "only the first picture of those that move".into())
+}
+
+/// Reads a file back before it is kept: the same size, and in a format that
+/// loses nothing the same values.
+fn check(
+    bytes: &Arc<Vec<u8>>,
+    sheet: &Sheet,
+    kind: &Kind,
+    plan: &Plan,
+    ask: &Ask,
+) -> Result<(), String> {
+    let ask = Ask {
+        page: 0,
+        untagged: Named::Srgb,
+        stop: ask.stop,
+    };
+    let new = Input {
+        bytes: Arc::clone(bytes),
+        end: kind.end.into(),
+    };
+    let back = new
+        .read_here(&ask)
+        .map_err(|e| format!("the new file is wrong: {e}"))?;
+    if kind.id == "ico" {
+        // It has sizes of its own.
+        return Ok(());
+    }
+    if back.upright() != sheet.size {
+        return Err("the new file has another size".into());
+    }
+    if kind.moves && back.frames() != 1 + sheet.next.len() {
+        return Err("the new file has another number of frames".into());
+    }
+    let same = Plan {
+        space: Space::Automatic,
+        longest: None,
+        ..plan.clone()
+    };
+    // Through a profile's tables there is no way back to the very same values.
+    let exact = matches!(back.full(), Full::Coded(..));
+    if exact && !kind.loses(plan) && kind.colors != Colors::Light && sheet.bits <= 16 {
+        let again = Sheet::new(&back, &same, kind, 0, ask.stop)?;
+        let comparable = again.bits == sheet.bits && again.channels == sheet.channels;
+        let mut frames = again.frames().zip(sheet.frames());
+        if comparable && !frames.all(|(new, old)| new.samples == old.samples) {
+            return Err("the new file reads back different".into());
+        }
+    }
+    Ok(())
+}
+
+/// Has a disk take in all of a file. macOS asks it in a way that disks on the
+/// network don't know, which leaves the usual one.
+fn flush(file: &fs::File) -> std::io::Result<()> {
+    let done = file.sync_all();
+    #[cfg(target_os = "macos")]
+    if done.is_err() {
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn fsync(file: c_int) -> c_int;
+        }
+        // SAFETY: the file is open.
+        return match unsafe { fsync(file.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        };
+    }
+    done
+}
+
+/// Puts a new file under a name nothing has yet. It shows up there whole.
+fn keep(folder: &Path, stem: &str, end: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    // Of its own for each, as IMG_1.CR2 and IMG_1.JPG convert side by side,
+    // and without the picture's name, which may be as long as names can be.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let part = folder.join(format!(".lightcheck-{}-{count}.part", std::process::id()));
+    let written = fs::File::create(&part).and_then(|mut file| {
+        file.write_all(bytes)?;
+        flush(&file)
+    });
+    let result = written.and_then(|()| {
+        for i in 1.. {
+            let name = if i == 1 {
+                format!("{stem}.{end}")
+            } else {
+                format!("{stem} {i}.{end}")
+            };
+            let path = folder.join(name);
+            // Made only if it isn't there, it keeps others off the name.
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    // Windows renames over a file that's open on some disks
+                    // only, and on a memory card not.
+                    drop(file);
+                    return fs::rename(&part, &path)
+                        .inspect_err(|_| {
+                            let _ = fs::remove_file(&path);
+                        })
+                        .map(|()| path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("names don't run out")
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_file_never_takes_anothers_name() {
+        let folder = std::env::temp_dir().join(format!("lightcheck-keep-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.png"), b"mine").unwrap();
+        assert_eq!(
+            keep(&folder, "a", "png", b"new").unwrap(),
+            folder.join("a 2.png")
+        );
+        assert_eq!(
+            keep(&folder, "a", "png", b"newer").unwrap(),
+            folder.join("a 3.png")
+        );
+        assert_eq!(fs::read(folder.join("a.png")).unwrap(), b"mine");
+        assert_eq!(fs::read(folder.join("a 2.png")).unwrap(), b"new");
+        assert_eq!(
+            fs::read_dir(&folder).unwrap().count(),
+            3,
+            "nothing half-written stays behind"
+        );
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn new_files_of_one_name_made_at_once_stay_apart() {
+        let folder = std::env::temp_dir().join(format!("lightcheck-pair-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let makes: Vec<Vec<u8>> = (0..16u8)
+            .map(|i| vec![i; 300_000 + usize::from(i)])
+            .collect();
+        std::thread::scope(|scope| {
+            for bytes in &makes {
+                scope.spawn(|| keep(&folder, "IMG_1", "png", bytes).unwrap());
+            }
+        });
+        let mut kept: Vec<Vec<u8>> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        kept.sort();
+        assert!(kept == makes, "16 files, each with its own bytes");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+
+    fn a_quality_between_two_known_ones_is_between_what_they_are() {
+        let pairs = [[1.0, 9.0], [50.0, 2.0], [90.0, 1.0]];
+        let of = |quality| Plan {
+            quality,
+            ..Plan::default()
+        };
+        let got = [0, 1, 50, 70, 90, 100].map(|q| of(q).quality_by(&pairs));
+        assert_eq!(got, [9.0, 9.0, 2.0, 1.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn every_kind_can_be_found_by_its_id() {
+        for kind in KINDS {
+            assert!(std::ptr::eq(find(kind.id).unwrap(), kind));
+            assert!(!kind.depths.is_empty());
+        }
+    }
+}

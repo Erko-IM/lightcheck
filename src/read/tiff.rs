@@ -1,0 +1,942 @@
+//! TIFF: any depth, any of its compressions, in strips or tiles, each
+//! decoded on a thread of its own.
+//!
+//! Most of a large TIFF's time goes into moving its bytes, so they move as
+//! little as possible. An uncompressed picture is drawn from the file as
+//! read, and a compressed one decodes straight into place.
+
+use super::convert::{self, Way};
+use super::{Ask, Error, believable, broken, inflate, lzw, room};
+use crate::color::{Kind, Source, Table};
+use crate::exif;
+use crate::picture::{About, Alpha, Coded, Full, Picture, Sample, Turn};
+use crate::tags::{Directory, Tags};
+use rayon::prelude::*;
+use std::sync::Arc;
+use zenflate::{ChecksumPolicy, Decompressor, Unstoppable};
+
+pub fn knows(bytes: &[u8], _: &str) -> bool {
+    [b"II\x2a\0", b"MM\0\x2a", b"II\x2b\0", b"MM\0\x2b"]
+        .iter()
+        .any(|magic| bytes.starts_with(*magic))
+}
+
+pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
+    let (tags, first) = Tags::new(&bytes).ok_or(Error::Unknown)?;
+    let all = tags.directories(first);
+    // Smaller copies of a picture and masks aren't pages.
+    let is_page = |d: &&Directory| d.whole_or(254, 0) & 5 == 0 && d.find(256).is_some();
+    let pages: Vec<&Directory> = all.iter().filter(is_page).collect();
+    let page = match pages.get(ask.page) {
+        Some(page) => page,
+        None => all
+            .first()
+            .ok_or_else(|| broken("there is no picture in it"))?,
+    };
+    let frame = Frame::new(page)?;
+    let size = [frame.width, frame.height];
+    match frame.compression {
+        // A row of a fax can be a single bit.
+        2..=4 if size[1] / 8 <= bytes.len() => {}
+        _ => believable(size, bytes.len())?,
+    }
+    // Bytes count as well, of which a pixel can have 512, and those of tiles
+    // that reach past the picture.
+    let row = frame.across() * frame.row() * frame.plane_count();
+    let rows = frame.down() * frame.chunk[1];
+    believable([row.div_ceil(16), rows], bytes.len())
+        .map_err(|_| broken("its tiles are larger than it can fill"))?;
+    let (facts, _) = exif::read(&bytes);
+    let source = page.raw(34675).and_then(Source::from_icc);
+    let about = About {
+        format: "TIFF",
+        bits: frame.bits,
+        float: frame.format == FLOAT,
+        turn: Turn::from_exif(page.whole_or(274, 1) as u32),
+        facts,
+        exif: exif::out_of_tiff(&all[0]),
+        xmp: page.raw(700).map(<[u8]>::to_vec),
+        pages: pages.len(),
+        short: page.cut || !(0..frame.offsets.len()).all(|i| frame.whole(i)),
+        ..Default::default()
+    };
+    let samples = frame.samples(&bytes, ask)?;
+    if frame.photometric == PALETTE {
+        return palette(page, &frame, &samples, source, about, ask);
+    }
+    let inks = match frame.photometric {
+        CMYK => 4,
+        RGB | YCBCR | CIE_LAB | ICC_LAB | ITU_LAB => 3,
+        _ => 1,
+    };
+    if frame.channels < inks {
+        return Err(broken("it has too few channels for its colours"));
+    }
+    let alpha = match page.whole(338) {
+        Some(1) if frame.channels > inks => Alpha::Multiplied,
+        Some(2) if frame.channels > inks => Alpha::Straight,
+        _ => Alpha::None,
+    };
+    let lab = matches!(frame.photometric, CIE_LAB | ICC_LAB | ITU_LAB);
+    // Floating point is light, unless a profile says otherwise.
+    let source = source
+        .or_else(|| (frame.format == FLOAT && inks < 4).then(|| Source::linear(ask.untagged)));
+    let curves = source
+        .as_ref()
+        .is_none_or(|s| matches!(s.kind, Kind::Curves(_)));
+    if frame.format == WHOLE && frame.bits <= 16 && inks != 4 && !lab && curves {
+        let source = source.unwrap_or_else(|| Source::named(ask.untagged));
+        let table = Table::of_bits(&source, frame.bits);
+        let mut coded = Coded {
+            colors: inks,
+            channels: frame.channels,
+            alpha,
+            ..samples
+        };
+        if !coded.holds(size) {
+            return Err(broken("it ends early"));
+        }
+        if frame.photometric == WHITE_IS_ZERO {
+            coded = black_is_zero(&coded, size, frame.bits)?;
+        }
+        return Ok(Picture::new(size, source, Full::Coded(coded, table), about));
+    }
+
+    let (way, source) = if lab {
+        (Way::Lab, Source::linear(crate::color::Named::ProPhoto))
+    } else {
+        Way::new(source, inks, ask.untagged)?
+    };
+    let numbers = frame.numbers(&samples);
+    let full = convert::rows(size, ask, |y, out| {
+        let raw = samples.raw(0, y, size[0]);
+        let mut from = Vec::with_capacity(size[0] * inks);
+        for (out, pixel) in out
+            .iter_mut()
+            .zip(raw.chunks_exact(frame.channels * frame.bytes))
+        {
+            let value = |c: usize| numbers(&pixel[c * frame.bytes..][..frame.bytes]);
+            let a = if alpha == Alpha::None {
+                1.0
+            } else {
+                value(inks).clamp(0.0, 1.0)
+            };
+            out[3] = a;
+            let by = if alpha == Alpha::Multiplied && a > 0.0 {
+                1.0 / a
+            } else {
+                1.0
+            };
+            if lab {
+                from.extend(frame.lab([value(0), value(1), value(2)]));
+            } else {
+                from.extend((0..inks).map(|c| value(c) * by));
+            }
+        }
+        if frame.photometric == WHITE_IS_ZERO {
+            from.iter_mut().for_each(|v| *v = 1.0 - *v);
+        }
+        way.run(inks, &from, out)?;
+        for p in out.iter_mut().filter(|p| p[3] < 1.0) {
+            for c in 0..3 {
+                p[c] *= p[3];
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Picture::new(size, source, full, about))
+}
+
+/// Greys counted from white, counted from black instead.
+fn black_is_zero(coded: &Coded, [w, h]: [usize; 2], bits: u32) -> Result<Coded, Error> {
+    let pixel = coded.channels * coded.sample.bytes();
+    let top = ((1u32 << bits) - 1) as u16;
+    let mut out = room(w, h, pixel)?;
+    out.par_chunks_exact_mut(w * pixel)
+        .enumerate()
+        .for_each(|(y, out)| {
+            out.copy_from_slice(coded.raw(0, y, w));
+            for p in out.chunks_exact_mut(pixel) {
+                let around = |v: u16| top - v.min(top);
+                match coded.sample {
+                    Sample::U8 => p[0] = around(p[0].into()) as u8,
+                    Sample::U16 => {
+                        [p[0], p[1]] = around(u16::from_le_bytes([p[0], p[1]])).to_le_bytes()
+                    }
+                    Sample::U16Swapped => {
+                        [p[0], p[1]] = around(u16::from_be_bytes([p[0], p[1]])).to_be_bytes()
+                    }
+                }
+            }
+        });
+    Ok(Coded {
+        bytes: Arc::new(out),
+        start: 0,
+        stride: w * pixel,
+        ..*coded
+    })
+}
+
+const WHITE_IS_ZERO: u64 = 0;
+const RGB: u64 = 2;
+const PALETTE: u64 = 3;
+const CMYK: u64 = 5;
+const YCBCR: u64 = 6;
+const CIE_LAB: u64 = 8;
+const ICC_LAB: u64 = 9;
+const ITU_LAB: u64 = 10;
+
+const WHOLE: u64 = 1;
+const SIGNED: u64 = 2;
+const FLOAT: u64 = 3;
+
+/// How a TIFF's picture is laid out.
+struct Frame<'a> {
+    tags: Tags<'a>,
+    width: usize,
+    height: usize,
+    channels: usize,
+    bits: u32,
+    /// Per sample once decoded.
+    bytes: usize,
+    format: u64,
+    photometric: u64,
+    compression: u64,
+    predictor: u64,
+    /// Each channel on its own instead of pixel by pixel.
+    planes: bool,
+    /// Bits of a byte come lowest first.
+    reversed: bool,
+    tiled: bool,
+    chunk: [usize; 2],
+    offsets: Arc<[u64]>,
+    counts: Arc<[u64]>,
+    tables: Option<&'a [u8]>,
+    subsampling: [usize; 2],
+}
+
+impl<'a> Frame<'a> {
+    fn new(page: &Directory<'a>) -> Result<Frame<'a>, Error> {
+        let size = |tag| page.whole(tag).map(|v| v as usize).filter(|&v| v > 0);
+        let (Some(width), Some(height)) = (size(256), size(257)) else {
+            return Err(broken("it doesn't say how large it is"));
+        };
+        let bits = page.wholes(258);
+        let depth = bits.first().copied().unwrap_or(1);
+        if bits.iter().any(|&b| b != depth) || !(1..=64).contains(&depth) {
+            return Err(Error::Unknown);
+        }
+        let depth = depth as u32;
+        let channels = page.whole_or(277, 1) as usize;
+        let tiled = page.find(322).is_some();
+        let chunk = if tiled {
+            [size(322).unwrap_or(0), size(323).unwrap_or(0)]
+        } else {
+            [
+                width,
+                (page.whole_or(278, u64::MAX) as usize).clamp(1, height),
+            ]
+        };
+        let (offsets, counts) = if tiled { (324, 325) } else { (273, 279) };
+        let photometric = page.whole_or(262, if channels >= 3 { RGB } else { 1 });
+        if !(1..=64).contains(&channels) || photometric > ITU_LAB || width.max(height) > 1 << 24 {
+            return Err(Error::Unknown);
+        }
+        if chunk[0] == 0 || chunk[1] == 0 || chunk[0].saturating_mul(chunk[1]) > 1 << 32 {
+            return Err(broken("its tiles have no size"));
+        }
+        let subsampling = page.wholes(530);
+        let frame = Frame {
+            tags: page.tags,
+            width,
+            height,
+            channels,
+            bits: depth,
+            bytes: (depth as usize).div_ceil(8).next_power_of_two(),
+            format: page.whole_or(339, WHOLE),
+            photometric,
+            compression: page.whole_or(259, 1),
+            predictor: page.whole_or(317, 1),
+            planes: page.whole_or(284, 1) == 2 && channels > 1,
+            reversed: page.whole_or(266, 1) == 2,
+            tiled,
+            chunk,
+            offsets: page.wholes(offsets).into(),
+            counts: page.wholes(counts).into(),
+            tables: page.raw(347),
+            subsampling: match subsampling[..] {
+                [x, y] => [x as usize, y as usize],
+                _ => [2, 2],
+            },
+        };
+        if frame.offsets.len() < frame.across() * frame.down() * frame.plane_count() {
+            return Err(broken("part of it is missing"));
+        }
+        if frame.format == FLOAT && !matches!(depth, 16 | 24 | 32 | 64) {
+            return Err(Error::Unknown);
+        }
+        Ok(frame)
+    }
+
+    fn across(&self) -> usize {
+        self.width.div_ceil(self.chunk[0])
+    }
+
+    fn down(&self) -> usize {
+        self.height.div_ceil(self.chunk[1])
+    }
+
+    fn plane_count(&self) -> usize {
+        if self.planes { self.channels } else { 1 }
+    }
+
+    /// Samples that sit next to each other in a chunk's row.
+    fn together(&self) -> usize {
+        if self.planes { 1 } else { self.channels }
+    }
+
+    /// A YCbCr picture outside a JPEG, whose colours are stored for groups
+    /// of pixels.
+    fn grouped(&self) -> bool {
+        self.photometric == YCBCR && self.compression != 7
+    }
+
+    /// Bytes in one row of a chunk, as compressed.
+    fn row(&self) -> usize {
+        (self.chunk[0] * self.together() * self.bits as usize).div_ceil(8)
+    }
+
+    /// Whether a strip or tile is all there, and the file not over before.
+    fn whole(&self, i: usize) -> bool {
+        let all = if self.compression == 1 {
+            // By its pixels, as what the file says of it is often wrong.
+            let top = i / self.across() % self.down() * self.chunk[1];
+            let rows = self.chunk[1].min(self.height.saturating_sub(top));
+            if self.grouped() {
+                let [x, y] = self.subsampling.map(|side| side.max(1));
+                self.chunk[0].div_ceil(x) * rows.div_ceil(y) * (x * y + 2)
+            } else {
+                rows * self.row()
+            }
+        } else {
+            self.counts.get(i).map_or(1, |&count| count as usize)
+        };
+        self.tags
+            .bytes
+            .len()
+            .saturating_sub(self.offsets[i] as usize)
+            >= all
+    }
+
+    fn chunk_bytes(&self, i: usize) -> Result<&'a [u8], Error> {
+        let start = self.offsets[i] as usize;
+        let file = self.tags.bytes;
+        let rest = file.get(start..).filter(|rest| !rest.is_empty());
+        let rest = rest.ok_or_else(|| broken("it ends early"))?;
+        // Some writers leave the counts out of an uncompressed file.
+        let count = self.counts.get(i).map_or(rest.len(), |&c| c as usize);
+        Ok(&rest[..count.min(rest.len())])
+    }
+
+    /// Every sample of the picture in one block, its channels together.
+    fn samples(&self, file: &Arc<Vec<u8>>, ask: &Ask) -> Result<Coded, Error> {
+        let sample = if self.bytes == 2 {
+            Sample::u16(self.tags.big_endian)
+        } else {
+            Sample::U8
+        };
+        let coded = |bytes, start, sample| Coded {
+            bytes,
+            start,
+            stride: self.width * self.channels * self.bytes,
+            sample,
+            colors: 1,
+            channels: self.channels * self.bytes / if self.bytes == 2 { 2 } else { 1 },
+            alpha: Alpha::None,
+        };
+        let whole = matches!(self.bits, 8 | 16 | 32 | 64);
+        if self.compression == 1
+            && whole
+            && !self.grouped()
+            && !self.tiled
+            && !self.planes
+            && self.predictor == 1
+            && self.runs_on()
+        {
+            return Ok(coded(Arc::clone(file), self.offsets[0] as usize, sample));
+        }
+        let pixel = self.channels * self.bytes;
+        let mut out = room(self.width, self.height, pixel)?;
+        let stride = self.width * pixel;
+        let band = stride * self.chunk[1];
+        let across = self.across();
+        out.par_chunks_mut(band)
+            .enumerate()
+            .try_for_each(|(down, band)| {
+                let rows = band.len() / stride;
+                if !self.tiled && !self.planes && whole && !self.grouped() {
+                    ask.go_on()?;
+                    return self.decode(down, rows, band, ask);
+                }
+                let chunks: Vec<(usize, usize)> = (0..self.plane_count())
+                    .flat_map(|p| (0..across).map(move |x| (p, x)))
+                    .collect();
+                // Tiles next to each other share the picture's rows, so each
+                // decodes on its own first.
+                let place = |band: &mut [u8], (plane, x): (usize, usize), from: &[u8]| {
+                    self.place(from, band, stride, plane, x * self.chunk[0]);
+                };
+                let one = |(plane, x): (usize, usize)| -> Result<Vec<u8>, Error> {
+                    ask.go_on()?;
+                    let i = (plane * self.down() + down) * across + x;
+                    let rows = if self.tiled { self.chunk[1] } else { rows };
+                    if self.grouped() {
+                        return self.ycbcr(i, rows, ask);
+                    }
+                    let mut tile = vec![0; self.row() * rows];
+                    self.decode(i, rows, &mut tile, ask)?;
+                    Ok(tile)
+                };
+                if chunks.len() == 1 {
+                    place(band, chunks[0], &one(chunks[0])?);
+                    return Ok(());
+                }
+                for some in chunks.chunks(64) {
+                    let tiles: Vec<Result<Vec<u8>, Error>> =
+                        some.par_iter().map(|&c| one(c)).collect();
+                    for (&chunk, tile) in some.iter().zip(tiles) {
+                        place(band, chunk, &tile?);
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(coded(
+            Arc::new(out),
+            0,
+            if self.bytes == 2 { Sample::U16 } else { sample },
+        ))
+    }
+
+    /// Whether the strips follow each other, so that the file holds the
+    /// picture in one piece.
+    fn runs_on(&self) -> bool {
+        let strip = (self.row() * self.chunk[1]) as u64;
+        let follows = self
+            .offsets
+            .windows(2)
+            .all(|w| w[0].checked_add(strip) == Some(w[1]));
+        let size = (self.row() * self.height) as u64;
+        follows
+            && self.offsets[0]
+                .checked_add(size)
+                .is_some_and(|end| end <= self.tags.bytes.len() as u64)
+    }
+
+    /// One strip or tile, its samples lowest byte first. Of one the file ends
+    /// in, or before, there is as much as can be made out.
+    fn decode(&self, i: usize, rows: usize, out: &mut [u8], ask: &Ask) -> Result<(), Error> {
+        // Of these, what has no colour is in the middle and not at 0.
+        let middle = matches!(self.photometric, YCBCR | ICC_LAB | ITU_LAB);
+        let nothing = if middle { 0x80 } else { 0 };
+        if middle && !self.whole(i) {
+            out.fill(nothing);
+        }
+        match self.unpack(i, rows, out, ask) {
+            Err(Error::Broken(_)) if i > 0 && !self.whole(i) => {
+                out.fill(nothing);
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
+    fn unpack(&self, i: usize, rows: usize, out: &mut [u8], ask: &Ask) -> Result<(), Error> {
+        let from = self.chunk_bytes(i)?;
+        let flipped: Vec<u8>;
+        let from = if self.reversed && self.compression != 7 {
+            flipped = from.iter().map(|b| b.reverse_bits()).collect();
+            &flipped
+        } else {
+            from
+        };
+        match self.compression {
+            1 => {
+                let n = from.len().min(out.len());
+                out[..n].copy_from_slice(&from[..n]);
+            }
+            // The old order, bits lowest first, that files from before 1993 have.
+            5 if from.starts_with(&[0, 1]) => {
+                weezl::decode::Decoder::new(weezl::BitOrder::Lsb, 8)
+                    .decode_bytes(from, out)
+                    .status
+                    .map_err(broken)?;
+            }
+            5 => {
+                lzw::decode(from, out).ok_or_else(|| broken("its LZW data is wrong"))?;
+            }
+            // One this large is worth several cores.
+            8 | 32946 if out.len() > 8 << 20 => {
+                if inflate::zlib(from, out, ask)? == 0 {
+                    return Err(broken("part of it can't be unpacked"));
+                }
+            }
+            8 | 32946 => inflate(from, out)?,
+            32773 => {
+                unpack_bits(from, out);
+            }
+            50000 | 34926 => {
+                let mut decoder = ruzstd::decoding::StreamingDecoder::new(from).map_err(broken)?;
+                fill(&mut decoder, out)?;
+            }
+            2..=4 => self.fax(from, rows, out)?,
+            7 => return self.jpeg(from, rows, out),
+            50001 => return self.webp(from, rows, out),
+            _ => return Err(Error::Unknown),
+        }
+        self.unpredict(rows, out);
+        Ok(())
+    }
+
+    /// Undoes the predictor, which stores each sample as the step from the
+    /// one before, and puts samples lowest byte first.
+    fn unpredict(&self, rows: usize, out: &mut [u8]) {
+        let (swap, step) = (self.tags.big_endian, self.together());
+        // A small strip isn't worth sharing out.
+        let least = (1 << 20) / self.row() + 1;
+        let rows = out.par_chunks_exact_mut(self.row()).take(rows);
+        rows.with_min_len(least).for_each(|row| {
+            match (self.predictor, self.bits) {
+                (2, 8) => {
+                    for i in step..row.len() {
+                        row[i] = row[i].wrapping_add(row[i - step]);
+                    }
+                }
+                (2, 16) if step == 3 => {
+                    // The usual photo, worth its own loop.
+                    let (row, _) = row.as_chunks_mut::<6>();
+                    let mut sum = [0u16; 3];
+                    for p in row {
+                        let get = |i: usize| {
+                            let v = u16::from_le_bytes([p[i], p[i + 1]]);
+                            if swap { v.swap_bytes() } else { v }
+                        };
+                        let add = [get(0), get(2), get(4)];
+                        for c in 0..3 {
+                            sum[c] = sum[c].wrapping_add(add[c]);
+                            [p[c * 2], p[c * 2 + 1]] = sum[c].to_le_bytes();
+                        }
+                    }
+                }
+                (2, 16) => add::<2>(row, step, swap, |a, b| {
+                    u16::from_le_bytes(a)
+                        .wrapping_add(u16::from_le_bytes(b))
+                        .to_le_bytes()
+                }),
+                (2, 32) => add::<4>(row, step, swap, |a, b| {
+                    u32::from_le_bytes(a)
+                        .wrapping_add(u32::from_le_bytes(b))
+                        .to_le_bytes()
+                }),
+                (2, 64) => add::<8>(row, step, swap, |a, b| {
+                    u64::from_le_bytes(a)
+                        .wrapping_add(u64::from_le_bytes(b))
+                        .to_le_bytes()
+                }),
+                (3, 16 | 24 | 32 | 64) => {
+                    // Floats go byte by byte: all the highest first, each the
+                    // step from the byte before.
+                    for i in step..row.len() {
+                        row[i] = row[i].wrapping_add(row[i - step]);
+                    }
+                    let each = self.bits as usize / 8;
+                    let count = row.len() / each;
+                    let from = row.to_vec();
+                    for (i, sample) in row.chunks_exact_mut(each).enumerate() {
+                        for (b, to) in sample.iter_mut().rev().enumerate() {
+                            *to = from[b * count + i];
+                        }
+                    }
+                }
+                (_, 16) if swap => row
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .for_each(|v| v.reverse()),
+                (_, 32) if swap => row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .for_each(|v| v.reverse()),
+                (_, 64) if swap => row
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .for_each(|v| v.reverse()),
+                _ => {}
+            }
+        });
+    }
+
+    /// Copies a decoded chunk to its place among the picture's rows,
+    /// spreading out samples that aren't whole bytes.
+    fn place(&self, from: &[u8], band: &mut [u8], stride: usize, plane: usize, x: usize) {
+        let pixel = self.channels * self.bytes;
+        let width = self.chunk[0].min(self.width - x);
+        let (together, bits) = (self.together(), self.bits as usize);
+        let whole = matches!(self.bits, 8 | 16 | 32 | 64);
+        let row = if self.grouped() {
+            self.chunk[0] * 3
+        } else {
+            self.row()
+        };
+        for (from, to) in from.chunks_exact(row).zip(band.chunks_exact_mut(stride)) {
+            let to = &mut to[x * pixel..][..width * pixel];
+            if whole && !self.planes {
+                to.copy_from_slice(&from[..width * pixel]);
+                continue;
+            }
+            for i in 0..width * together {
+                let at = if self.planes {
+                    i * pixel + plane * self.bytes
+                } else {
+                    i * self.bytes
+                };
+                let to = &mut to[at..at + self.bytes];
+                if whole {
+                    to.copy_from_slice(&from[i * self.bytes..][..self.bytes]);
+                    continue;
+                }
+                // Up to 64 bits from anywhere, highest first.
+                let (first, last) = (i * bits, (i + 1) * bits);
+                let mut value = 0u128;
+                for b in &from[first / 8..last.div_ceil(8)] {
+                    value = value << 8 | u128::from(*b);
+                }
+                value >>= last.div_ceil(8) * 8 - last;
+                let value = (value & ((1 << bits) - 1)) as u64;
+                let mut value = value.to_le_bytes();
+                // Three bytes come in the file's order, or lowest first out of
+                // the predictor.
+                if bits == 24 && (self.predictor == 3 || !self.tags.big_endian) {
+                    value[..3].reverse();
+                }
+                to.copy_from_slice(&value[..self.bytes]);
+            }
+        }
+    }
+
+    /// Reads one sample as a number, whole ones as a part of full.
+    fn numbers(&self, samples: &Coded) -> impl Fn(&[u8]) -> f32 + Sync {
+        let swap = match self.bytes {
+            2 => samples.sample == Sample::U16Swapped,
+            // Wider samples are only out of order when drawn from the file.
+            _ => samples.start > 0 && self.tags.big_endian,
+        };
+        let (format, bits) = (self.format, self.bits);
+        let top = if bits == 64 {
+            u64::MAX as f64
+        } else {
+            ((1u64 << bits) - 1) as f64
+        };
+        let middle = (1u64 << (bits - 1)) as f64;
+        move |b: &[u8]| {
+            let mut eight = [0u8; 8];
+            eight[..b.len()].copy_from_slice(b);
+            if swap {
+                eight[..b.len()].reverse();
+            }
+            let value = u64::from_le_bytes(eight);
+            match (format, bits) {
+                (FLOAT, 16) => half::f16::from_bits(value as u16).to_f32(),
+                (FLOAT, 24) => float24(value as u32),
+                (FLOAT, 32) => f32::from_bits(value as u32),
+                (FLOAT, _) => f64::from_bits(value) as f32,
+                (SIGNED, _) => {
+                    let signed = ((value << (64 - bits)) as i64 >> (64 - bits)) as f64;
+                    ((signed + middle) / top) as f32
+                }
+                _ => (value as f64 / top) as f32,
+            }
+        }
+    }
+
+    /// Lab's three samples, parts of full, as Lab.
+    fn lab(&self, [l, a, b]: [f32; 3]) -> [f32; 3] {
+        if self.format == FLOAT {
+            return [l, a, b];
+        }
+        let full = ((1u64 << self.bits) - 1) as f32;
+        // 16 bits count in steps of 1/256 of what 8 bits do.
+        let unit = if self.bits > 8 {
+            (1u64 << (self.bits - 8)) as f32
+        } else {
+            1.0
+        };
+        let axis = |v: f32| {
+            let v = v * full;
+            if self.photometric == CIE_LAB {
+                let signed = if v >= (full + 1.0) / 2.0 {
+                    v - full - 1.0
+                } else {
+                    v
+                };
+                signed / unit
+            } else {
+                v / unit - 128.0
+            }
+        };
+        [l * 100.0, axis(a), axis(b)]
+    }
+
+    fn fax(&self, from: &[u8], rows: usize, out: &mut [u8]) -> Result<(), Error> {
+        if self.bits != 1 || self.channels != 1 {
+            return Err(Error::Unknown);
+        }
+        let width = u16::try_from(self.chunk[0]).map_err(broken)?;
+        let row = self.row();
+        let mut y = 0;
+        let mut put = |line: &[u16]| {
+            if y >= rows {
+                return;
+            }
+            let to = &mut out[y * row..][..row];
+            // Set bits are black, which is what 0 means below.
+            for (x, color) in fax::decoder::pels(line, width).enumerate() {
+                if color == fax::Color::Black {
+                    to[x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+            y += 1;
+        };
+        match self.compression {
+            4 => {
+                fax::decoder::decode_g4(from.iter().copied(), width, Some(rows as u16), &mut put);
+            }
+            _ => {
+                fax::decoder::decode_g3(from.iter().copied(), &mut put);
+            }
+        }
+        if self.photometric != WHITE_IS_ZERO {
+            out.iter_mut().for_each(|b| *b = !*b);
+        }
+        Ok(())
+    }
+
+    fn jpeg(&self, from: &[u8], rows: usize, out: &mut [u8]) -> Result<(), Error> {
+        // The tables that all the chunks share come as a JPEG without a
+        // picture, and go in front of each.
+        let joined: Vec<u8>;
+        let from = match self.tables {
+            Some(tables) if tables.len() > 4 && from.len() > 2 => {
+                let tables = tables.strip_suffix(&[0xff, 0xd9]).unwrap_or(tables);
+                joined = [tables, &from[2..]].concat();
+                &joined
+            }
+            _ => from,
+        };
+        let together = self.together();
+        let (size, pixels) = super::jpeg::samples(from, together, self.photometric == YCBCR)?;
+        if self.bits != 8 {
+            return Err(Error::Unknown);
+        }
+        let row = self.row();
+        for (from, to) in pixels
+            .chunks_exact(size[0] * together)
+            .zip(out.chunks_exact_mut(row))
+            .take(rows)
+        {
+            let n = from.len().min(row);
+            to[..n].copy_from_slice(&from[..n]);
+        }
+        Ok(())
+    }
+
+    fn webp(&self, from: &[u8], rows: usize, out: &mut [u8]) -> Result<(), Error> {
+        let channels = self.together();
+        if !(3..=4).contains(&channels) || self.bits != 8 {
+            return Err(Error::Unknown);
+        }
+        let (width, pixels) = super::webp::samples(from, channels)?;
+        let row = self.row();
+        for (from, to) in pixels
+            .chunks_exact(width * channels)
+            .zip(out.chunks_exact_mut(row))
+            .take(rows)
+        {
+            let n = from.len().min(row);
+            to[..n].copy_from_slice(&from[..n]);
+        }
+        Ok(())
+    }
+
+    /// Brightness for each pixel and colour for each group, as RGB.
+    fn ycbcr(&self, i: usize, rows: usize, ask: &Ask) -> Result<Vec<u8>, Error> {
+        let [sx, sy] = self.subsampling;
+        if self.bits != 8
+            || self.planes
+            || self.channels != 3
+            || !matches!((sx, sy), (1 | 2 | 4, 1 | 2 | 4))
+        {
+            return Err(Error::Unknown);
+        }
+        let groups = [self.chunk[0].div_ceil(sx), rows.div_ceil(sy)];
+        let unit = sx * sy + 2;
+        let mut packed = vec![0; groups[0] * groups[1] * unit];
+        let plain = Frame {
+            chunk: [groups[0] * unit, groups[1]],
+            channels: 1,
+            predictor: 1,
+            offsets: Arc::clone(&self.offsets),
+            counts: Arc::clone(&self.counts),
+            ..*self
+        };
+        plain.decode(i, groups[1], &mut packed, ask)?;
+        let mut out = vec![0; self.chunk[0] * rows * 3];
+        for y in 0..rows {
+            for x in 0..self.chunk[0] {
+                let group = &packed[(y / sy * groups[0] + x / sx) * unit..][..unit];
+                let light = f32::from(group[y % sy * sx + x % sx]);
+                let (cb, cr) = (
+                    f32::from(group[unit - 2]) - 128.0,
+                    f32::from(group[unit - 1]) - 128.0,
+                );
+                let rgb = [
+                    light + 1.402 * cr,
+                    light - 0.344_136 * cb - 0.714_136 * cr,
+                    light + 1.772 * cb,
+                ];
+                let to = &mut out[(y * self.chunk[0] + x) * 3..][..3];
+                for (to, v) in to.iter_mut().zip(rgb) {
+                    *to = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn add<const B: usize>(
+    row: &mut [u8],
+    step: usize,
+    swap: bool,
+    sum: impl Fn([u8; B], [u8; B]) -> [u8; B],
+) {
+    let (row, _) = row.as_chunks_mut::<B>();
+    if swap {
+        row.iter_mut().for_each(|v| v.reverse());
+    }
+    for i in step..row.len() {
+        row[i] = sum(row[i], row[i - step]);
+    }
+}
+
+/// Zlib data into exactly as much room as it should fill. What there is of a
+/// cut-off strip still shows.
+pub fn inflate(from: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    let mut fast = Decompressor::new().with_checksum(ChecksumPolicy::Ignore);
+    if fast.zlib_decompress(from, out, Unstoppable).is_ok() {
+        return Ok(());
+    }
+    // This one says how far it came.
+    let mut decoder = flate2::Decompress::new(true);
+    match decoder.decompress(from, out, flate2::FlushDecompress::Finish) {
+        Ok(_) => Ok(()),
+        Err(_) if decoder.total_out() > 0 => Ok(()),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+fn fill(from: &mut impl std::io::Read, mut out: &mut [u8]) -> Result<(), Error> {
+    while !out.is_empty() {
+        match from.read(out).map_err(broken)? {
+            0 => break,
+            n => out = &mut out[n..],
+        }
+    }
+    Ok(())
+}
+
+/// Says whether there were enough for all of `out`.
+pub fn unpack_bits(mut from: &[u8], mut out: &mut [u8]) -> bool {
+    while let [n, rest @ ..] = from {
+        from = rest;
+        let n = *n as i8;
+        if n >= 0 {
+            let count = (n as usize + 1).min(from.len()).min(out.len());
+            out[..count].copy_from_slice(&from[..count]);
+            (from, out) = (&from[count..], &mut out[count..]);
+        } else if n != -128
+            && let [value, rest @ ..] = from
+        {
+            let count = (1 - isize::from(n)) as usize;
+            let count = count.min(out.len());
+            out[..count].fill(*value);
+            (from, out) = (rest, &mut out[count..]);
+        }
+    }
+    out.is_empty()
+}
+
+fn float24(v: u32) -> f32 {
+    let (sign, exponent, rest) = (v >> 23 & 1, v >> 16 & 0x7f, v & 0xffff);
+    let sign = if sign == 1 { -1.0 } else { 1.0 };
+    match exponent {
+        0 => sign * rest as f32 * (-78f32).exp2(),
+        0x7f => f32::NAN,
+        _ => sign * (1.0 + rest as f32 / 65536.0) * (exponent as f32 - 63.0).exp2(),
+    }
+}
+
+/// Colours by number, looked up in the file's list of them.
+fn palette(
+    page: &Directory,
+    frame: &Frame,
+    samples: &Coded,
+    source: Option<Source>,
+    mut about: About,
+    ask: &Ask,
+) -> Result<Picture, Error> {
+    let map = page.wholes(320);
+    let count = 1usize << frame.bits.min(16);
+    if map.len() < count * 3 || frame.channels != 1 || frame.bits > 16 {
+        return Err(broken("its list of colours is missing"));
+    }
+    // The list has 16 bits a colour. Mostly they are 8 said twice, and old
+    // writers left the upper half out.
+    let small = map.iter().all(|&v| v < 256);
+    let twice = map.iter().all(|&v| v % 257 == 0);
+    let (sample, part) = match (small, twice) {
+        (true, _) => (Sample::U8, 1),
+        (_, true) => (Sample::U8, 257),
+        _ => (Sample::U16, 1),
+    };
+    let bytes = sample.bytes();
+    let list: Vec<u8> = (0..count)
+        .flat_map(|i| [0, 1, 2].map(|c| (map[c * count + i] / part) as u16))
+        .flat_map(|v| v.to_le_bytes().into_iter().take(bytes))
+        .collect();
+    let size = [frame.width, frame.height];
+    let mut out = room(size[0], size[1], 3 * bytes)?;
+    out.par_chunks_exact_mut(size[0] * 3 * bytes)
+        .enumerate()
+        .for_each(|(y, out)| {
+            let raw = samples.raw(0, y, size[0]);
+            for (x, to) in out.chunks_exact_mut(3 * bytes).enumerate() {
+                let i: usize = match samples.sample {
+                    Sample::U8 => raw[x].into(),
+                    Sample::U16 => u16::from_le_bytes([raw[x * 2], raw[x * 2 + 1]]).into(),
+                    Sample::U16Swapped => u16::from_be_bytes([raw[x * 2], raw[x * 2 + 1]]).into(),
+                };
+                if let Some(color) = list.get(i * 3 * bytes..(i + 1) * 3 * bytes) {
+                    to.copy_from_slice(color);
+                }
+            }
+        });
+    about.bits = bytes as u32 * 8;
+    let source = source
+        .filter(|s| matches!(s.kind, Kind::Curves(_)))
+        .unwrap_or_else(|| Source::named(ask.untagged));
+    let table = Table::of_bits(&source, about.bits);
+    let coded = Coded::packed(out, size[0], sample, 3, Alpha::None);
+    Ok(Picture::new(size, source, Full::Coded(coded, table), about))
+}

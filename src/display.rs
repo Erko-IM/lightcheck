@@ -1,0 +1,373 @@
+//! What the system says about the screen a window is on: its colour profile,
+//! how many bits it takes, and whether the system converts colours itself.
+//!
+//! macOS always converts. Windows does with HDR or automatic colour
+//! management on, and otherwise passes values on untouched, each app being
+//! left to use the profile. X11 only ever passes them on.
+
+use crate::color;
+use std::sync::Arc;
+use winit::window::Window;
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Display {
+    pub name: Option<String>,
+    /// The ICC profile set for it.
+    pub profile: Option<Arc<Vec<u8>>>,
+    /// What that profile calls itself.
+    pub title: Option<String>,
+    /// Its red, green, blue and white as xy, where the system matches colours
+    /// to it and has no profile to give.
+    pub primaries: Option<[[f64; 2]; 4]>,
+    /// Per channel, on the way to the screen.
+    pub bits: Option<u32>,
+    pub managed: Managed,
+}
+
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "not every system can be each of them")
+)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Managed {
+    /// Values reach the screen as an app sends them.
+    #[default]
+    No,
+    /// The system turns every app's colours into the screen's.
+    Yes,
+    /// The same, with a normal white of this many nits among brighter ones.
+    Hdr { white: f32 },
+}
+
+impl Display {
+    pub fn of(window: &Window) -> Display {
+        let mut display = system::of(window).unwrap_or_default();
+        display.title = display.profile.as_ref().and_then(|icc| color::title(icc));
+        display
+    }
+
+    /// Whether nobody has said what colours it shows: Windows gives a screen
+    /// without a profile of its own the one of sRGB.
+    pub fn unknown(&self) -> bool {
+        self.profile.is_none() || self.title.as_ref().is_some_and(|t| t.starts_with("sRGB"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use super::{Display, Managed};
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSBitsPerSampleFromDepth, NSScreen, NSView, NSWindow};
+    use std::sync::Arc;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    pub fn screen(window: &Window) -> Option<Retained<NSScreen>> {
+        own(window)?.screen()
+    }
+
+    pub fn own(window: &Window) -> Option<Retained<NSWindow>> {
+        let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        // SAFETY: the window is alive, and so is its view, and winit's
+        // windows are only ever used on the main thread.
+        let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+        view.window()
+    }
+
+    pub fn of(window: &Window) -> Option<Display> {
+        let screen = screen(window)?;
+        let profile = screen.colorSpace().and_then(|space| space.ICCProfileData());
+        Some(Display {
+            name: Some(screen.localizedName().to_string()),
+            profile: profile.map(|data| Arc::new(data.to_vec())),
+            bits: u32::try_from(NSBitsPerSampleFromDepth(screen.depth())).ok(),
+            managed: Managed::Yes,
+            ..Display::default()
+        })
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use system::deep as deep_x11;
+#[cfg(target_os = "macos")]
+pub use system::{own as mac_window, screen as mac_screen};
+
+#[cfg(windows)]
+mod system {
+    use super::{Display, Managed};
+    use std::sync::Arc;
+    use windows::Win32::Devices::Display::*;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::ColorSystem::GetICMProfileW;
+    use windows::core::{Interface, PCWSTR, PWSTR};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    pub fn of(window: &Window) -> Option<Display> {
+        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: the window is alive, and `info` is a MONITORINFOEXW and says
+        // so by its size.
+        let (monitor, found) = unsafe {
+            let monitor = MonitorFromWindow(HWND(handle.hwnd.get() as _), MONITOR_DEFAULTTONEAREST);
+            (monitor, GetMonitorInfoW(monitor, (&raw mut info).cast()))
+        };
+        if !found.as_bool() {
+            return None;
+        }
+        let mut display = Display {
+            profile: profile(&info.szDevice),
+            ..Display::default()
+        };
+        if let Some(path) = path(&info.szDevice) {
+            describe(&path, monitor, &mut display);
+        }
+        Some(display)
+    }
+
+    /// Whether a screen is in HDR, which this says for certain and nothing of
+    /// automatic colour management.
+    fn is_hdr(monitor: HMONITOR) -> bool {
+        // SAFETY: nothing but calls to objects that are there for as long.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return false;
+            };
+            let cards = (0..).map_while(|i| factory.EnumAdapters1(i).ok());
+            let mut screens =
+                cards.flat_map(|card| (0..).map_while(move |i| card.EnumOutputs(i).ok()));
+            screens.any(|screen| {
+                let about = screen.cast::<IDXGIOutput6>().and_then(|s| s.GetDesc1());
+                about.is_ok_and(|about| {
+                    about.Monitor == monitor
+                        && about.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                })
+            })
+        }
+    }
+
+    /// The profile set for a screen, there being none while Windows manages
+    /// colour itself.
+    fn profile(device: &[u16]) -> Option<Arc<Vec<u8>>> {
+        let mut name = [0u16; 1024];
+        let mut length = name.len() as u32;
+        // SAFETY: `device` ends in a zero, as Windows wrote it, and `length`
+        // is the room there is in `name`.
+        let found = unsafe {
+            let screen = CreateDCW(
+                PCWSTR(device.as_ptr()),
+                PCWSTR(device.as_ptr()),
+                PCWSTR::null(),
+                None,
+            );
+            if screen.is_invalid() {
+                return None;
+            }
+            let found = GetICMProfileW(screen, &raw mut length, Some(PWSTR(name.as_mut_ptr())));
+            let _ = DeleteDC(screen);
+            found
+        };
+        if !found.as_bool() {
+            return None;
+        }
+        let end = name.iter().position(|&c| c == 0)?;
+        std::fs::read(String::from_utf16(&name[..end]).ok()?)
+            .ok()
+            .map(Arc::new)
+    }
+
+    /// The way from the graphics card to the screen of this name.
+    fn path(device: &[u16]) -> Option<DISPLAYCONFIG_PATH_INFO> {
+        let (mut paths, mut modes) = (Vec::new(), Vec::new());
+        // SAFETY: the counts are those of the arrays they come with, which
+        // Windows filled in as many of as it then says.
+        unsafe {
+            let (mut path_count, mut mode_count) = (0, 0);
+            let flags = QDC_ONLY_ACTIVE_PATHS;
+            if GetDisplayConfigBufferSizes(flags, &raw mut path_count, &raw mut mode_count)
+                != ERROR_SUCCESS
+            {
+                return None;
+            }
+            paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+            modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
+            let status = QueryDisplayConfig(
+                flags,
+                &raw mut path_count,
+                paths.as_mut_ptr(),
+                &raw mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            paths.truncate(path_count as usize);
+        }
+        paths.into_iter().find(|path| {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: header::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(
+                    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    path.sourceInfo.adapterId,
+                    path.sourceInfo.id,
+                ),
+                ..Default::default()
+            };
+            // SAFETY: the packet starts with its header, which has its size.
+            unsafe {
+                DisplayConfigGetDeviceInfo((&raw mut source).cast()) == 0
+                    && source.viewGdiDeviceName == *device
+            }
+        })
+    }
+
+    fn header<T>(
+        kind: DISPLAYCONFIG_DEVICE_INFO_TYPE,
+        adapter: windows::Win32::Foundation::LUID,
+        id: u32,
+    ) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: kind,
+            size: size_of::<T>() as u32,
+            adapterId: adapter,
+            id,
+        }
+    }
+
+    fn describe(path: &DISPLAYCONFIG_PATH_INFO, monitor: HMONITOR, display: &mut Display) {
+        let (adapter, id) = (path.targetInfo.adapterId, path.targetInfo.id);
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: header::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(
+                DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                adapter,
+                id,
+            ),
+            ..Default::default()
+        };
+        let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(
+                DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                adapter,
+                id,
+            ),
+            ..Default::default()
+        };
+        let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: header::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(
+                DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                adapter,
+                id,
+            ),
+            ..Default::default()
+        };
+        // SAFETY: each packet starts with its header, which has its size, and
+        // the union's bits are read as the number they are.
+        let bits = unsafe {
+            if DisplayConfigGetDeviceInfo((&raw mut target).cast()) == 0 {
+                let name = &target.monitorFriendlyDeviceName;
+                let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                display.name =
+                    Some(String::from_utf16_lossy(&name[..end])).filter(|n| !n.is_empty());
+            }
+            if DisplayConfigGetDeviceInfo((&raw mut color).cast()) != 0 {
+                return;
+            }
+            if DisplayConfigGetDeviceInfo((&raw mut white).cast()) != 0 {
+                white.SDRWhiteLevel = 1000;
+            }
+            color.Anonymous.value
+        };
+        display.bits = Some(color.bitsPerColorChannel).filter(|&bits| bits > 0);
+        // Bit 1 is on while Windows composes in light, and bit 2 while it
+        // manages colour on a screen in SDR. What that one says with HDR on as
+        // well isn't known.
+        let (composed, managed) = (bits & 2 != 0, bits & 4 != 0);
+        display.managed = match (composed, managed && !is_hdr(monitor)) {
+            (false, _) => Managed::No,
+            (true, true) => Managed::Yes,
+            // In thousandths of 80 nits.
+            (true, false) => Managed::Hdr {
+                white: white.SDRWhiteLevel as f32 / 1000.0 * 80.0,
+            },
+        };
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod system {
+    use super::Display;
+    use std::sync::Arc;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+    pub fn of(window: &Window) -> Option<Display> {
+        let monitor = window.current_monitor();
+        let name = monitor.as_ref().and_then(|m| m.name());
+        let x11 = matches!(
+            window.window_handle().ok()?.as_raw(),
+            RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+        );
+        if !x11 {
+            // A Wayland compositor keeps the profile to itself, and takes
+            // colours in a space the app names.
+            return Some(Display {
+                name,
+                ..Display::default()
+            });
+        }
+        // The first screen's profile is in one property, and the others' in
+        // ones numbered from 1.
+        let index = monitor
+            .and_then(|m| window.available_monitors().position(|other| other == m))
+            .unwrap_or(0);
+        let property = if index == 0 {
+            "_ICC_PROFILE".into()
+        } else {
+            format!("_ICC_PROFILE_{index}")
+        };
+        Some(Display {
+            name,
+            profile: property_of_root(&property).map(Arc::new),
+            ..Display::default()
+        })
+    }
+
+    /// Whether X's screen has 10 bits a colour, for which its windows by
+    /// default have a kind of pixel that wgpu doesn't know.
+    pub fn deep() -> bool {
+        x11rb::connect(None).is_ok_and(|(connection, screen)| {
+            let roots = &connection.setup().roots;
+            roots.get(screen).is_some_and(|root| root.root_depth == 30)
+        })
+    }
+
+    fn property_of_root(name: &str) -> Option<Vec<u8>> {
+        let (connection, screen) = x11rb::connect(None).ok()?;
+        let root = connection.setup().roots.get(screen)?.root;
+        let atom = connection
+            .intern_atom(true, name.as_bytes())
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        if atom == 0 {
+            return None;
+        }
+        let reply = connection
+            .get_property(false, root, atom, AtomEnum::ANY, 0, 1 << 22)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some(reply.value).filter(|v| v.len() > 128)
+    }
+}
