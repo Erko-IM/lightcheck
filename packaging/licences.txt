@@ -6775,6 +6775,7 @@ limitations under the License.
 
 ================================================================================
 Apache License 2.0
+  wgpu-hal 30.0.2 https://github.com/gfx-rs/wgpu
   ab_glyph 0.2.33 https://github.com/alexheretic/ab-glyph
   ab_glyph_rasterizer 0.1.10 https://github.com/alexheretic/ab-glyph
   accesskit 0.25.2 https://github.com/AccessKit/accesskit
@@ -6867,7 +6868,6 @@ Apache License 2.0
   wgpu-core-deps-apple 30.0.2 https://github.com/gfx-rs/wgpu
   wgpu-core-deps-windows-linux-android 30.0.2 https://github.com/gfx-rs/wgpu
   wgpu-core 30.0.2 https://github.com/gfx-rs/wgpu
-  wgpu-hal 30.0.2 https://github.com/gfx-rs/wgpu
   wgpu-naga-bridge 30.0.2 https://github.com/gfx-rs/wgpu
   wgpu-types 30.0.2 https://github.com/gfx-rs/wgpu
   wgpu 30.0.2 https://github.com/gfx-rs/wgpu

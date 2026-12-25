@@ -93,6 +93,13 @@ wgpu = { version = "30.0.1", default-features = false, features = ["gles"] }
 libloading = "0.8.9"
 x11rb = "0.14.0"
 
+# For OpenGL on Windows wgpu keeps a hidden window, which in version 30 leaves
+# all it is asked unanswered: the app hangs once the keyboard changes its
+# language. This is 30.0.2 with what wgpu 31 does about that
+# (gfx-rs/wgpu#10505), and goes when egui-wgpu takes 31.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
+
 # Of what a debugger could be told, only what names our own lines in a
 # backtrace: all of it takes gigabytes, on disk and in memory while linking.
 [profile.dev]
