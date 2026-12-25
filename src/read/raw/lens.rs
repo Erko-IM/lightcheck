@@ -298,40 +298,87 @@ impl Bent {
         let start = start.map(|v| v as f32);
         for (i, out) in out.chunks_mut(APART).enumerate() {
             let (a, b) = (place(i), place(i + 1));
-            for (j, out) in out.iter_mut().enumerate() {
-                let t = j as f32 / APART as f32;
-                out.1 = mix(a.gain, b.gain, t);
-                for (c, plane) in planes.iter().enumerate() {
-                    let at = [0, 1].map(|k| mix(a.from[c][k], b.from[c][k], t) - start[k]);
-                    out.0[c] = between(plane, stride, area, at);
+            let part = |j: usize| j as f32 / APART as f32;
+            for (j, (_, gain)) in out.iter_mut().enumerate() {
+                *gain = mix(a.gain, b.gain, part(j));
+            }
+            let mut spots = [Between::default(); APART];
+            for (c, plane) in planes.iter().enumerate() {
+                let ends = |c: usize| [a.from[c], b.from[c]];
+                // Many a lens bends all the colours alike.
+                if c == 0 || ends(c) != ends(c - 1) {
+                    let [from, to] = ends(c);
+                    let at =
+                        |k: usize| std::array::from_fn(|j| mix(from[k], to[k], part(j)) - start[k]);
+                    spots = Between::all([at(0), at(1)], stride, area);
+                }
+                for ((color, _), spot) in out.iter_mut().zip(&spots) {
+                    color[c] = spot.of(plane, stride);
                 }
             }
         }
     }
 }
 
-/// A value between four by four pixels, along a curve through each (Catmull
-/// and Rom's).
-fn between(plane: &[f32], stride: usize, area: [usize; 2], at: [f32; 2]) -> f32 {
-    let [(x, across), (y, down)] = [0, 1].map(|i| {
-        let whole = (at[i].max(1.0) as usize).min(area[i] - 3);
-        let t = (at[i] - whole as f32).clamp(0.0, 1.0);
-        let (tt, ttt) = (t * t, t * t * t);
-        let share = [
-            0.5 * (2.0 * tt - t - ttt),
-            0.5 * (2.0 - 5.0 * tt + 3.0 * ttt),
-            0.5 * (t + 4.0 * tt - 3.0 * ttt),
-            0.5 * (ttt - tt),
-        ];
-        (whole - 1, share)
-    });
-    let mut sum = 0.0;
-    for (j, down) in down.into_iter().enumerate() {
-        let row = &plane[(y + j) * stride + x..][..4];
-        sum += down
-            * (row[0] * across[0] + row[1] * across[1] + row[2] * across[2] + row[3] * across[3]);
+/// A place between four by four pixels: the first of them, and how much each
+/// column and each row has to say, along a curve through each (Catmull and
+/// Rom's).
+#[derive(Clone, Copy, Default)]
+struct Between {
+    first: usize,
+    across: [f32; 4],
+    down: [f32; 4],
+}
+
+impl Between {
+    fn all(at: [[f32; APART]; 2], stride: usize, area: [usize; 2]) -> [Between; APART] {
+        // Of all the places first one thing and then the next, which a
+        // processor does for several at once.
+        let [across, down] = [0, 1].map(|i| {
+            let last = (area[i] - 3) as f32;
+            let whole = at[i].map(|at| at.max(1.0).min(last) as i32);
+            let part: [f32; APART] =
+                std::array::from_fn(|j| (at[i][j] - whole[j] as f32).clamp(0.0, 1.0));
+            (whole, part)
+        });
+        std::array::from_fn(|j| Between {
+            first: (down.0[j] - 1) as usize * stride + (across.0[j] - 1) as usize,
+            across: shares(across.1[j]),
+            down: shares(down.1[j]),
+        })
     }
-    sum
+
+    /// Four at a time, which a processor does at once: raw files spend most
+    /// of their time here.
+    #[inline]
+    fn of(&self, plane: &[f32], stride: usize) -> f32 {
+        let from = &plane[self.first..][..3 * stride + 4];
+        let mut sum = [0f32; 4];
+        for (j, down) in self.down.iter().enumerate() {
+            for (sum, v) in sum.iter_mut().zip(&from[j * stride..][..4]) {
+                *sum += v * down;
+            }
+        }
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| sum[i] * self.across[i]);
+        (a + b) + (c + d)
+    }
+}
+
+/// How much each of four in a row has to say about what is `t` of the way
+/// from the second to the third.
+#[inline]
+fn shares(t: f32) -> [f32; 4] {
+    let mut all = [-0.5, 1.5, -1.5, 0.5];
+    for more in [
+        [1.0, -2.5, 2.0, -0.5],
+        [-0.5, 0.0, 0.5, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+    ] {
+        for (all, more) in all.iter_mut().zip(more) {
+            *all = *all * t + more;
+        }
+    }
+    all
 }
 
 #[cfg(test)]

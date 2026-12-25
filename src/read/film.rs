@@ -73,7 +73,7 @@ impl<'a> Film<'a> {
         &mut self,
         place: &Place,
         about: About,
-        lay: impl Fn(usize, &mut [u8]),
+        lay: impl Fn(usize, &mut [u8]) + Sync,
     ) -> Result<bool, Error> {
         self.ask.go_on()?;
         if self.weight >= FRAMES {
@@ -125,33 +125,50 @@ impl<'a> Film<'a> {
         Ok(first)
     }
 
-    fn rows(&mut self, place: &Place, lay: impl Fn(usize, &mut [u8])) {
+    fn rows(&mut self, place: &Place, lay: impl Fn(usize, &mut [u8]) + Sync) {
         let pixel = (self.colors + 1) * self.sample.bytes();
-        let rows = self.canvas.chunks_exact_mut(self.size[0] * pixel);
-        for (y, row) in rows.skip(place.at[1]).take(place.size[1]).enumerate() {
-            lay(y, &mut row[place.at[0] * pixel..][..place.size[0] * pixel]);
-        }
+        let rows = self.canvas.par_chunks_exact_mut(self.size[0] * pixel);
+        rows.skip(place.at[1])
+            .take(place.size[1])
+            .enumerate()
+            .with_min_len(few(place.size[0]))
+            .for_each(|(y, row)| lay(y, &mut row[place.at[0] * pixel..][..place.size[0] * pixel]));
     }
 
     /// How it looks, without the alpha if nothing shows through.
     fn coded(&self) -> Coded {
         let colors = self.colors * self.sample.bytes();
         let pixel = colors + self.sample.bytes();
+        let width = self.size[0];
         let solid = |p: &[u8]| p[colors..].iter().all(|&a| a == 255);
-        if !self.canvas.chunks_exact(pixel).all(solid) {
-            let canvas = self.canvas.clone();
-            return Coded::packed(
-                canvas,
-                self.size[0],
-                self.sample,
-                self.colors,
-                Alpha::Straight,
-            );
+        let rows = self.canvas.par_chunks_exact(width * pixel);
+        let rows = rows.with_min_len(few(width));
+        let pack = |bytes, alpha| Coded::packed(bytes, width, self.sample, self.colors, alpha);
+        if !rows.clone().all(|row| row.chunks_exact(pixel).all(solid)) {
+            return pack(self.canvas.clone(), Alpha::Straight);
         }
-        let mut out = Vec::with_capacity(self.canvas.len() / pixel * colors);
-        for p in self.canvas.chunks_exact(pixel) {
-            out.extend_from_slice(&p[..colors]);
-        }
-        Coded::packed(out, self.size[0], self.sample, self.colors, Alpha::None)
+        let mut out = vec![0; self.canvas.len() / pixel * colors];
+        out.par_chunks_exact_mut(width * colors)
+            .zip(rows)
+            .for_each(|(out, row)| match colors {
+                1 => bare::<2, 1>(row, out),
+                2 => bare::<4, 2>(row, out),
+                3 => bare::<4, 3>(row, out),
+                _ => bare::<8, 6>(row, out),
+            });
+        pack(out, Alpha::None)
+    }
+}
+
+/// How many rows are worth handing to another core.
+fn few(width: usize) -> usize {
+    (1 << 16) / width.max(1) + 1
+}
+
+/// Pixels of `P` bytes without the alpha they end in.
+fn bare<const P: usize, const C: usize>(row: &[u8], out: &mut [u8]) {
+    let pixels = row.as_chunks::<P>().0;
+    for (out, p) in out.as_chunks_mut::<C>().0.iter_mut().zip(pixels) {
+        out.copy_from_slice(&p[..C]);
     }
 }
