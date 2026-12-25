@@ -173,8 +173,9 @@ pub fn trash(path: &Path) -> Result<(), String> {
 mod tests {
     #[test]
     fn a_time_is_one_of_here() {
-        // Five and a half hours ahead of London in winter.
-        const HERE: &str = "HERE-5:30";
+        // India's, five and a half hours ahead of London in winter. Windows takes
+        // the first three letters for the name, however many there are.
+        const HERE: &str = "IST-5:30";
         if std::env::var_os("TZ").is_some_and(|zone| zone == HERE) {
             // Noon in London in summer.
             let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_781_521_200);

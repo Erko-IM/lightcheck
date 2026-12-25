@@ -631,9 +631,11 @@ mod tests {
             text(who).unwrap()
         };
         assert_eq!(who, place.person, "{said}");
-        // Wine leaves out the one that keeps programs with fewer rights away.
+        // Wine leaves out the one that keeps programs with fewer rights away, and
+        // for an administrator Windows says first that such are handed down.
+        let away = rest.strip_prefix("S:").map(|s| s.trim_start_matches("AI"));
         assert!(
-            rest.is_empty() || rest.starts_with("S:(ML;;NW;;;"),
+            rest.is_empty() || away.is_some_and(|s| s.starts_with("(ML;;NW;;;")),
             "{said}"
         );
         assert!(place.listen().is_err(), "there is room for one");
