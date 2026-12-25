@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position};
 use winit::event::{
     ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent,
 };
@@ -660,7 +660,7 @@ pub struct App {
     placed: Option<Placed>,
     /// The size and the place for the window once it leaves the full screen it
     /// was opened in, and whether it is maximized then.
-    after: Option<(LogicalSize<f64>, PhysicalPosition<i32>, bool)>,
+    after: Option<(LogicalSize<f64>, Position, bool)>,
     /// What macOS asks for before there is a window, for which it is made.
     early: Rc<RefCell<Option<Vec<PathBuf>>>>,
     /// Settings that changed since they were saved.
@@ -1127,6 +1127,7 @@ impl App {
         }
         let maximized = shown.window.is_maximized();
         let at = shown.window.outer_position().unwrap_or_default();
+        let [x, y] = counted([at.x, at.y], shown.window.scale_factor());
         // As large as it looks: opened on a screen with another scale, it is
         // made larger or smaller on its way to its own.
         let size: LogicalSize<u32> = shown
@@ -1134,8 +1135,8 @@ impl App {
             .inner_size()
             .to_logical(shown.window.scale_factor());
         let now = Placed {
-            x: at.x,
-            y: at.y,
+            x: x.round() as i32,
+            y: y.round() as i32,
             w: size.width,
             h: size.height,
             maximized,
@@ -1243,25 +1244,37 @@ impl App {
             .with_theme(Some(Theme::Dark))
             .with_min_inner_size(LogicalSize::new(360.0, 240.0))
             .with_visible(cfg!(target_os = "macos"));
+        let mut screens: Vec<_> = events.available_monitors().collect();
+        // AppKit may not have all of them, as one that mirrors another, and
+        // winit panics over a full screen there.
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::MonitorHandleExtMacOS;
+            screens.retain(|screen| screen.ns_screen().is_some());
+        }
+        let areas: Vec<_> = screens.iter().map(area).collect();
         let before = self.core.settings.window;
-        self.placed = before.filter(|placed| on_a_screen(placed, events));
+        let on = before.and_then(|placed| screen_of(&placed, &areas));
+        self.placed = before.filter(|_| on.is_some());
         let full = self.core.begins_full();
         self.core.full_screen = full;
         let maximized = self.placed.is_some_and(|placed| placed.maximized);
         let place = match self.placed {
             Some(placed) => {
                 let size = LogicalSize::new(f64::from(placed.w), f64::from(placed.h));
-                Some((size, PhysicalPosition::new(placed.x, placed.y)))
+                Some((size, position([placed.x, placed.y])))
             }
             None => screen.map(|screen| {
                 let (size, at) = (screen.size(), screen.position());
                 let part = |side: u32| (f64::from(side) * 0.75) as u32;
                 let inner = PhysicalSize::new(part(size.width), part(size.height));
-                let at = PhysicalPosition::new(
+                let at = [
                     at.x + (size.width - inner.width) as i32 / 2,
                     at.y + (size.height - inner.height) as i32 / 3,
-                );
-                (inner.to_logical(screen.scale_factor()), at)
+                ];
+                let scale = screen.scale_factor();
+                let at = counted(at, scale).map(|v| v as i32);
+                (inner.to_logical(scale), position(at))
             }),
         };
         if let Some((size, at)) = place {
@@ -1271,7 +1284,11 @@ impl App {
         // Windows gives one that is both the size of neither.
         wanted = wanted.with_maximized(maximized && !full);
         if full && !cfg!(windows) {
-            wanted = wanted.with_fullscreen(Some(Fullscreen::Borderless(None)));
+            // Where it isn't told, a Mac takes the screen that is being worked
+            // on, and others the one that the window is on.
+            let on = on.filter(|_| cfg!(target_os = "macos"));
+            let on = on.map(|on| screens.swap_remove(on));
+            wanted = wanted.with_fullscreen(Some(Fullscreen::Borderless(on)));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1294,6 +1311,12 @@ impl App {
             self.core.drops = events.is_x11();
         }
         let window = Arc::new(events.create_window(wanted).map_err(|e| e.to_string())?);
+        // The place asked for is the picture's there, and the one noted is that
+        // of the title bar above it.
+        #[cfg(target_os = "macos")]
+        if let Some(placed) = self.placed.filter(|placed| !full && !placed.maximized) {
+            window.set_outer_position(position([placed.x, placed.y]));
+        }
         #[cfg(windows)]
         if full {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -1524,16 +1547,47 @@ fn asked_by(button: MouseButton, pressed: bool, modifiers: ModifiersState) -> Op
     })
 }
 
-/// Whether enough of a window's top would be in sight to take hold of.
-fn on_a_screen(placed: &Placed, events: &ActiveEventLoop) -> bool {
-    events.available_monitors().any(|screen| {
-        let (at, size) = (screen.position(), screen.size());
-        let (right, bottom) = (at.x + size.width as i32, at.y + size.height as i32);
-        placed.x + 100 < right
-            && placed.x + placed.w as i32 - 100 > at.x
-            && placed.y >= at.y - 10
-            && placed.y + 50 < bottom
-    })
+/// Pixels of a screen in what places are counted in over all of them. On a Mac
+/// that is points, as each screen there has a scale of its own, which winit
+/// multiplies whatever is on it by.
+fn counted<const N: usize>(pixels: [i32; N], scale: f64) -> [f64; N] {
+    let unit = if cfg!(target_os = "macos") {
+        scale
+    } else {
+        1.0
+    };
+    pixels.map(|v| f64::from(v) / unit)
+}
+
+/// The place of a window, counted so.
+fn position([x, y]: [i32; 2]) -> Position {
+    if cfg!(target_os = "macos") {
+        LogicalPosition::new(x, y).into()
+    } else {
+        PhysicalPosition::new(x, y).into()
+    }
+}
+
+/// Where a screen is and how large, counted so.
+fn area(screen: &MonitorHandle) -> [f64; 4] {
+    let (at, size) = (screen.position(), screen.size());
+    let all = [at.x, at.y, size.width as i32, size.height as i32];
+    counted(all, screen.scale_factor())
+}
+
+/// The screen that a window would be on, or most of it, if enough of its top
+/// were in sight to take hold of.
+fn screen_of(placed: &Placed, screens: &[[f64; 4]]) -> Option<usize> {
+    let [left, top] = [placed.x, placed.y].map(f64::from);
+    let [right, bottom] = [left + f64::from(placed.w), top + f64::from(placed.h)];
+    let seen = |&[x, y, w, h]: &[f64; 4]| {
+        let held =
+            left + 100.0 < x + w && right - 100.0 > x && top >= y - 10.0 && top + 50.0 < y + h;
+        held.then(|| (right.min(x + w) - left.max(x)) * (bottom.min(y + h) - top.max(y)))
+    };
+    let seen = screens.iter().map(seen).enumerate();
+    let seen = seen.filter_map(|(i, seen)| Some((i, seen?)));
+    seen.max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
 }
 
 impl ApplicationHandler<Event> for App {
@@ -1873,6 +1927,62 @@ mod tests {
         };
         assert!(begins(true, false, &["1.jpg"]) && begins(true, true, &[]));
         assert!(!begins(true, false, &[]) && !begins(false, true, &["1.jpg"]));
+    }
+
+    /// A laptop with two pixels to a point, and a screen beside or above it with
+    /// one. winit gives a place in pixels of the screen it is on, and takes one
+    /// for whichever screen the window is on by then.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_window_comes_back_to_its_screen_whatever_the_scale_of_each() {
+        const LAPTOP: [i32; 4] = [0, 0, 1440, 900];
+        let right = [1440, -90, 1920, 1080];
+        let left = [-1920, 0, 1920, 1080];
+        let above = [-200, -1080, 1920, 1080];
+        for other in [right, left, above] {
+            let screens = [(LAPTOP, 2), (other, 1)];
+            let pixels = |(points, scale): ([i32; 4], i32)| points.map(|v| v * scale);
+            let areas = screens.map(|screen| counted(pixels(screen), f64::from(screen.1)));
+            assert_eq!(areas, [LAPTOP, other].map(|screen| screen.map(f64::from)));
+            for (i, (screen, scale)) in screens.into_iter().enumerate() {
+                let at = [screen[0] + 130, screen[1] + 40];
+                let noted = counted(at.map(|v| v * scale), f64::from(scale));
+                assert_eq!(noted, at.map(f64::from));
+                let placed = Placed {
+                    x: at[0],
+                    y: at[1],
+                    w: 900,
+                    h: 600,
+                    maximized: false,
+                };
+                assert_eq!(screen_of(&placed, &areas), Some(i), "{other:?}");
+                for scale in [1.0, 2.0] {
+                    let back = position(at).to_logical::<i32>(scale);
+                    assert_eq!([back.x, back.y], at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_nobody_could_take_hold_of_gets_another_place() {
+        let screens = [[0.0, 0.0, 1440.0, 900.0], [1440.0, 0.0, 1920.0, 1080.0]];
+        let on = |x, y| {
+            let placed = Placed {
+                x,
+                y,
+                w: 900,
+                h: 600,
+                maximized: false,
+            };
+            screen_of(&placed, &screens)
+        };
+        // On two at once, it is on the one with more of it.
+        assert_eq!([on(900, 50), on(1100, 50)], [Some(0), Some(1)]);
+        assert_eq!([on(1100, 950), on(-700, 50)], [Some(1), Some(0)]);
+        for (x, y) in [(-850, 50), (3300, 50), (100, -40), (100, 880)] {
+            assert_eq!(on(x, y), None, "{x} {y}");
+        }
     }
 
     #[test]

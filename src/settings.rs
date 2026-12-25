@@ -107,6 +107,8 @@ pub enum Order {
     Newest,
 }
 
+/// Where the window is, in points on a Mac and in pixels elsewhere, and how
+/// large, in points.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Placed {
     pub x: i32,
