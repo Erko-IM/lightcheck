@@ -165,7 +165,9 @@
 Section "-OpenWith"
   DeleteRegKey SHCTX "${CLASSES}\Applications\${MAINBINARYNAME}.exe"
   DeleteRegKey SHCTX "${OWN}\Capabilities"
-  WriteRegStr SHCTX "${CLASSES}\${PICTURE}" "" "Picture"
+  ; Without a name of its own, which would stand in Explorer for every picture:
+  ; Windows then names each by its ending, as in "TIF File".
+  DeleteRegKey SHCTX "${CLASSES}\${PICTURE}"
   WriteRegStr SHCTX "${CLASSES}\${PICTURE}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr SHCTX "${CLASSES}\${PICTURE}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   WriteRegStr SHCTX "${CLASSES}\Applications\${MAINBINARYNAME}.exe" "FriendlyAppName" "${PRODUCTNAME}"
