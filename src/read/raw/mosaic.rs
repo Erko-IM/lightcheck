@@ -36,6 +36,13 @@ pub struct Mosaic<'a, T> {
     spread: Spread,
 }
 
+/// The part of a sensor's picture that light fell on, and the part of that
+/// which is the photo.
+pub fn areas(info: &FrameInfo, whole: Rect) -> [Rect; 2] {
+    let active = info.active_area.intersect(&whole).unwrap_or(whole);
+    [active, info.crop.intersect(&active).unwrap_or(active)]
+}
+
 const PLACES: [[usize; 2]; 4] = [[0, 0], [1, 0], [0, 1], [1, 1]];
 
 impl<'a, T: Copy + Into<f32> + Sync> Mosaic<'a, T> {
@@ -46,9 +53,7 @@ impl<'a, T: Copy + Into<f32> + Sync> Mosaic<'a, T> {
         counts: &'a [T],
         fine: f32,
     ) -> Result<Mosaic<'a, T>, Error> {
-        let whole = Rect::full(frame.width, frame.height);
-        let active = info.active_area.intersect(&whole).unwrap_or(whole);
-        let crop = info.crop.intersect(&active).unwrap_or(active);
+        let [active, crop] = areas(info, Rect::full(frame.width, frame.height));
         let cfa = info.cfa.ok_or(Error::Unknown)?;
         let width = frame.width as usize;
         if counts.len() < width * frame.height as usize || crop.width < 4 || crop.height < 4 {
@@ -131,7 +136,7 @@ impl<'a, T: Copy + Into<f32> + Sync> Mosaic<'a, T> {
     /// which it is in now, and all of the photo being grey on average.
     fn likely(&self) -> [f32; 3] {
         let size = self.size();
-        let afar = Afar::new(Afar::size(size), size, |area| self.spot(area));
+        let afar = Afar::new(Afar::size(size), size, |area| self.spot(&self.lens, area));
         let mut sum = [0f32; 3];
         for spot in afar.spots.iter().filter(|spot| !spot.burnt) {
             for (sum, v) in sum.iter_mut().zip(spot.light) {
@@ -159,9 +164,10 @@ impl<'a, T: Copy + Into<f32> + Sync> Mosaic<'a, T> {
         usize::from(x % 2 != self.red[0]) + usize::from(y % 2 != self.red[1])
     }
 
-    /// All the pixels in part of the picture as one, in balance.
-    pub fn spot(&self, area: [usize; 4]) -> Spot {
-        let ([x, y, w, h], gain) = self.lens.moved(area);
+    /// All the pixels in part of the picture as one, in balance, by what the
+    /// lens is taken to have done.
+    pub fn spot(&self, lens: &Lens, area: [usize; 4]) -> Spot {
+        let ([x, y, w, h], gain) = lens.moved(area);
         let [x, y] = [x + self.crop.x as usize, y + self.crop.y as usize];
         let (mut sum, mut count) = ([0f32; 3], [0f32; 3]);
         let mut burnt = false;

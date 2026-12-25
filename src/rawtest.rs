@@ -5,6 +5,7 @@
 use crate::broken::{damaged, read};
 use crate::color::{Named, Screen, apply};
 use crate::picture::Picture;
+use std::ops::Range;
 use std::path::Path;
 
 /// The name of each, what is in it, and what the list says it gives.
@@ -55,6 +56,32 @@ fn seen(picture: &Picture) -> (f64, [[u8; 3]; 6]) {
     (steps / all * 1000.0, colors)
 }
 
+/// How much the outermost pixels differ from those next to them towards the
+/// middle, over how much pixels further in do: the least of the four sides. It
+/// is 0 where the picture ends sooner and its last pixel is repeated.
+fn edge(picture: &Picture) -> f64 {
+    let [w, h] = picture.size;
+    let seen = |x: usize, y: usize| {
+        let mut pixel = [[0f32; 4]];
+        picture.row(x, y, &mut pixel);
+        f64::from(pixel[0][1].max(0.0)).cbrt()
+    };
+    let steps = |side: usize, far: Range<usize>| {
+        let long = if side < 2 { h } else { w };
+        let at = |far: usize, along: usize| match side {
+            0 => seen(far, along),
+            1 => seen(w - 1 - far, along),
+            2 => seen(along, far),
+            _ => seen(along, h - 1 - far),
+        };
+        let count = (far.len() * long) as f64;
+        let step = |far: usize| (0..long).map(move |i| (at(far, i) - at(far + 1, i)).abs());
+        far.flat_map(step).sum::<f64>() / count
+    };
+    let sides = (0..4).map(|side| steps(side, 0..4) / steps(side, 32..64));
+    sides.fold(f64::MAX, f64::min)
+}
+
 #[test]
 #[ignore = "takes raw files, which make raws fetches"]
 fn raw_files_come_out_as_when_they_were_looked_at() {
@@ -86,6 +113,10 @@ fn raw_files_come_out_as_when_they_were_looked_at() {
         if want.len() != got.len() || !want.iter().zip(&got).enumerate().all(near) {
             let (got, want) = (got.join(" "), want.join(" "));
             wrong += &format!("\n{name} gives {got}\n{:1$} not {want}", "", name.len() + 2);
+        }
+        let edge = edge(&picture);
+        if edge < 0.25 {
+            wrong += &format!("\n{name} has an edge with nothing in it ({edge:.2})");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

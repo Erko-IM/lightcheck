@@ -5,18 +5,20 @@
 //! is held. Other sensors' pictures come out of `flashraw` in colour.
 
 use super::super::{Ask, Error, broken, room};
-use super::afar::{Afar, Spot};
+use super::afar::Afar;
 use super::arri;
 use super::bayer::Tile;
-use super::lens;
+use super::colors::Colors;
+use super::lens::{self, Lens};
 use super::like::Shade;
-use super::mosaic::{Mosaic, Pixel};
+use super::mosaic::{Mosaic, Pixel, areas};
 use super::preview;
 use super::tone::{Look, even};
 use crate::picture::{Full, Level, Light, to_half};
+use flashraw::lens::{LensCorrectionOptions, LensCrop, LensSource};
 use flashraw::{
     ColorSpace, CorruptReason, DecodeOptions, FlashRaw, FrameInfo, Highlights, OutputFormat,
-    RawFormat, RawFrame, RawPixelData,
+    RawFormat, RawFrame, RawPixelData, Rect,
 };
 use half::f16;
 use rayon::prelude::*;
@@ -80,97 +82,113 @@ fn colored<T: Copy + Into<f32> + Sync>(
     let sensor = |mosaic: &Mosaic<T>| Look::sensor(info, mosaic.balance, mosaic.full, stops);
     let mut look = sensor(&mosaic);
     let mut shade = Shade::default();
+    let mut lens = mosaic.lens.clone();
     if let Some(theirs) = theirs {
-        let mut ours = straight(&mut mosaic, &theirs);
+        let see = |mosaic: &Mosaic<T>, lens: &Lens| {
+            Afar::new(theirs.size, size, |area| mosaic.spot(lens, area))
+        };
+        let mut ours = straight(&mut lens, &theirs, |lens| see(&mosaic, lens));
         if !mosaic.said
             && let Some(more) = look.balance(&ours, &theirs)
         {
             let had = mosaic.balance;
             mosaic.weigh(even([0, 1, 2].map(|c| had[c] * more[c])));
             look = sensor(&mosaic);
-            ours = see(&mosaic, &theirs);
+            ours = see(&mosaic, &lens);
         }
         shade = look.like(ours, &theirs);
+    } else if let Some(filled) = lens.filled() {
+        lens = filled;
     }
+    mosaic.lens = lens;
     let make = |tile: &mut Tile, at: [usize; 2], size: [usize; 2], out: &mut [Pixel]| {
         mosaic.tile(tile, at, size, out);
     };
     Ok((size, tiles(size, ask, &look, shade, Tile::default, make)?))
 }
 
-/// Ours from as far away as theirs.
-fn see<T: Copy + Into<f32> + Sync>(mosaic: &Mosaic<T>, theirs: &Afar) -> Afar {
-    Afar::new(theirs.size, mosaic.size(), |area| mosaic.spot(area))
-}
-
-/// Has our picture lie where theirs does, and gives it from afar.
-fn straight<T: Copy + Into<f32> + Sync>(mosaic: &mut Mosaic<T>, theirs: &Afar) -> Afar {
-    let mut ours = see(mosaic, theirs);
-    if mosaic.lens.moves() {
+/// Has our picture lie where theirs does, and gives it from afar. `see` is how
+/// ours looks by what a lens is taken to have done.
+fn straight(lens: &mut Lens, theirs: &Afar, see: impl Fn(&Lens) -> Afar) -> Afar {
+    let mut ours = see(lens);
+    if lens.moves() {
         // Phones and drones note what their own pictures don't have.
-        let plain = mosaic.lens.plain();
-        let noted = std::mem::replace(&mut mosaic.lens, plain);
-        let without = see(mosaic, theirs);
+        let plain = lens.plain();
+        let without = see(&plain);
         let agrees = without.agrees(theirs);
         if agrees > 0.9 && agrees > ours.agrees(theirs) + 0.02 {
-            ours = without;
-        } else {
-            mosaic.lens = noted;
+            (*lens, ours) = (plain, without);
         }
     }
-    if let Some(lens) = ours.bend(theirs).and_then(|bend| mosaic.lens.learn(bend)) {
-        mosaic.lens = lens;
-        ours = see(mosaic, theirs);
+    let learnt = ours.bend(theirs).and_then(|bend| lens.learn(bend));
+    if let Some(more) = learnt.or_else(|| lens.filled()) {
+        ours = see(&more);
+        *lens = more;
     }
     ours
 }
 
 /// A picture `flashraw` makes colours of itself.
 fn finished(raw: &FlashRaw, ask: &Ask) -> Result<(([usize; 2], Full), bool), Error> {
+    let info = raw.frame_info();
+    let [active, crop] = areas(info, Rect::full(info.width, info.height));
+    let mut lens = Lens::new(raw, active, crop);
     let mut options = DecodeOptions::new(OutputFormat::LinearRgbF32);
     options.color_space = ColorSpace::ProPhoto;
     options.highlights = Highlights::Blend;
     options.apply_gain_table_map = true;
-    options.lens_correction = Some(lens::wanted());
+    // What a DNG asks for has its place among all else it has done to the
+    // picture, so that is left to `flashraw`. What a maker noted is put right
+    // here, where it can go by the camera's own picture as well.
+    let source = raw.lens_corrections(&lens::wanted()).source;
+    let asks = source == Some(LensSource::DngOpcodes);
+    let bends = lens.moves() && !asks;
+    let fits = lens.filled().is_none();
+    if bends {
+        options.region = Some(active);
+        options.crop = false;
+    } else if asks {
+        options.lens_correction = Some(LensCorrectionOptions {
+            crop: if fits {
+                LensCrop::PreserveCanvas
+            } else {
+                LensCrop::AutoCrop
+            },
+            ..lens::wanted()
+        });
+    }
     let (frame, theirs) = rayon::join(|| raw.decode(options), || preview::afar(raw, ask));
     let frame = frame.map_err(broken)?;
     let short = is_short(&frame);
     ask.go_on()?;
-    let size = [frame.width as usize, frame.height as usize];
     let RawPixelData::F32(light) = &frame.data else {
         return Err(broken("it came out as something else"));
     };
-    let (light, _) = light.as_chunks::<3>();
+    let got = [frame.width as usize, frame.height as usize];
+    let mut size = [crop.width as usize, crop.height as usize];
+    if !bends {
+        size = if fits { got } else { size };
+        lens = Lens::scaled(got, size);
+    }
+    let picture = Colors::new(light, got, info);
     let mut look = Look::finished(raw);
     let mut shade = Shade::default();
     if let Some(theirs) = theirs {
-        let spot = |[x, y, w, h]: [usize; 4]| {
-            let mut sum = [0f32; 3];
-            let mut most = 0f32;
-            for y in y..y + h {
-                for p in &light[y * size[0] + x..][..w] {
-                    for (sum, v) in sum.iter_mut().zip(p) {
-                        *sum += v;
-                        most = most.max(*v);
-                    }
-                }
-            }
-            Spot {
-                light: sum.map(|v| v / (w * h) as f32),
-                burnt: most > 0.97,
-                strong: false,
-            }
+        let see = |lens: &Lens| Afar::new(theirs.size, size, |area| picture.spot(lens, area));
+        let ours = if bends {
+            straight(&mut lens, &theirs, see)
+        } else {
+            see(&lens)
         };
-        shade = look.like(Afar::new(theirs.size, size, spot), &theirs);
+        shade = look.like(ours, &theirs);
+    } else if bends && let Some(filled) = lens.filled() {
+        lens = filled;
     }
-    let copy = |(): &mut (), [x, y]: [usize; 2], [w, _]: [usize; 2], out: &mut [Pixel]| {
-        for (i, out) in out.chunks_exact_mut(w).enumerate() {
-            for (out, from) in out.iter_mut().zip(&light[(y + i) * size[0] + x..]) {
-                *out = (*from, 1.0);
-            }
-        }
+    let make = |planes: &mut _, at: [usize; 2], size: [usize; 2], out: &mut [Pixel]| {
+        picture.tile(&lens, planes, at, size, out);
     };
-    Ok(((size, tiles(size, ask, &look, shade, || (), copy)?), short))
+    let full = tiles(size, ask, &look, shade, Default::default, make)?;
+    Ok(((size, full), short))
 }
 
 /// The size of a picture in square pixels that is `by` times as wide and high.
@@ -275,6 +293,76 @@ fn tiles<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::Named;
+    use crate::exif::{Block, Value};
+    use std::sync::atomic::AtomicBool;
+
+    const SIZE: [u16; 2] = [300, 200];
+
+    /// A DNG, brighter to the right, whose lens is to be corrected with light
+    /// from a twentieth further out than the sensor saw any.
+    fn bent(mosaic: bool) -> Vec<u8> {
+        let [w, h] = SIZE;
+        let colors = if mosaic { 1 } else { 3 };
+        let light = |i: usize| (4000 + i / colors % usize::from(w) * 100) as u16;
+        let count = usize::from(w) * usize::from(h) * colors;
+        let light: Vec<u8> = (0..count).flat_map(|i| light(i).to_le_bytes()).collect();
+        let numbers = [1.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+        let mut warp = [1u32, 1, 0x0103_0000, 0, 68, 1]
+            .map(u32::to_be_bytes)
+            .concat();
+        warp.extend(numbers.iter().flat_map(|v| f64::to_be_bytes(*v)));
+        let file = |start: usize| {
+            let plain = |kind: u16, count: usize, bytes: &[u8]| Value::Plain {
+                kind,
+                count,
+                bytes: bytes.to_vec(),
+            };
+            let long = |value: usize| plain(4, 1, &(value as u32).to_le_bytes());
+            let mut tags = vec![
+                (256, Value::short(w)),
+                (257, Value::short(h)),
+                (258, plain(3, colors, &[16, 0, 16, 0, 16, 0][..2 * colors])),
+                (259, Value::short(1)),
+                (262, Value::short(if mosaic { 32803 } else { 34892 })),
+                (273, long(start)),
+                (277, Value::short(colors as u16)),
+                (278, Value::short(h)),
+                (279, long(light.len())),
+                (50706, plain(1, 4, &[1, 4, 0, 0])),
+                (51022, plain(7, warp.len(), &warp)),
+            ];
+            if mosaic {
+                tags.push((33421, plain(3, 2, &[2, 0, 2, 0])));
+                tags.push((33422, plain(1, 4, &[0, 1, 1, 2])));
+            }
+            Block(tags).file()
+        };
+        let start = file(0).len();
+        [file(start), light].concat()
+    }
+
+    #[test]
+    fn a_lens_leaves_no_edge_empty() {
+        let ask = Ask {
+            page: 0,
+            untagged: Named::Srgb,
+            stop: &AtomicBool::new(false),
+        };
+        for mosaic in [true, false] {
+            let bytes = bent(mosaic);
+            let raw = FlashRaw::open(&bytes).unwrap();
+            let ((size, full), _) = develop(&raw, &bytes, &ask).unwrap();
+            assert_eq!(size, SIZE.map(usize::from));
+            let Full::Light(level) = full else { panic!() };
+            for row in level.light.chunks(size[0]) {
+                // Neither repeated nor mirrored.
+                let rises = |two: &[Light]| two[0][1].to_f32() < two[1][1].to_f32();
+                let [first, last] = [&row[..20], &row[size[0] - 20..]];
+                assert!([first, last].iter().all(|part| part.windows(2).all(rises)));
+            }
+        }
+    }
 
     #[test]
     fn pixels_are_made_square() {

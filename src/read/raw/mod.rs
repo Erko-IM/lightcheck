@@ -7,6 +7,7 @@
 mod afar;
 mod arri;
 mod bayer;
+mod colors;
 mod counts;
 mod develop;
 mod lens;

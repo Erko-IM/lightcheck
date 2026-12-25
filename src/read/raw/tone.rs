@@ -258,6 +258,20 @@ fn sensor(info: &FrameInfo) -> Matrix {
     }
 }
 
+/// To a sensor's balanced colours from those `flashraw` makes of them, and
+/// back. It takes a sensor it has no matrix for to have sRGB's primaries.
+pub fn sensors(info: &FrameInfo) -> [Rows; 2] {
+    let known = info.color_matrices.preferred().is_some();
+    let back = if known {
+        Some(matrix(info))
+    } else {
+        inverse(srgb_from_wide())
+    };
+    let both = back.and_then(|back| Some([inverse(back)?, back]));
+    let rows = |m: Matrix| m.map(|row| row.map(|v| v as f32));
+    both.map_or([SAME; 2], |both| both.map(rows))
+}
+
 fn srgb_from_wide() -> Matrix {
     let [wide, srgb] = [Named::ProPhoto, Named::Srgb].map(|space| Source::linear(space).to_xyz);
     multiply(&inverse(srgb).expect("sRGB's matrix"), &wide)

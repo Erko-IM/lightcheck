@@ -7,6 +7,9 @@ use flashraw::{FlashRaw, Rect};
 /// Pixels from one place that is worked out to the next. What lies between
 /// is close to a straight line.
 const APART: usize = 32;
+/// Pixels past an edge that a picture may come from. So few of them mirrored
+/// or repeated are not to be seen.
+const SLACK: f64 = 2.0;
 
 #[derive(Clone)]
 pub struct Lens {
@@ -48,6 +51,14 @@ impl Bend {
         };
         (0..81).map(moved).fold(0.0, f64::max)
     }
+
+    /// The same of the middle of the picture alone, `part` of it along each
+    /// side, made as large as all of it.
+    fn enlarged(self, part: f64) -> Bend {
+        let [right, down, a, b, c] = self.0;
+        let a = (1.0 + a) * part - 1.0;
+        Bend([right, down, a, b * part.powi(3), c * part.powi(5)])
+    }
 }
 
 /// Where the light of a pixel came from, for each colour, and how much more
@@ -76,15 +87,34 @@ impl Lens {
             start: start.map(|(crop, active)| f64::from(crop) - f64::from(active)),
             active: [active.width, active.height].map(f64::from),
         };
-        if !lens.is_sane() {
+        // No camera has a lens that leaves half of the picture empty.
+        if !lens.is_sane() || lens.seen() < 0.5 {
             lens.steps.clear();
         }
         lens
     }
 
+    /// What makes all of one picture as large as another.
+    pub fn scaled(from: [usize; 2], to: [usize; 2]) -> Lens {
+        let [from, to] = [from, to].map(|size| size.map(|side| side as f64));
+        let part = (from[0] / to[0]).min(from[1] / to[1]);
+        Lens {
+            steps: Vec::new(),
+            bend: Bend::default().enlarged(part),
+            size: to,
+            start: [0, 1].map(|i| ((from[i] - to[i]) / 2.0).floor()),
+            active: from,
+        }
+    }
+
     /// Whether there is anything to do.
     pub fn moves(&self) -> bool {
         !self.steps.is_empty() || self.bend.0 != [0.0; 5]
+    }
+
+    /// Where the picture starts in all that the sensor saw.
+    pub fn start(&self) -> [isize; 2] {
+        self.start.map(|v| v as isize)
     }
 
     /// Without what the file says.
@@ -102,16 +132,59 @@ impl Lens {
             bend,
             ..self.clone()
         };
-        // Its corners, the middles of its sides, and its own.
-        let inside = (0..9).all(|i| {
-            let part = [i % 3, i / 3].map(|v| f64::from(v) / 2.0);
-            let [from, ..] = lens.place([0, 1].map(|i| part[i] * lens.size[i])).from;
-            (0..2).all(|i| {
-                let at = f64::from(from[i]) + lens.start[i];
-                (-2.0..lens.active[i] + 2.0).contains(&at)
+        (lens.is_sane() && lens.is_inside(self.start, self.active, SLACK)).then_some(lens)
+    }
+
+    /// Enlarged around its middle until no edge of it came from outside of the
+    /// crop, if one did: lines made straight can leave the edges with nothing
+    /// in them. Cameras end theirs at the crop as well, and a sensor's last
+    /// rows can be dark.
+    pub fn filled(&self) -> Option<Lens> {
+        let seen = self.seen();
+        (seen < 1.0).then(|| Lens {
+            bend: self.bend.enlarged(seen),
+            ..self.clone()
+        })
+    }
+
+    /// How much of the picture along each side, around its middle, came from
+    /// inside of the crop.
+    fn seen(&self) -> f64 {
+        if self.is_inside([0.0; 2], self.size, SLACK) {
+            return 1.0;
+        }
+        let mut lens = self.clone();
+        let (mut all, mut some) = (0.0, 1.0);
+        while some - all > 1e-5 {
+            let part = (all + some) / 2.0;
+            lens.bend = self.bend.enlarged(part);
+            if lens.is_inside([0.0; 2], self.size, 0.0) {
+                all = part;
+            } else {
+                some = part;
+            }
+        }
+        all
+    }
+
+    /// Whether the edge of the picture, and with it all of it, came from no
+    /// more than `far` pixels outside of an area of this size that starts so
+    /// far before the crop.
+    fn is_inside(&self, before: [f64; 2], size: [f64; 2], far: f64) -> bool {
+        const PARTS: usize = 64;
+        let last = self.size.map(|side| side - 1.0);
+        (0..=PARTS).all(|i| {
+            let [x, y] = last.map(|last| last * i as f64 / PARTS as f64);
+            let four = [[x, 0.0], [x, last[1]], [0.0, y], [last[0], y]];
+            four.into_iter().all(|at| {
+                self.place(at).from.into_iter().all(|from| {
+                    (0..2).all(|k| {
+                        let at = f64::from(from[k]) + before[k];
+                        (-far..=size[k] - 1.0 + far).contains(&at)
+                    })
+                })
             })
-        });
-        (inside && lens.is_sane()).then_some(lens)
+        })
     }
 
     /// Whether what is side by side stays so, and about as far apart. A
@@ -259,4 +332,79 @@ fn between(plane: &[f32], stride: usize, area: [usize; 2], at: [f32; 2]) -> f32 
             * (row[0] * across[0] + row[1] * across[1] + row[2] * across[2] + row[3] * across[3]);
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One that bent a picture of 600 by 400, of which the sensor saw a few
+    /// pixels more on each side.
+    fn lens(bend: [f64; 5]) -> Lens {
+        Lens {
+            steps: Vec::new(),
+            bend: Bend(bend),
+            size: [600.0, 400.0],
+            start: [6.0, 7.0],
+            active: [612.0, 412.0],
+        }
+    }
+
+    #[test]
+    fn a_picture_is_enlarged_until_no_edge_is_empty() {
+        // Empty all around, at the corners, at the middle of the sides, on
+        // the right and below.
+        let bends = [
+            [0.0, 0.0, 0.05, 0.0, 0.0],
+            [0.0, 0.0, -0.02, 0.09, 0.0],
+            [0.0, 0.0, 0.1, -0.12, 0.0],
+            [0.03, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.02, 0.0, 0.01, -0.01],
+        ];
+        for bend in bends {
+            let lens = lens(bend);
+            assert!(lens.is_sane());
+            let filled = lens.filled().expect("something to fill");
+            assert!(filled.is_inside([0.0; 2], lens.size, 0.0), "{bend:?}");
+            let less = Lens {
+                bend: lens.bend.enlarged(lens.seen() + 0.001),
+                ..lens.clone()
+            };
+            let more = less.is_inside([0.0; 2], lens.size, 0.0);
+            assert!(!more, "{bend:?} by more than it takes");
+            assert!(filled.filled().is_none());
+        }
+    }
+
+    #[test]
+    fn a_picture_without_an_empty_edge_stays_as_it_is() {
+        for bend in [
+            [0.0; 5],
+            [0.0, 0.0, 0.005, 0.0, 0.0],
+            [0.0, 0.0, -0.1, 0.0, 0.0],
+        ] {
+            assert!(lens(bend).filled().is_none(), "{bend:?}");
+        }
+    }
+
+    #[test]
+    fn a_bend_past_what_the_sensor_saw_is_not_learnt() {
+        let plain = lens([0.0; 5]);
+        // Outside of the crop, but no further than there is light.
+        assert!(plain.learn(Bend([0.0, 0.0, 0.02, 0.0, 0.0])).is_some());
+        assert!(plain.learn(Bend([0.0, 0.0, 0.05, 0.0, 0.0])).is_none());
+        // Inside at the corners, but not between them.
+        assert!(plain.learn(Bend([0.0, 0.0, 0.1, -0.12, 0.0])).is_none());
+    }
+
+    #[test]
+    fn the_middle_enlarged_is_bent_as_it_was() {
+        let bend = Bend([0.01, -0.02, 0.05, 0.03, -0.04]);
+        for at in [[0.0, 0.0], [0.5, -0.3], [-0.8, 0.6]] {
+            let from = bend.enlarged(0.9).from(at);
+            let was = bend.from(at.map(|v| v * 0.9));
+            let off = (from[0] - was[0]).hypot(from[1] - was[1]);
+            assert!(off < 1e-12, "{at:?}");
+        }
+    }
 }
