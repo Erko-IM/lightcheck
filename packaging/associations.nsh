@@ -188,3 +188,10 @@ Section "un.OpenWith"
   DeleteRegKey SHCTX "${OWN}"
   !insertmacro TellExplorer
 SectionEnd
+
+; Where the program was, which cargo-packager's uninstaller leaves behind. Its
+; own folder there only if no other program of the same maker keeps something.
+Function un.onUninstSuccess
+  DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
+  DeleteRegKey /ifempty SHCTX "Software\${MANUFACTURER}"
+FunctionEnd
