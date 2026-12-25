@@ -36,7 +36,7 @@ This project is open-source - no catch, nothing proprietary. Use it, fork it, do
 
 ### Making it the app your pictures open with
 
-On Windows, open the settings in lightcheck (the gear, or "s") and click "Open pictures with lightcheck…": it opens the page in Windows' own settings where you pick which kinds of files go to it, as Windows lets no app do that by itself. On a Mac, right-click a picture in Finder, pick Get Info, then lightcheck under "Open with", and click Change All. On Linux your file manager has it under "Open with".
+On Windows, start lightcheck without a picture and click "Open pictures with lightcheck…", which is in its settings too (the gear, or "s"): it opens the page in Windows' own settings where you pick which kinds of files go to it, as Windows lets no app do that by itself. On a Mac, right-click a picture in Finder, pick Get Info, then lightcheck under "Open with", and click Change All. On Linux your file manager has it under "Open with".
 
 ### Looking at pictures
 
@@ -48,7 +48,7 @@ Open a picture and the rest of its folder comes along: left and right go through
 - "i" shows what the photo says about itself: camera, lens, exposure, place, and its colour space, plus the values under the pointer.
 - Page up and page down go through a file with several pictures in it.
 - Delete moves the file to the bin right away, without asking (on a Mac also command and backspace).
-- Right-click for copying the picture, showing the file in its folder, and the bin.
+- Right-click for copying the picture, showing the file in its folder, the bin, and the settings.
 - Change a picture in another program and come back, and it shows what you saved there. New files in the folder turn up the same way.
 - "s" is the settings, "e" is converting.
 

@@ -104,9 +104,7 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
             });
 
         #[cfg(windows)]
-        if ui.button("Open pictures with lightcheck…").clicked() {
-            crate::files::choose_as_default();
-        }
+        choose_as_default(ui);
 
         title(ui, "Window");
         pick(
@@ -145,6 +143,15 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
     });
     if new != core.settings {
         acts.push(Act::Apply(Box::new(new)));
+    }
+}
+
+/// The way to Windows' own settings, as only there an app is made the one that
+/// pictures open with.
+#[cfg(windows)]
+pub fn choose_as_default(ui: &mut Ui) {
+    if ui.button("Open pictures with lightcheck…").clicked() {
+        crate::files::choose_as_default();
     }
 }
 

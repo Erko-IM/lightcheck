@@ -263,6 +263,7 @@ fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
         ("Convert…", shown.map(|_| Act::Convert)),
         (&reveal, seen.clone().map(Act::Reveal)),
         (&trash, seen.map(|_| Act::Trash)),
+        ("Settings…", Some(Act::Settings)),
     ];
     // Away from the edges, so that a corner of it is at the pointer, and not
     // an entry that a second click would then hit.
@@ -533,9 +534,29 @@ fn nothing(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
                 };
                 ui.label(RichText::new(text).size(17.0));
                 ui.add_space(6.0);
-                if ui.button("Open…").clicked() {
-                    acts.push(Act::Open);
+                // As wide as each other, so that the gap is in the middle.
+                const EACH: f32 = 90.0;
+                let both = vec2(
+                    EACH * 2.0 + ui.spacing().item_spacing.x,
+                    ui.spacing().interact_size.y,
+                );
+                let mut buttons = |ui: &mut Ui| {
+                    for (text, act) in [("Open…", Act::Open), ("Settings…", Act::Settings)] {
+                        let button = egui::Button::new(text).min_size(vec2(EACH, 0.0));
+                        if ui.add(button).clicked() {
+                            acts.push(act);
+                        }
+                    }
+                };
+                // Next to a panel a small window has room for one only.
+                if ui.available_width() < both.x {
+                    buttons(ui);
+                } else {
+                    let beside = Layout::left_to_right(Align::Center);
+                    ui.allocate_ui_with_layout(both, beside, buttons);
                 }
+                #[cfg(windows)]
+                settings::choose_as_default(ui);
             }
         });
     });
@@ -564,4 +585,76 @@ fn message(context: &Context, core: &mut Core, room: egui::Rect) {
                 .inner_margin(Margin::symmetric(14, 9));
             panel.show(ui, |ui| ui.label(text));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    fn find(shape: &Shape, text: &str) -> Option<Rect> {
+        match shape {
+            Shape::Vec(all) => all.iter().find_map(|shape| find(shape, text)),
+            Shape::Text(said) if said.galley.text() == text => Some(shape.visual_bounding_rect()),
+            _ => None,
+        }
+    }
+
+    /// What comes of a click on this text, which has to be there, with room
+    /// for a button around it.
+    fn press(core: &mut Core, size: [u32; 2], text: &str) -> Vec<Act> {
+        let context = Context::default();
+        style(&context);
+        let frame = core.frame(size, 1.0);
+        let [wide, high] = size.map(|side| side as f32);
+        let room = Rect::from_min_size(Pos2::ZERO, vec2(wide - core.ui.side_width(), high));
+        let mut acts = Vec::new();
+        let mut pass = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(wide, high))),
+                events,
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, |ui| show(ui, core, frame, &mut acts));
+            output.textures_delta.clear();
+            let mut shapes = output.shapes.iter();
+            shapes.find_map(|clipped| find(&clipped.shape, text))
+        };
+        // The first few find out how large everything is.
+        let there = (0..4).filter_map(|_| pass(Vec::new())).last();
+        let there = there.expect(text);
+        assert!(room.contains_rect(there.expand2(vec2(8.0, 4.0))), "{there}");
+        let at = there.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        pass(vec![Event::PointerMoved(at)]);
+        pass(vec![button(true)]);
+        pass(vec![button(false)]);
+        acts
+    }
+
+    #[test]
+    fn the_settings_are_a_click_away_without_a_picture() {
+        const SIZE: [u32; 2] = [900, 700];
+        let mut core = Core::new(Settings::default(), || {});
+        for side in [None, Some(Side::Settings)] {
+            core.ui.side = side;
+            for size in [SIZE, [480, 360]] {
+                assert_eq!(press(&mut core, size, "Open…"), [Act::Open]);
+                assert_eq!(press(&mut core, size, "Settings…"), [Act::Settings]);
+            }
+        }
+        core.ui.menu = Some(Pos2::new(20.0, 20.0));
+        core.asked = Some(crate::loader::Key {
+            path: "one.jpg".into(),
+            page: 0,
+        });
+        assert_eq!(press(&mut core, SIZE, "Settings…"), [Act::Settings]);
+        assert_eq!(core.ui.menu, None);
+    }
 }
