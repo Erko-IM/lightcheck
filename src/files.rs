@@ -19,6 +19,12 @@ pub const TRASH: &str = if cfg!(windows) {
     "Trash"
 };
 
+pub const TO_TRASH: &str = if cfg!(windows) {
+    "Move to the Recycle Bin"
+} else {
+    "Move to the Trash"
+};
+
 /// Opens the folder a file is in, with the file picked out.
 pub fn reveal(path: &Path) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.into());

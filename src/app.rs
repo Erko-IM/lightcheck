@@ -88,6 +88,7 @@ pub enum Act {
     StartConverting,
     StopConverting,
     Copy,
+    Keys,
     Reveal(PathBuf),
     /// Asks which app is to have this file.
     OpenWith(PathBuf),
@@ -97,6 +98,10 @@ pub enum Act {
     Trash,
     Apply(Box<Settings>),
     Close,
+    Leave,
+    /// Only a Mac has a key for it that isn't the desktop's own.
+    #[cfg(target_os = "macos")]
+    Minimize,
 }
 
 /// The picture on the screen.
@@ -903,6 +908,7 @@ impl App {
                 self.adapt();
             }
             Act::Settings => core.ui.toggle(ui::Side::Settings),
+            Act::Keys => core.ui.toggle(ui::Side::Keys),
             Act::Info => {
                 core.settings.info = !core.settings.info;
                 self.unsaved = true;
@@ -1000,6 +1006,13 @@ impl App {
                     self.act(Act::FullScreen, events);
                 } else {
                     self.leave(events);
+                }
+            }
+            Act::Leave => self.leave(events),
+            #[cfg(target_os = "macos")]
+            Act::Minimize => {
+                if let Some(shown) = &self.shown {
+                    shown.window.set_minimized(true);
                 }
             }
         }
@@ -1292,11 +1305,17 @@ impl App {
         Ok(Shown { window, gpu, egui })
     }
 
-    fn key(&mut self, key: &Pressed, repeat: bool, events: &ActiveEventLoop) {
+    /// What a key asks for. `ui::keys` has the list of them for people.
+    pub fn meant(
+        core: &Core,
+        modifiers: ModifiersState,
+        key: &Pressed,
+        repeat: bool,
+    ) -> Option<Act> {
         let command = if cfg!(target_os = "macos") {
-            self.modifiers.super_key()
+            modifiers.super_key()
         } else {
-            self.modifiers.control_key()
+            modifiers.control_key()
         };
         let act = match key {
             Pressed::Named(named) => match named {
@@ -1306,31 +1325,29 @@ impl App {
                 | NamedKey::BrowserForward => Act::Go(1),
                 // The key a Mac calls delete, with command as in Finder. Held
                 // down, it does nothing more.
-                NamedKey::Backspace if command && repeat => return,
+                NamedKey::Backspace if command && repeat => return None,
                 NamedKey::Backspace if command => Act::Trash,
                 NamedKey::Delete if !repeat => Act::Trash,
                 NamedKey::ArrowLeft
                 | NamedKey::ArrowUp
                 | NamedKey::Backspace
                 | NamedKey::BrowserBack => Act::Go(-1),
-                NamedKey::PageDown => self.page_or_go(1),
-                NamedKey::PageUp => self.page_or_go(-1),
+                NamedKey::PageDown => App::page_or_go(core, 1),
+                NamedKey::PageUp => App::page_or_go(core, -1),
                 NamedKey::Home => Act::First,
                 NamedKey::End => Act::Last,
                 NamedKey::Escape if !repeat => Act::Close,
                 NamedKey::F11 | NamedKey::Enter if !repeat => Act::FullScreen,
-                _ => return,
+                NamedKey::F1 if !repeat => Act::Keys,
+                _ => return None,
             },
             Pressed::Character(text) => match (text.to_lowercase().as_str(), command) {
                 ("o", _) => Act::Open,
                 (",", true) | ("s", false) => Act::Settings,
-                ("q" | "w", true) => return self.leave(events),
-                ("m", true) if cfg!(target_os = "macos") => {
-                    if let Some(shown) = &self.shown {
-                        shown.window.set_minimized(true);
-                    }
-                    return;
-                }
+                ("?", _) if !repeat => Act::Keys,
+                ("q" | "w", true) => Act::Leave,
+                #[cfg(target_os = "macos")]
+                ("m", true) => Act::Minimize,
                 ("+" | "=", _) => Act::ZoomIn,
                 ("-", _) => Act::ZoomOut,
                 ("0", _) => Act::Fit,
@@ -1338,7 +1355,7 @@ impl App {
                 ("z", false) if !repeat => Act::KeepView,
                 ("f", _) if !repeat => Act::FullScreen,
                 ("r", false) => Act::Rotate {
-                    clockwise: !self.modifiers.shift_key(),
+                    clockwise: !modifiers.shift_key(),
                 },
                 ("i", _) => Act::Info,
                 ("p", false) => Act::Preview,
@@ -1346,16 +1363,16 @@ impl App {
                 ("t", false) => Act::Pattern,
                 ("e", _) => Act::Convert,
                 ("c", true) if !repeat => Act::Copy,
-                _ => return,
+                _ => return None,
             },
-            _ => return,
+            _ => return None,
         };
-        self.act(act, events);
+        Some(act)
     }
 
     /// Through a file's own pictures while there are more, and then on.
-    fn page_or_go(&self, by: isize) -> Act {
-        let more = self.core.shown.as_ref().is_some_and(|shown| {
+    fn page_or_go(core: &Core, by: isize) -> Act {
+        let more = core.shown.as_ref().is_some_and(|shown| {
             (0..shown.picture.pages as isize).contains(&(shown.key.page as isize + by))
         });
         if more { Act::Page(by) } else { Act::Go(by) }
@@ -1668,7 +1685,9 @@ impl ApplicationHandler<Event> for App {
                 ..
             } if event.state == ElementState::Pressed && !typing && !presses => {
                 let key = latin(&event.logical_key, event.physical_key);
-                self.key(&key, event.repeat, events);
+                if let Some(act) = App::meant(&self.core, self.modifiers, &key, event.repeat) {
+                    self.act(act, events);
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.look_again();
@@ -1986,5 +2005,72 @@ mod tests {
         // the new one is there.
         assert_eq!(read([80, 60], Some([320, 240])), None);
         assert_eq!(read([320, 240], None), Some(8.0));
+    }
+
+    /// The keys, as they are called in the list of them.
+    fn pressed(name: &str) -> (ModifiersState, Pressed) {
+        let mut modifiers = ModifiersState::empty();
+        let mut rest = name;
+        for (with, modifier) in [
+            ("Cmd+", ModifiersState::SUPER),
+            ("Ctrl+", ModifiersState::CONTROL),
+            ("Shift+", ModifiersState::SHIFT),
+        ] {
+            if let Some(key) = rest.strip_prefix(with) {
+                (rest, modifiers) = (key, modifiers | modifier);
+            }
+        }
+        let mac = cfg!(target_os = "macos");
+        let named = match rest {
+            "Right" => NamedKey::ArrowRight,
+            "Left" => NamedKey::ArrowLeft,
+            "Up" => NamedKey::ArrowUp,
+            "Down" => NamedKey::ArrowDown,
+            "Space" => NamedKey::Space,
+            "Page up" => NamedKey::PageUp,
+            "Page down" => NamedKey::PageDown,
+            "Home" => NamedKey::Home,
+            "End" => NamedKey::End,
+            "Enter" => NamedKey::Enter,
+            "Esc" => NamedKey::Escape,
+            "F1" => NamedKey::F1,
+            "F11" => NamedKey::F11,
+            "Backspace" => NamedKey::Backspace,
+            "Delete" if mac => NamedKey::Backspace,
+            "Delete" | "Fn+Delete" => NamedKey::Delete,
+            _ => return (modifiers, Pressed::Character(rest.into())),
+        };
+        (modifiers, Pressed::Named(named))
+    }
+
+    #[test]
+    fn every_key_does_what_the_list_says_and_none_is_missing_in_it() {
+        let mut core = Core::new(Settings::default(), || {});
+        let key = Key {
+            path: "1.tif".into(),
+            page: 1,
+        };
+        let mut picture = blank([8, 8], 1, None);
+        picture.pages = 3;
+        core.shown = Some(OnScreen::new(key, Arc::new(picture), 1));
+        let ways = || ui::keys::ALL.iter().flat_map(|(_, ways)| *ways);
+        for way in ways().filter(|way| way.act.is_some()) {
+            for by in way.by {
+                let (modifiers, key) = pressed(by);
+                let act = App::meant(&core, modifiers, &key, false);
+                assert_eq!(act, way.act, "{by}");
+            }
+        }
+        let named = ["Enter", "Space", "Backspace", "F1", "F2", "F5", "F11"].map(String::from);
+        let single = (' '..='~').map(String::from);
+        for name in single.chain(named) {
+            for held in ["", "Shift+", "Ctrl+", "Cmd+"] {
+                let (modifiers, key) = pressed(&format!("{held}{name}"));
+                if let Some(act) = App::meant(&core, modifiers, &key, false) {
+                    let listed = ways().any(|way| way.act.as_ref() == Some(&act));
+                    assert!(listed, "{held}{name}: {act:?}");
+                }
+            }
+        }
     }
 }

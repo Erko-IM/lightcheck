@@ -1,10 +1,10 @@
 //! The settings, colours first.
 
-use super::{QUIET, facts};
+use super::{QUIET, facts, keys};
 use crate::app::{Act, Core};
 use crate::color::Named;
 use crate::settings::{Background, Converter, Depth, Order, Settings, Space, Wheel};
-use egui::{ComboBox, RichText, ScrollArea, Ui};
+use egui::{ComboBox, OpenUrl, RichText, ScrollArea, Ui};
 
 pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
     let mut new = core.settings.clone();
@@ -69,17 +69,14 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         if ours {
             ui.checkbox(&mut new.dither, "Smooth gradients");
         }
-        if ui.button("Check for 10 bits").clicked() {
+        if ui.button(keys::hint(&Act::Pattern)).clicked() {
             acts.push(Act::Pattern);
         }
 
         title(ui, "Preview");
         let mut on = core.preview;
         if ui
-            .checkbox(
-                &mut on,
-                "See it as another screen or a printer would show it",
-            )
+            .checkbox(&mut on, keys::hint(&Act::Preview))
             .changed()
         {
             acts.push(Act::Preview);
@@ -87,7 +84,7 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         space(ui, "preview", "As", &mut new.preview, "");
         let mut warn = core.warn;
         if ui
-            .checkbox(&mut warn, "Mark colours that don't fit")
+            .checkbox(&mut warn, keys::hint(&Act::Warn))
             .changed()
         {
             acts.push(Act::Warn);
@@ -154,6 +151,16 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
                 convert_to,
                 ..Settings::default()
             };
+        }
+
+        title(ui, "About");
+        if ui.button(keys::hint(&Act::Keys)).clicked() {
+            acts.push(Act::Keys);
+        }
+        ui.label(RichText::new(concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"))).color(QUIET));
+        let hint = "Opens the page with all versions in your browser. By itself nothing ever looks for one.";
+        if ui.button("Look for a newer version…").on_hover_text(hint).clicked() {
+            ui.ctx().open_url(OpenUrl::new_tab(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases")));
         }
     });
     if new != core.settings {

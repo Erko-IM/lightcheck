@@ -20,6 +20,8 @@ irm https://raw.githubusercontent.com/Erko-IM/lightcheck/main/install.ps1 | iex
 
 Same command again updates it. It downloads the latest release and installs it: into /Applications on a Mac, into AppData\Local\lightcheck with a Start menu shortcut on Windows (Settings, Apps removes it), and into ~/.local/share/lightcheck on Linux, with an entry among your apps (deleting that folder, ~/.local/bin/lightcheck and ~/.local/share/applications/lightcheck.desktop removes it). Installed this way, macos and Windows don't complain about the app not being signed, because only what a browser or the like downloads gets marked as coming from the internet.
 
+Which version you have is at the bottom of the settings, with a button that opens the releases page. lightcheck never looks for a newer one by itself.
+
 The installers are also on the [releases page](https://github.com/Erko-IM/lightcheck/releases): a dmg for Macs, an exe for Windows, and a deb and an AppImage for Linux. It runs on macos 11, Windows 10 and Ubuntu 22.04, or anything newer or alike.
 
 The first time you open the dmg file after downloading, macos says it cannot verify lightcheck, this is because the app is not signed with a paid Apple developer account. It most likely never will be. Click Done, then open System Settings, go to Privacy & Security, scroll down to the message about lightcheck and click Open Anyway. After that it opens like any other app.
@@ -56,6 +58,7 @@ On a Mac, macOS asks the first time you open a picture from Downloads, Desktop, 
 - Delete moves the file to the bin right away, without asking (on a Mac also command and backspace).
 - Right-click for copying the picture, opening it in another program, showing the file in its folder, the bin, and the settings. Ctrl+c copies too (on a Mac command and c), and "o" opens other files.
 - Change a picture in another program and come back, and it shows what you saved there. New files in the folder turn up the same way.
+- F1 or "?" lists all keys and gestures.
 - "s" is the settings, "e" is converting, and ctrl+q or ctrl+w closes lightcheck (on a Mac with command instead of ctrl).
 
 ### Colours

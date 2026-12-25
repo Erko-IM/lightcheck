@@ -44,7 +44,7 @@ pub fn command(words: &[OsString]) -> ExitCode {
 }
 
 /// `size` in pixels, `scale` of them to a point. `keys` says what to open:
-/// s, i and e as the keys do, m for the menu, M for one opened near the
+/// s, i and e as the keys do, k for the list of them, m for the menu, M for one opened near the
 /// lower right corner, o for the apps a Mac has for the file, h to leave the buttons out, 1 to stop at what a file
 /// has to show first, z for the zoom to be kept.
 fn take(
@@ -79,6 +79,7 @@ fn take(
     core.ui.side = match keys {
         k if k.contains('s') => Some(ui::Side::Settings),
         k if k.contains('e') => Some(ui::Side::Convert),
+        k if k.contains('k') => Some(ui::Side::Keys),
         _ => None,
     };
     core.pointer = [f64::from(size[0]) / 2.0, f64::from(size[1]) / 2.0];

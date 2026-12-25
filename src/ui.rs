@@ -1,12 +1,13 @@
 //! What floats over the picture: buttons that go away when the pointer
-//! rests, and a side with the settings, the facts about a photo, or
-//! converting it.
+//! rests, and a side with the settings, converting a photo, or the list of
+//! all keys.
 //!
 //! All of it is grey. A coloured button next to a photo changes how the
 //! photo's colours look.
 
 mod convert;
 mod facts;
+pub mod keys;
 mod settings;
 
 use crate::app::{Act, Core};
@@ -40,6 +41,7 @@ const QUIET: Color32 = Color32::from_rgb(150, 150, 150);
 pub enum Side {
     Settings,
     Convert,
+    Keys,
 }
 
 pub struct State {
@@ -217,10 +219,16 @@ pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
             match side {
                 Side::Settings => settings::show(ui, core, acts),
                 Side::Convert => convert::show(ui, core, acts),
+                Side::Keys => keys::show(ui, core),
             }
             let place = egui::Rect::from_center_size(corner + vec2(-9.0, 21.0), vec2(34.0, 34.0));
             let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(place));
-            if button(&mut corner, icon::X, false, "Close  (Esc)") {
+            if button(
+                &mut corner,
+                icon::X,
+                false,
+                &keys::with("Close", &Act::Close),
+            ) {
                 core.ui.side = None;
             }
         });
@@ -271,17 +279,14 @@ fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
     };
     let shown = core.shown.as_ref();
     let seen = core.seen().map(|key| key.path.clone());
-    let (reveal, trash) = (
-        format!("Show in {}", files::MANAGER),
-        format!("Move to the {}", files::TRASH),
-    );
+    let reveal = format!("Show in {}", files::MANAGER);
     let all = [
         ("Open…", Some(Act::Open)),
         ("Copy", shown.map(|_| Act::Copy)),
         ("Convert…", shown.map(|_| Act::Convert)),
         ("Open with…", seen.clone().map(Act::OpenWith)),
         (&reveal, seen.clone().map(Act::Reveal)),
-        (&trash, seen.as_ref().map(|_| Act::Trash)),
+        (files::TO_TRASH, seen.as_ref().map(|_| Act::Trash)),
         ("Settings…", Some(Act::Settings)),
     ];
     let all = all.into_iter();
@@ -311,7 +316,7 @@ fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
         .order(egui::Order::Foreground);
     let menu = area.show(context, |ui| {
         Frame::menu(ui.style()).show(ui, |ui| {
-            ui.set_width(190.0);
+            ui.set_width(220.0);
             ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     #[cfg(target_os = "macos")]
@@ -319,7 +324,8 @@ fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
                         ui.add_enabled(false, egui::Button::selectable(false, "Open with"));
                     }
                     for (text, act) in all {
-                        let entry = ui.add(egui::Button::selectable(false, text).truncate());
+                        let entry = egui::Button::selectable(false, text).truncate();
+                        let entry = ui.add(entry.shortcut_text(keys::of(&act)));
                         // The second click of two would be on what the first
                         // one has put there.
                         if entry.clicked() && !entry.double_clicked() {
@@ -360,6 +366,13 @@ fn button(ui: &mut Ui, text: &str, on: bool, hint: &str) -> bool {
         TEXT,
     );
     response.on_hover_text(hint).clicked()
+}
+
+/// One whose act has a key, and is called there what it is in the list of them.
+fn asks(ui: &mut Ui, text: &str, on: bool, act: Act, acts: &mut Vec<Act>) {
+    if button(ui, text, on, &keys::hint(&act)) {
+        acts.push(act);
+    }
 }
 
 fn gap(ui: &mut Ui) {
@@ -414,9 +427,7 @@ fn buttons(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if browses {
-                    if button(ui, icon::CARET_LEFT, false, "Previous picture  (Left)") {
-                        acts.push(Act::Go(-1));
-                    }
+                    asks(ui, icon::CARET_LEFT, false, Act::Go(-1), acts);
                     ui.allocate_ui_with_layout(
                         vec2(64.0, 34.0),
                         Layout::centered_and_justified(egui::Direction::TopDown),
@@ -427,15 +438,11 @@ fn buttons(
                             );
                         },
                     );
-                    if button(ui, icon::CARET_RIGHT, false, "Next picture  (Right)") {
-                        acts.push(Act::Go(1));
-                    }
+                    asks(ui, icon::CARET_RIGHT, false, Act::Go(1), acts);
                     gap(ui);
                 }
                 if let Some((page, pages)) = page {
-                    if button(ui, icon::CARET_UP, false, "Previous page  (Page up)") {
-                        acts.push(Act::Page(-1));
-                    }
+                    asks(ui, icon::CARET_UP, false, Act::Page(-1), acts);
                     ui.allocate_ui_with_layout(
                         vec2(104.0, 34.0),
                         Layout::centered_and_justified(egui::Direction::TopDown),
@@ -443,15 +450,11 @@ fn buttons(
                             ui.label(RichText::new(format!("Page {page} / {pages}")).color(QUIET));
                         },
                     );
-                    if button(ui, icon::CARET_DOWN, false, "Next page  (Page down)") {
-                        acts.push(Act::Page(1));
-                    }
+                    asks(ui, icon::CARET_DOWN, false, Act::Page(1), acts);
                     gap(ui);
                 }
                 if zooms {
-                    if button(ui, icon::MINUS, false, "Smaller  (-)") {
-                        acts.push(Act::ZoomOut);
-                    }
+                    asks(ui, icon::MINUS, false, Act::ZoomOut, acts);
                     let percent = core.place(frame).map_or(100.0, |place| place.scale * 100.0);
                     let text = if percent < 10.0 {
                         format!("{percent:.1}%")
@@ -461,67 +464,50 @@ fn buttons(
                     let label = egui::Button::new(RichText::new(text))
                         .frame(false)
                         .min_size(vec2(52.0, 34.0));
-                    if ui
-                        .add(label)
-                        .on_hover_text("Whole picture or 100%  (double-click the picture)")
-                        .clicked()
-                    {
-                        acts.push(if core.view.zoom == Zoom::Fit {
-                            Act::FullSize
-                        } else {
-                            Act::Fit
-                        });
+                    let act = if core.view.zoom == Zoom::Fit {
+                        Act::FullSize
+                    } else {
+                        Act::Fit
+                    };
+                    let hint = keys::hint(&act);
+                    if ui.add(label).on_hover_text(hint).clicked() {
+                        acts.push(act);
                     }
-                    if button(ui, icon::PLUS, false, "Larger  (+)") {
-                        acts.push(Act::ZoomIn);
-                    }
+                    asks(ui, icon::PLUS, false, Act::ZoomIn, acts);
                     if keeps {
                         let picture = if core.keep {
                             icon::LOCK_SIMPLE
                         } else {
                             icon::LOCK_SIMPLE_OPEN
                         };
-                        let hint = "Keep the zoom and the place for the next pictures  (Z)";
-                        if button(ui, picture, core.keep, hint) {
-                            acts.push(Act::KeepView);
-                        }
+                        asks(ui, picture, core.keep, Act::KeepView, acts);
                     }
                     gap(ui);
                 }
-                if button(
-                    ui,
-                    icon::ARROW_CLOCKWISE,
-                    false,
-                    "Rotate  (R, Shift+R the other way)",
-                ) {
-                    acts.push(Act::Rotate { clockwise: true });
+                let turns = [true, false].map(|clockwise| Act::Rotate { clockwise });
+                let hint = turns.each_ref().map(keys::hint).join("\n");
+                if button(ui, icon::ARROW_CLOCKWISE, false, &hint) {
+                    acts.extend(turns.into_iter().next());
                 }
-                if button(ui, icon::INFO, core.settings.info, "About this photo  (I)") {
-                    acts.push(Act::Info);
-                }
-                if button(
-                    ui,
-                    icon::EXPORT,
-                    core.ui.side == Some(Side::Convert),
-                    "Convert to another format  (E)",
-                ) {
-                    acts.push(Act::Convert);
-                }
+                asks(ui, icon::INFO, core.settings.info, Act::Info, acts);
+                let open = |side| core.ui.side == Some(side);
+                asks(ui, icon::EXPORT, open(Side::Convert), Act::Convert, acts);
                 gap(ui);
-                if button(
+                asks(
                     ui,
                     icon::GEAR_SIX,
-                    core.ui.side == Some(Side::Settings),
-                    "Colours and settings  (S)",
+                    open(Side::Settings),
+                    Act::Settings,
+                    acts,
+                );
+                if !core.full_screen {
+                    asks(ui, icon::CORNERS_OUT, false, Act::FullScreen, acts);
+                } else if button(
+                    ui,
+                    icon::CORNERS_IN,
+                    false,
+                    &keys::with("Back to a window", &Act::FullScreen),
                 ) {
-                    acts.push(Act::Settings);
-                }
-                let (picture, hint) = if core.full_screen {
-                    (icon::CORNERS_IN, "Back to a window  (F)")
-                } else {
-                    (icon::CORNERS_OUT, "Full screen  (F)")
-                };
-                if button(ui, picture, false, hint) {
                     acts.push(Act::FullScreen);
                 }
             });
@@ -661,11 +647,19 @@ mod tests {
     /// What comes of a click on this text, which has to be there, with room
     /// for a button around it.
     fn press(core: &mut Core, size: [u32; 2], text: &str) -> Vec<Act> {
+        let [wide, high] = size.map(|side| side as f32);
+        let room = Rect::from_min_size(Pos2::ZERO, vec2(wide - core.ui.side_width(), high));
+        let (there, acts) = click(core, size, text);
+        assert!(room.contains_rect(there.expand2(vec2(8.0, 4.0))), "{there}");
+        acts
+    }
+
+    /// Clicks on this text, and gives where it is and what comes of it.
+    fn click(core: &mut Core, size: [u32; 2], text: &str) -> (Rect, Vec<Act>) {
         let context = Context::default();
         style(&context);
         let frame = core.frame(size, 1.0);
         let [wide, high] = size.map(|side| side as f32);
-        let room = Rect::from_min_size(Pos2::ZERO, vec2(wide - core.ui.side_width(), high));
         let mut acts = Vec::new();
         let mut pass = |events: Vec<Event>| {
             let input = RawInput {
@@ -681,7 +675,6 @@ mod tests {
         // The first few find out how large everything is.
         let there = (0..4).filter_map(|_| pass(Vec::new())).last();
         let there = there.expect(text);
-        assert!(room.contains_rect(there.expand2(vec2(8.0, 4.0))), "{there}");
         let at = there.center();
         let button = |pressed| Event::PointerButton {
             pos: at,
@@ -692,7 +685,7 @@ mod tests {
         pass(vec![Event::PointerMoved(at)]);
         pass(vec![button(true)]);
         pass(vec![button(false)]);
-        acts
+        (there, acts)
     }
 
     #[test]
@@ -726,6 +719,8 @@ mod tests {
                 assert_eq!(press(&mut core, size, "Settings…"), [Act::Settings]);
             }
         }
+        let (_, acts) = click(&mut core, [900, 1500], &keys::hint(&Act::Keys));
+        assert_eq!(acts, [Act::Keys]);
         core.ui.menu = Some(Pos2::new(20.0, 20.0));
         core.asked = Some(crate::loader::Key {
             path: "one.jpg".into(),

@@ -4,6 +4,7 @@ version = "0.1.0"
 authors = ["Erko-IM"]
 edition = "2024"
 description = "Fast photo viewer and converter with true colours"
+repository = "https://github.com/Erko-IM/lightcheck"
 publish = false
 
 [features]
