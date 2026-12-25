@@ -37,10 +37,12 @@ mod write;
 mod xmp;
 
 use app::{App, Event};
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use winit::event_loop::EventLoop;
 
 fn main() -> ExitCode {
@@ -106,13 +108,17 @@ fn run(files: Vec<PathBuf>) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let proxy = events.create_proxy();
+    let early = Rc::new(RefCell::new(Some(Vec::new())));
     let _listener = finder::Listener::new({
-        let proxy = proxy.clone();
-        move |files| {
-            let _ = proxy.send_event(Event::Open(files));
+        let (proxy, early) = (proxy.clone(), Rc::clone(&early));
+        move |files| match &mut *early.borrow_mut() {
+            Some(early) => early.extend(files),
+            None => {
+                let _ = proxy.send_event(Event::Open(files));
+            }
         }
     });
-    let mut app = App::new(settings::Settings::load(), proxy);
+    let mut app = App::new(settings::Settings::load(), proxy, early);
     // Reading starts now, so that the picture and the window are ready about
     // the same time.
     app.open(files);

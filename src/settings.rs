@@ -27,6 +27,8 @@ pub struct Settings {
     pub wheel: Wheel,
     /// Buttons that go away when the pointer rests.
     pub fade: bool,
+    /// Started with a picture, it fills the screen.
+    pub full_screen: bool,
     pub info: bool,
     pub window: Option<Placed>,
     /// What was last picked for converting.
@@ -127,6 +129,7 @@ impl Default for Settings {
             background: Background::Dark,
             wheel: Wheel::Zoom,
             fade: true,
+            full_screen: false,
             info: false,
             window: None,
             convert: Plan::default(),

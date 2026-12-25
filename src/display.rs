@@ -90,7 +90,7 @@ mod system {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub use system::deep as deep_x11;
+pub use system::{begin_full as begin_full_x11, deep as deep_x11};
 #[cfg(target_os = "macos")]
 pub use system::{own as mac_window, screen as mac_screen};
 
@@ -308,7 +308,8 @@ mod system {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
     use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
 
     pub fn of(window: &Window) -> Option<Display> {
         let monitor = window.current_monitor();
@@ -349,6 +350,26 @@ mod system {
             let roots = &connection.setup().roots;
             roots.get(screen).is_some_and(|root| root.root_depth == 30)
         })
+    }
+
+    /// Has a window of X11 that isn't in sight yet come up in full screen. By
+    /// itself winit asks for that only once the window was there in its own
+    /// size.
+    pub fn begin_full(window: &Window) -> Option<()> {
+        let id = match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok()?,
+            RawWindowHandle::Xcb(handle) => handle.window.get(),
+            _ => return None,
+        };
+        let (connection, _) = x11rb::connect(None).ok()?;
+        let atom = |name: &str| {
+            let atom = connection.intern_atom(false, name.as_bytes()).ok()?;
+            Some(atom.reply().ok()?.atom)
+        };
+        let (state, full) = (atom("_NET_WM_STATE")?, atom("_NET_WM_STATE_FULLSCREEN")?);
+        let set =
+            connection.change_property32(PropMode::APPEND, id, state, AtomEnum::ATOM, &[full]);
+        set.ok()?.check().ok()
     }
 
     fn property_of_root(name: &str) -> Option<Vec<u8>> {

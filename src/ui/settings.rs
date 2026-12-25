@@ -136,6 +136,10 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
             &[(Wheel::Zoom, "Zooms"), (Wheel::Browse, "Next picture")],
         );
         ui.checkbox(&mut new.fade, "Hide the buttons when the pointer rests");
+        ui.checkbox(&mut new.full_screen, "Open pictures in full screen");
+        if cfg!(windows) && ours {
+            ui.label(RichText::new("That gets all 10 bits a colour to the screen, which Windows doesn't let through from a window.").color(QUIET));
+        }
         ui.add_space(12.0);
         if ui.button("Back to the defaults").clicked() {
             let Settings {

@@ -19,9 +19,11 @@ use crate::ui;
 use crate::view::{Frame, Place, View, Zoom};
 use crate::write::sheet::{Samples, Sheet};
 use crate::write::{self, Depth, Plan};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -44,6 +46,9 @@ pub enum Event {
     Listed(PathBuf, Order, io::Result<Vec<PathBuf>>),
     /// One more picture is converted, or none will be any more.
     Converted,
+    /// macOS is done with taking the window out of full screen.
+    #[cfg(target_os = "macos")]
+    Windowed,
 }
 
 /// The pictures among all that was to be opened.
@@ -190,6 +195,8 @@ pub struct Core {
     pub preview: bool,
     pub warn: bool,
     pub full_screen: bool,
+    /// Files were asked for that are still being looked for.
+    looking: bool,
     /// Files can be dropped on the window, which winit can't take on Wayland.
     pub drops: bool,
     pub route: Option<Route>,
@@ -226,6 +233,7 @@ impl Core {
             preview: false,
             warn: false,
             full_screen: false,
+            looking: false,
             drops: true,
             route: None,
             covers: None,
@@ -270,6 +278,11 @@ impl Core {
             (look.levels, look.proof, look.warn) = (None, None, false);
         }
         look
+    }
+
+    /// Whether the window begins in full screen, which is for pictures.
+    fn begins_full(&self) -> bool {
+        self.settings.full_screen && (self.looking || !self.files.is_empty())
     }
 
     /// Says why a picture's folder can't be listed. The folder is listed again
@@ -610,6 +623,11 @@ pub struct App {
     screen: Option<MonitorHandle>,
     wake_at: Option<Instant>,
     placed: Option<Placed>,
+    /// The size and the place for the window once it leaves the full screen it
+    /// was opened in, and whether it is maximized then.
+    after: Option<(LogicalSize<f64>, PhysicalPosition<i32>, bool)>,
+    /// What macOS asks for before there is a window, for which it is made.
+    early: Rc<RefCell<Option<Vec<PathBuf>>>>,
     /// Settings that changed since they were saved.
     unsaved: bool,
     /// Those last read from the disk or saved there.
@@ -624,7 +642,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(settings: Settings, proxy: EventLoopProxy<Event>) -> App {
+    pub fn new(
+        settings: Settings,
+        proxy: EventLoopProxy<Event>,
+        early: Rc<RefCell<Option<Vec<PathBuf>>>>,
+    ) -> App {
         let loaded = proxy.clone();
         App {
             saved: settings.clone(),
@@ -644,6 +666,8 @@ impl App {
             screen: None,
             wake_at: None,
             placed: None,
+            after: None,
+            early,
             unsaved: false,
             listing: false,
             leaving: false,
@@ -699,12 +723,14 @@ impl App {
                 let _ = proxy.send_event(Event::Found(late.0));
             }
         });
-        if let Ok(found) = found.recv_timeout(Duration::from_millis(50)) {
-            self.found(found);
+        match found.recv_timeout(Duration::from_millis(50)) {
+            Ok(found) => self.found(found),
+            Err(_) => self.core.looking = true,
         }
     }
 
     fn found(&mut self, found: Found) {
+        self.core.looking = false;
         let none = found.files.is_empty();
         if let Some(why) = found.closed {
             self.core.ui.say(why);
@@ -1018,11 +1044,28 @@ impl App {
         events.exit();
     }
 
+    /// Gives the window its own size and place after the full screen it was
+    /// opened in, of which macOS and X11 only know that it was as large as the
+    /// screen.
+    fn put_back(&mut self) {
+        if let (Some(shown), Some((size, at, maximized))) = (&self.shown, self.after.take()) {
+            let _ = shown.window.request_inner_size(size);
+            shown.window.set_outer_position(at);
+            if maximized {
+                shown.window.set_maximized(true);
+            }
+        }
+    }
+
     /// Notes where the window is, for the next run. In full screen it is
-    /// nowhere of its own.
+    /// nowhere of its own, nor on its way out of one that it was opened in,
+    /// until it is put back.
     fn note_place(&mut self) {
         let Some(shown) = &self.shown else { return };
-        if self.core.full_screen || shown.window.is_minimized() == Some(true) {
+        if self.core.full_screen
+            || self.after.is_some()
+            || shown.window.is_minimized() == Some(true)
+        {
             return;
         }
         let maximized = shown.window.is_maximized();
@@ -1143,32 +1186,35 @@ impl App {
             .with_theme(Some(Theme::Dark))
             .with_min_inner_size(LogicalSize::new(360.0, 240.0))
             .with_visible(cfg!(target_os = "macos"));
-        match self
-            .core
-            .settings
-            .window
-            .filter(|placed| on_a_screen(placed, events))
-        {
+        let before = self.core.settings.window;
+        self.placed = before.filter(|placed| on_a_screen(placed, events));
+        let full = self.core.begins_full();
+        self.core.full_screen = full;
+        let maximized = self.placed.is_some_and(|placed| placed.maximized);
+        let place = match self.placed {
             Some(placed) => {
-                self.placed = Some(placed);
-                wanted = wanted
-                    .with_position(PhysicalPosition::new(placed.x, placed.y))
-                    .with_inner_size(LogicalSize::new(placed.w, placed.h))
-                    .with_maximized(placed.maximized);
+                let size = LogicalSize::new(f64::from(placed.w), f64::from(placed.h));
+                Some((size, PhysicalPosition::new(placed.x, placed.y)))
             }
-            None => {
-                if let Some(screen) = screen {
-                    let (size, at) = (screen.size(), screen.position());
-                    let part = |side: u32| (f64::from(side) * 0.75) as u32;
-                    let inner = PhysicalSize::new(part(size.width), part(size.height));
-                    wanted = wanted
-                        .with_inner_size(inner.to_logical::<f64>(screen.scale_factor()))
-                        .with_position(PhysicalPosition::new(
-                            at.x + (size.width - inner.width) as i32 / 2,
-                            at.y + (size.height - inner.height) as i32 / 3,
-                        ));
-                }
-            }
+            None => screen.map(|screen| {
+                let (size, at) = (screen.size(), screen.position());
+                let part = |side: u32| (f64::from(side) * 0.75) as u32;
+                let inner = PhysicalSize::new(part(size.width), part(size.height));
+                let at = PhysicalPosition::new(
+                    at.x + (size.width - inner.width) as i32 / 2,
+                    at.y + (size.height - inner.height) as i32 / 3,
+                );
+                (inner.to_logical(screen.scale_factor()), at)
+            }),
+        };
+        if let Some((size, at)) = place {
+            wanted = wanted.with_inner_size(size).with_position(at);
+            self.after = full.then_some((size, at, maximized));
+        }
+        // Windows gives one that is both the size of neither.
+        wanted = wanted.with_maximized(maximized && !full);
+        if full && !cfg!(windows) {
+            wanted = wanted.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1191,13 +1237,21 @@ impl App {
             self.core.drops = events.is_x11();
         }
         let window = Arc::new(events.create_window(wanted).map_err(|e| e.to_string())?);
+        #[cfg(windows)]
+        if full {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if full {
+            crate::display::begin_full_x11(&window);
+        }
         self.core.display = Display::of(&window);
         let core = &mut self.core;
         let (settings, display) = (core.settings.clone(), core.display.clone());
         let wish = Wish {
             settings: &settings,
             display: &display,
-            full_screen: false,
+            full_screen: full,
         };
         let gpu = Gpu::new(Arc::clone(&window), &wish, |route| core.look(route))?;
         core.system_converts = gpu.system_converts(&core.display);
@@ -1402,11 +1456,27 @@ impl ApplicationHandler<Event> for App {
         if self.shown.is_some() {
             return;
         }
+        let early = self.early.take();
+        self.open(early.unwrap_or_default());
         match self.make_window(events) {
             Ok(shown) => {
                 #[cfg(target_os = "macos")]
-                crate::finder::quit_closes(&shown.window);
+                {
+                    crate::finder::quit_closes(&shown.window);
+                    let proxy = self.proxy.clone();
+                    crate::finder::out_of_full_screen(&shown.window, move || {
+                        let _ = proxy.send_event(Event::Windowed);
+                    });
+                }
                 self.shown = Some(shown);
+                // Without a screen, as with the lid closed, macOS has nothing
+                // to fill, and never says that it is over either.
+                if cfg!(target_os = "macos")
+                    && let Some(shown) = &self.shown
+                    && shown.window.fullscreen().is_none()
+                {
+                    self.put_back();
+                }
             }
             Err(why) => {
                 self.trouble = Some(why);
@@ -1473,6 +1543,8 @@ impl ApplicationHandler<Event> for App {
                     self.redraw();
                 }
             }
+            #[cfg(target_os = "macos")]
+            Event::Windowed => self.put_back(),
             Event::Converted => {
                 self.core.remember();
                 let core = &self.core;
@@ -1499,6 +1571,9 @@ impl ApplicationHandler<Event> for App {
         let now = shown.window.fullscreen().is_some();
         if now != self.core.full_screen {
             self.core.full_screen = now;
+            if !now && !cfg!(target_os = "macos") {
+                self.put_back();
+            }
             self.adapt();
         }
         let Some(shown) = &mut self.shown else { return };
@@ -1687,6 +1762,19 @@ mod tests {
         assert_eq!(core.out_of_order(Order::Name), Some(one));
         core.whole = false;
         assert_eq!(core.out_of_order(Order::Name), None);
+    }
+
+    #[test]
+    fn only_pictures_open_in_full_screen_and_those_still_looked_for() {
+        let mut core = Core::new(Settings::default(), || {});
+        let mut begins = |full_screen, looking, files: &[&str]| {
+            core.settings.full_screen = full_screen;
+            core.looking = looking;
+            core.files = files.iter().map(PathBuf::from).collect();
+            core.begins_full()
+        };
+        assert!(begins(true, false, &["1.jpg"]) && begins(true, true, &[]));
+        assert!(!begins(true, false, &[]) && !begins(false, true, &["1.jpg"]));
     }
 
     #[test]

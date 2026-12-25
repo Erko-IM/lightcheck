@@ -31,6 +31,26 @@ pub fn quit_closes(window: &winit::window::Window) {
     }
 }
 
+/// Calls `then` each time a window is out of full screen. Until then macOS moves
+/// it, and gives it the size it wants itself.
+#[cfg(target_os = "macos")]
+pub fn out_of_full_screen(window: &winit::window::Window, then: impl Fn() + 'static) {
+    use objc2_app_kit::NSWindowDidExitFullScreenNotification;
+    use objc2_foundation::NSNotificationCenter;
+    let window = crate::display::mac_window(window);
+    let block = block2::RcBlock::new(move |_| then());
+    // SAFETY: the name is AppKit's own, and a window's are sent on the main
+    // thread, where this is called too. It listens for as long as the app runs.
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSWindowDidExitFullScreenNotification),
+            window.as_ref().map(|window| window.as_ref()),
+            None,
+            &block,
+        );
+    }
+}
+
 /// Keeps listening while it lives. Must be made before the event loop
 /// starts, or the event that launched the app arrives before anything
 /// listens for it.
