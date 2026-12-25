@@ -46,7 +46,7 @@ pub fn command(words: &[OsString]) -> ExitCode {
 /// `size` in pixels, `scale` of them to a point. `keys` says what to open:
 /// s, i and e as the keys do, m for the menu, M for one opened near the
 /// lower right corner, h to leave the buttons out, 1 to stop at what a file
-/// has to show first.
+/// has to show first, z for the zoom to be kept.
 fn take(
     files: Vec<PathBuf>,
     to: &Path,
@@ -75,6 +75,7 @@ fn take(
     }
     core.settings.info = keys.contains('i');
     core.settings.fade = false;
+    core.keep = keys.contains('z');
     core.ui.side = match keys {
         k if k.contains('s') => Some(ui::Side::Settings),
         k if k.contains('e') => Some(ui::Side::Convert),

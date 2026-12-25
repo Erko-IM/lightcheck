@@ -134,6 +134,33 @@ impl View {
         }
     }
 
+    /// The same zoom and place for the next picture, turned by hand `quarters`
+    /// times. Each is told by how it was held and how large it is. Where one of
+    /// them stands and the other lies, only one has been turned, and the place
+    /// is the same on the sensor rather than in the window.
+    pub fn carried(
+        mut self,
+        from: Option<(Turn, [usize; 2])>,
+        to: (Turn, [usize; 2]),
+        quarters: u8,
+    ) -> View {
+        let seen = |(turn, size): (Turn, [usize; 2]), quarters| {
+            let turn = turn.then(quarters);
+            let [w, h] = turn.turned(size);
+            (turn.parts().1, w > h)
+        };
+        let (now, lies) = seen(to, quarters);
+        if let Some((mut was, lay)) = from.map(|from| seen(from, self.quarters))
+            && lay != lies
+        {
+            while was != now {
+                self.rotate(true);
+                was = (was + 1) % 4;
+            }
+        }
+        View { quarters, ..self }
+    }
+
     /// Kept to where moving on would still show more of the picture, so that
     /// turning back takes effect at once.
     fn held(&self, middle: f64, shown: f64, room: f64) -> f64 {
