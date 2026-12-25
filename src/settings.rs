@@ -4,7 +4,7 @@
 use crate::color::Named;
 use crate::write::Plan;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -122,6 +122,8 @@ impl Default for Settings {
     }
 }
 
+const FILE: &str = "settings.toml";
+
 /// Where each system keeps an app's settings.
 fn folder() -> Option<PathBuf> {
     let from = |name: &str| {
@@ -147,7 +149,7 @@ impl Settings {
     /// be read. One that can't is kept under another name, being edited by
     /// hand perhaps.
     pub fn load() -> Settings {
-        let Some(file) = folder().map(|f| f.join("settings.toml")) else {
+        let Some(file) = folder().map(|f| f.join(FILE)) else {
             return Settings::default();
         };
         let Ok(text) = fs::read_to_string(&file) else {
@@ -159,20 +161,88 @@ impl Settings {
         })
     }
 
+    /// Those on the disk by now, where another window may have saved its own.
+    pub fn saved() -> io::Result<Settings> {
+        Settings::saved_in(&folder().ok_or(io::ErrorKind::NotFound)?)
+    }
+
+    fn saved_in(folder: &Path) -> io::Result<Settings> {
+        let text = fs::read_to_string(folder.join(FILE))?;
+        toml::from_str(&text).map_err(io::Error::other)
+    }
+
     pub fn save(&self) -> io::Result<()> {
-        let folder = folder().ok_or(io::ErrorKind::NotFound)?;
-        fs::create_dir_all(&folder)?;
+        self.save_in(&folder().ok_or(io::ErrorKind::NotFound)?)
+    }
+
+    fn save_in(&self, folder: &Path) -> io::Result<()> {
+        fs::create_dir_all(folder)?;
         let text = toml::to_string(self).map_err(io::Error::other)?;
         // Whole or not at all, also when two windows close at once.
         let new = folder.join(format!("settings.{}.new", std::process::id()));
         fs::write(&new, text)?;
-        fs::rename(&new, folder.join("settings.toml"))
+        fs::rename(&new, folder.join(FILE))
+    }
+
+    /// Saves where the window is and nothing else, as the rest may be out of
+    /// date: every window has read the settings for itself.
+    pub fn save_place(&self) -> io::Result<()> {
+        self.save_place_in(&folder().ok_or(io::ErrorKind::NotFound)?)
+    }
+
+    fn save_place_in(&self, folder: &Path) -> io::Result<()> {
+        let saved = match Settings::saved_in(folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.clone(),
+            // One being edited by hand perhaps is left as it is.
+            saved => saved?,
+        };
+        let window = self.window;
+        Settings { window, ..saved }.save_in(folder)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_closes_saves_its_place_and_nothing_else() {
+        let folder = std::env::temp_dir().join(format!("lightcheck-set-{}", std::process::id()));
+        let at = |x| {
+            Some(Placed {
+                x,
+                y: 7,
+                w: 800,
+                h: 600,
+                maximized: false,
+            })
+        };
+        let first = Settings {
+            window: at(1),
+            ..Settings::default()
+        };
+        first.save_place_in(&folder).unwrap();
+        assert_eq!(Settings::saved_in(&folder).unwrap(), first);
+
+        let second = Settings {
+            screen: Space::Named(Named::AdobeRgb),
+            window: at(2),
+            ..first.clone()
+        };
+        second.save_in(&folder).unwrap();
+        first.save_place_in(&folder).unwrap();
+        let both = Settings {
+            window: at(1),
+            ..second
+        };
+        assert_eq!(Settings::saved_in(&folder).unwrap(), both);
+
+        let half = "screen = { named = ";
+        fs::write(folder.join(FILE), half).unwrap();
+        assert!(first.save_place_in(&folder).is_err());
+        assert_eq!(fs::read_to_string(folder.join(FILE)).unwrap(), half);
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn settings_survive_a_round_trip_and_an_older_file() {

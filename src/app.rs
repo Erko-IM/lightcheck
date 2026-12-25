@@ -220,6 +220,15 @@ impl Core {
         }
     }
 
+    /// Takes on other settings, and gives those there were.
+    fn set(&mut self, new: Settings) -> Settings {
+        let old = std::mem::replace(&mut self.settings, new);
+        if self.settings.untagged != old.untagged {
+            self.loader.again(self.settings.untagged);
+        }
+        old
+    }
+
     pub fn wish(&self) -> Wish<'_> {
         Wish {
             settings: &self.settings,
@@ -522,6 +531,8 @@ pub struct App {
     placed: Option<Placed>,
     /// Settings that changed since they were saved.
     unsaved: bool,
+    /// Those last read from the disk or saved there.
+    saved: Settings,
     /// A folder is being listed.
     listing: bool,
     /// Asked to close while pictures were being converted.
@@ -535,6 +546,7 @@ impl App {
     pub fn new(settings: Settings, proxy: EventLoopProxy<Event>) -> App {
         let loaded = proxy.clone();
         App {
+            saved: settings.clone(),
             core: Core::new(settings, move || {
                 let _ = loaded.send_event(Event::Loaded);
             }),
@@ -752,6 +764,7 @@ impl App {
             Act::Settings => core.ui.toggle(ui::Side::Settings),
             Act::Info => {
                 core.settings.info = !core.settings.info;
+                self.unsaved = true;
             }
             Act::Convert => core.ui.toggle(ui::Side::Convert),
             Act::StartConverting => {
@@ -801,17 +814,13 @@ impl App {
                 }
             }
             Act::Apply(settings) => {
-                let old = std::mem::replace(&mut core.settings, *settings);
-                let new = &core.settings;
-                if new.untagged != old.untagged {
-                    core.loader.again(new.untagged);
-                }
+                let old = core.set(*settings);
                 self.unsaved = true;
                 // How a picture is converted changes nothing on the screen.
                 let shows_same = Settings {
                     convert: old.convert.clone(),
                     convert_to: old.convert_to.clone(),
-                    ..new.clone()
+                    ..core.settings.clone()
                 };
                 if shows_same != old {
                     self.adapt();
@@ -832,6 +841,17 @@ impl App {
             }
         }
         self.redraw();
+    }
+
+    /// Reads the settings again, which another window may have changed since.
+    fn catch_up(&mut self) {
+        if let Ok(saved) = Settings::saved()
+            && saved != self.saved
+            && !self.unsaved
+        {
+            self.saved = saved.clone();
+            self.core.set(saved);
+        }
     }
 
     /// Takes on the settings, the screen the window is on, and full screen.
@@ -940,7 +960,9 @@ impl App {
         // Not at every step of a slider being pulled.
         if self.unsaved && !context.egui_is_using_pointer() {
             self.unsaved = false;
-            let _ = self.core.settings.save();
+            if self.core.settings.save().is_ok() {
+                self.saved = self.core.settings.clone();
+            }
         }
         let frame = self.frame();
         if self
@@ -1386,6 +1408,7 @@ impl ApplicationHandler<Event> for App {
             // The profile of a screen, or HDR, may have been switched in the
             // meantime.
             WindowEvent::Focused(true) => {
+                self.catch_up();
                 self.adapt();
                 // So may the pictures, by a program for editing them, and there
                 // may be more of them.
@@ -1461,10 +1484,15 @@ impl ApplicationHandler<Event> for App {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        let settings = &mut self.core.settings;
         if let Some(placed) = self.placed {
-            self.core.settings.window = Some(placed);
+            settings.window = Some(placed);
         }
-        let _ = self.core.settings.save();
+        let _ = if self.unsaved {
+            settings.save()
+        } else {
+            settings.save_place()
+        };
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
