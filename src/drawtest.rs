@@ -357,3 +357,32 @@ fn letters_get_to_the_gpu_and_off_the_list() {
     assert!(ids.iter().all(|id| renderer.texture(id).is_some()));
     assert!(new.is_empty());
 }
+
+#[test]
+fn a_device_lost_while_drawing_is_told_from_a_mistake() {
+    use crate::gpu::Loss;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let scene = Scene {
+        picture: None,
+        ui: None,
+        size: [40, 30],
+    };
+    let ready = || {
+        let (device, queue) = open_gpu();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let painter = Painter::new(&device, &queue, format, look(Named::Srgb, None));
+        (Loss::of(&device), device, painter)
+    };
+    let (loss, device, mut painter) = ready();
+    let mut draw = || loss.unless_lost(|| into_memory(&mut painter, &scene));
+    assert!(draw().is_some());
+    device.destroy();
+    assert!(draw().is_none());
+    // Now that it is known, nothing is tried with it any more.
+    let tried: Option<()> = loss.unless_lost(|| panic!("tried"));
+    assert!(tried.is_none());
+
+    let (loss, ..) = ready();
+    let mistake = AssertUnwindSafe(|| loss.unless_lost(|| panic!("a mistake")));
+    assert!(catch_unwind(mistake).is_err());
+}

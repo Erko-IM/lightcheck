@@ -224,14 +224,32 @@ fn a_picture_gets_to_the_screen() {
     fills(size, "window-flat.png");
 
     let press_s = || press(window, 0x53, 0x1f);
-    press_s();
-    // The picture makes room for them.
-    let settings = wait(10, || (!Shot::of(window).wrong().is_empty()).then_some(()));
-    assert!(settings.is_some(), "the settings don't open");
-    sleep(Duration::from_secs(1));
-    Shot::of(window).save("window-settings.png");
-    press_s();
+    let settings = |name: &str| {
+        press_s();
+        // The picture makes room for them, while a window that isn't drawn on
+        // has nothing red.
+        let open = wait(30, || {
+            let shot = Shot::of(window);
+            let red = |p: &[u8; 4]| p[2] > 160 && p[1] < 110 && p[0] < 110;
+            let there = shot.pixels.as_chunks::<4>().0.iter().any(red);
+            (there && !shot.wrong().is_empty()).then_some(())
+        });
+        assert!(open.is_some(), "the settings don't open: {name}");
+        sleep(Duration::from_secs(1));
+        Shot::of(window).save(name);
+        press_s();
+    };
+    settings("window-settings.png");
     fills([0; 2], "window-again.png");
+
+    // F23, which a release doesn't have. It has the graphics device lost, as
+    // when its driver restarts. Only something new on the screen shows that it
+    // is drawn on.
+    if cfg!(debug_assertions) {
+        press(window, 0x86, 0x6e);
+        settings("window-lost.png");
+        fills([0; 2], "window-renewed.png");
+    }
 
     // What another window saves in the meantime stays, as nothing was changed
     // in this one.

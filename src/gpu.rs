@@ -8,7 +8,9 @@ use crate::picture::Picture;
 use crate::report;
 use crate::settings::{Converter, Depth, Settings, Space};
 use crate::view::Place;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use wgpu::{CurrentSurfaceTexture, SurfaceColorSpace, TextureFormat};
 use winit::window::Window;
@@ -127,6 +129,7 @@ pub struct Gpu {
     adapter: wgpu::Adapter,
     offered: wgpu::SurfaceCapabilities,
     device: wgpu::Device,
+    loss: Loss,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     route: Route,
@@ -159,6 +162,63 @@ pub struct Panels {
     pub scale: f32,
 }
 
+/// Whether the driver has let go of a device, for good, as it does when it
+/// restarts.
+#[derive(Clone)]
+pub struct Loss {
+    device: wgpu::Device,
+    lost: Arc<AtomicBool>,
+}
+
+impl Loss {
+    pub fn of(device: &wgpu::Device) -> Loss {
+        let lost = Arc::new(AtomicBool::new(false));
+        device.set_device_lost_callback({
+            let lost = Arc::clone(&lost);
+            move |_, _| lost.store(true, Ordering::Relaxed)
+        });
+        Loss {
+            device: device.clone(),
+            lost,
+        }
+    }
+
+    /// As far as is known: it takes something asked of the driver to find out.
+    fn known(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Asks the driver for a little.
+    fn found_out(&self) -> bool {
+        if !self.known() {
+            let _ = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("still there"),
+                size: 4,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !self.known() {
+            let poll = AssertUnwindSafe(|| self.device.poll(wgpu::PollType::Poll));
+            let _ = catch_unwind(poll);
+        }
+        self.known()
+    }
+
+    /// Does something with the device. Gives nothing where that is lost, before
+    /// or in the middle of it, as wgpu and egui panic then.
+    pub fn unless_lost<T>(&self, does: impl FnOnce() -> T) -> Option<T> {
+        if self.known() {
+            return None;
+        }
+        match catch_unwind(AssertUnwindSafe(does)) {
+            Ok(done) => (!self.known()).then_some(done),
+            Err(panic) if !self.found_out() => resume_unwind(panic),
+            Err(_) => None,
+        }
+    }
+}
+
 #[derive(PartialEq, Debug)]
 pub enum Drawn {
     All,
@@ -166,6 +226,9 @@ pub enum Drawn {
     Part,
     /// The window is out of sight, or not ready.
     Nothing,
+    /// The driver has restarted, and nothing made with it before works any
+    /// more. It takes a new `Gpu`.
+    Lost,
 }
 
 impl Gpu {
@@ -219,6 +282,7 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
+        let loss = Loss::of(&device);
         let offered = surface.get_capabilities(&adapter);
         let card = adapter.get_info();
         report::draws_with(&card);
@@ -247,6 +311,7 @@ impl Gpu {
             adapter,
             offered,
             device,
+            loss,
             queue,
             config,
             route,
@@ -289,8 +354,10 @@ impl Gpu {
 
     /// Takes on another route, or other colours on the same one.
     pub fn adapt(&mut self, route: Route, look: Look) {
-        self.painter.set_look(look);
-        self.painter.set_format(route.format);
+        self.loss.clone().unless_lost(|| {
+            self.painter.set_look(look);
+            self.painter.set_format(route.format);
+        });
         if route != self.route {
             self.route = route;
             (self.config.format, self.config.color_space) = (route.format, route.space);
@@ -316,7 +383,8 @@ impl Gpu {
     }
 
     fn configure(&self) {
-        self.surface.configure(&self.device, &self.config);
+        self.loss
+            .unless_lost(|| self.surface.configure(&self.device, &self.config));
         #[cfg(target_os = "macos")]
         self.tag_layer();
     }
@@ -344,10 +412,10 @@ impl Gpu {
         }
     }
 
-    pub fn draw(
+    fn put(
         &mut self,
         picture: Option<(&Picture, u64, Place)>,
-        mut panels: Panels,
+        panels: &mut Panels,
         patience: Duration,
     ) -> Drawn {
         let new = &mut panels.textures;
@@ -358,12 +426,19 @@ impl Gpu {
             }
             CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
                 self.configure();
+                // Then there is no surface left to ask.
+                if self.loss.known() {
+                    return Drawn::Lost;
+                }
                 match self.surface.get_current_texture() {
                     CurrentSurfaceTexture::Success(frame)
                     | CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
                     _ => None,
                 }
             }
+            // All a device lost before says of itself. Any other mistake would
+            // have panicked.
+            CurrentSurfaceTexture::Validation => return Drawn::Lost,
             _ => None,
         };
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -371,7 +446,7 @@ impl Gpu {
             let size = self.size();
             let used = !panels.shapes.is_empty();
             if used {
-                self.draw_panels(&mut encoder, &panels, size);
+                self.draw_panels(&mut encoder, panels, size);
             }
             let view = frame.texture.create_view(&Default::default());
             let ui = self
@@ -396,6 +471,39 @@ impl Gpu {
             }
             None => Drawn::Nothing,
         }
+    }
+
+    pub fn draw(
+        &mut self,
+        picture: Option<(&Picture, u64, Place)>,
+        mut panels: Panels,
+        patience: Duration,
+    ) -> Drawn {
+        let loss = self.loss.clone();
+        let drawn = loss.unless_lost(|| self.put(picture, &mut panels, patience));
+        panels.textures.clear();
+        drawn.unwrap_or(Drawn::Lost)
+    }
+
+    /// As when the driver restarts.
+    #[cfg(debug_assertions)]
+    pub fn lose(&self) {
+        #[cfg(windows)]
+        // SAFETY: Windows has this call for trying what a restart does. The
+        // device stays there to be asked, and to be let go of.
+        unsafe {
+            use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
+            use windows::core::Interface;
+            if let Some(device) = self.device.as_hal::<wgpu::hal::api::Dx12>()
+                && let Ok(device) = device.raw_device().cast::<ID3D12Device5>()
+            {
+                device.RemoveDevice();
+                if device.GetDeviceRemovedReason().is_err() {
+                    return;
+                }
+            }
+        }
+        self.device.destroy();
     }
 
     fn draw_panels(&mut self, encoder: &mut wgpu::CommandEncoder, panels: &Panels, size: [u32; 2]) {

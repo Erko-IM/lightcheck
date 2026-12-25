@@ -24,6 +24,7 @@ use crate::write::{self, Depth, Plan};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -675,6 +676,8 @@ pub struct App {
     leaving: bool,
     /// When the screen was last asked whether HDR is on.
     looked: Instant,
+    /// When the graphics driver restarted, lately.
+    restarts: Vec<Instant>,
     trouble: Option<String>,
 }
 
@@ -709,6 +712,7 @@ impl App {
             listing: false,
             leaving: false,
             looked: Instant::now(),
+            restarts: Vec::new(),
             trouble: None,
         }
     }
@@ -1225,6 +1229,9 @@ impl App {
             picture = Some((pattern, 0, whole.place(pattern.size, pattern.turn, frame)));
         }
         let drawn = shown.gpu.draw(picture, panels, Duration::from_millis(12));
+        if drawn == Drawn::Lost {
+            return self.renew(events);
+        }
         if more || drawn == Drawn::Part {
             shown.window.request_redraw();
         }
@@ -1336,13 +1343,18 @@ impl App {
         if full {
             crate::display::begin_full_x11(&window);
         }
+        self.equip(window)
+    }
+
+    /// Makes what a window is drawn with.
+    fn equip(&mut self, window: Arc<Window>) -> Result<Shown, String> {
         self.core.display = Display::of(&window);
         let core = &mut self.core;
         let (settings, display) = (core.settings.clone(), core.display.clone());
         let wish = Wish {
             settings: &settings,
             display: &display,
-            full_screen: full,
+            full_screen: core.full_screen,
         };
         let gpu = Gpu::new(Arc::clone(&window), &wish, |route| core.look(route))?;
         core.system_converts = gpu.system_converts(&core.display);
@@ -1358,6 +1370,47 @@ impl App {
             Some(8192),
         );
         Ok(Shown { window, gpu, egui })
+    }
+
+    /// Once the graphics driver has restarted, draws on with what it is now.
+    /// The pictures read so far stay, and so do the place and the zoom.
+    fn renew(&mut self, events: &ActiveEventLoop) {
+        /// So many within a minute, and it is this picture or this app that
+        /// brings the driver down. Windows itself gives up at five.
+        const MOST: usize = 3;
+        let Some(Shown { window, gpu, egui }) = self.shown.take() else {
+            return;
+        };
+        // A window can be drawn on by one at a time. wgpu may panic over what a
+        // lost device leaves undone.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop((gpu, egui))));
+        self.restarts
+            .retain(|at| at.elapsed() < Duration::from_secs(60));
+        self.restarts.push(Instant::now());
+        let mut made = Err("it has done so several times within a minute".into());
+        if self.restarts.len() <= MOST {
+            // A new driver may take a moment to be there.
+            for _ in 0..10 {
+                let anew = AssertUnwindSafe(|| self.equip(Arc::clone(&window)));
+                made = catch_unwind(anew)
+                    .unwrap_or_else(|_| Err("the driver fails as it is being set up".into()));
+                if made.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        match made {
+            Ok(shown) => {
+                self.shown = Some(shown);
+                self.adapt();
+            }
+            Err(why) => {
+                let what = "The graphics driver has restarted, and lightcheck can't go on drawing";
+                self.trouble = Some(format!("{what}: {why}"));
+                events.exit();
+            }
+        }
     }
 
     /// What a key asks for. `ui::keys` has the list of them for people.
@@ -1394,10 +1447,6 @@ impl App {
                 NamedKey::Escape if !repeat => Act::Close,
                 NamedKey::F11 | NamedKey::Enter if !repeat => Act::FullScreen,
                 NamedKey::F1 if !repeat => Act::Keys,
-                // No keyboard has it, and tests/window.rs can't do this from
-                // outside.
-                #[cfg(debug_assertions)]
-                NamedKey::F24 => panic!("asked for by a key"),
                 _ => return None,
             },
             Pressed::Character(text) => match (text.to_lowercase().as_str(), command) {
@@ -1798,6 +1847,19 @@ impl ApplicationHandler<Event> for App {
                 ..
             } if event.state == ElementState::Pressed && !typing && !presses => {
                 let key = latin(&event.logical_key, event.physical_key);
+                // No keyboard has these, and tests/window.rs can't do this from
+                // outside.
+                #[cfg(debug_assertions)]
+                match key {
+                    Pressed::Named(NamedKey::F23) => {
+                        if let Some(shown) = &self.shown {
+                            shown.gpu.lose();
+                        }
+                        self.redraw();
+                    }
+                    Pressed::Named(NamedKey::F24) => panic!("asked for by a key"),
+                    _ => {}
+                }
                 if let Some(act) = App::meant(&self.core, self.modifiers, &key, event.repeat) {
                     self.act(act, events);
                 }
