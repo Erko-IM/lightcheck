@@ -44,15 +44,17 @@ Open a picture and the rest of its folder comes along: left and right go through
 
 On a Mac, macOS asks the first time you open a picture from Downloads, Desktop, Documents, a memory card or a network disk whether lightcheck may see that folder. It needs that to go on to the pictures next to yours. If you said no and changed your mind, turn it on in System Settings, Privacy & Security, Files & Folders. Folders macOS never asks about, like the inside of the Photos library, only open with Full Disk Access in the same place.
 
-- The wheel zooms to where the pointer is, dragging moves the picture, and a double-click goes between the whole picture and 100%. "0" shows all of it, "1" is 100%.
+- The wheel zooms to where the pointer is, dragging moves the picture, and a double-click goes between the whole picture and 100%. "+" and "-" zoom too, "0" shows all of it, "1" is 100%.
+- On a Mac's touchpad, pinching zooms, two fingers move a picture that is larger than the window, and a double tap with two fingers does what a double-click does. Two fingers move it under Wayland on Linux as well.
+- Down and space go on to the next picture like right does, up and backspace go back like left, and Home and End go to the first and last picture of the folder.
 - "f", Enter, F11 or the middle button is full screen. Esc goes back out of that, or out of whatever else is open, and with nothing open it closes lightcheck.
 - "r" turns the picture, "shift+r" the other way. That goes for looking at it and for converting, the file itself stays as it is.
 - "i" shows what the photo says about itself: camera, lens, exposure, place, and its colour space, plus the values under the pointer.
 - Page up and page down go through a file with several pictures in it.
 - Delete moves the file to the bin right away, without asking (on a Mac also command and backspace).
-- Right-click for copying the picture, showing the file in its folder, the bin, and the settings.
+- Right-click for copying the picture, showing the file in its folder, the bin, and the settings. Ctrl+c copies too (on a Mac command and c), and "o" opens other files.
 - Change a picture in another program and come back, and it shows what you saved there. New files in the folder turn up the same way.
-- "s" is the settings, "e" is converting.
+- "s" is the settings, "e" is converting, and ctrl+q or ctrl+w closes lightcheck (on a Mac with command instead of ctrl).
 
 ### Colours
 
@@ -66,7 +68,7 @@ Out of the box it uses the profile your system has for the screen the window is 
 
 A photo's own colour space is always honoured, and one that doesn't say is taken for sRGB, which you can change too.
 
-HDR photos and renders hold light that is brighter than white. With HDR on in Windows, that's how you see them. Any other screen ends at white, so there the brightest parts are rolled off instead of cut off, and the rest of the picture stays as it is. Converting one to a format that has no HDR, like JPEG, does the same.
+HDR photos and renders hold light that is brighter than white. For now that brightness is only shown on Windows, with HDR on. Everywhere else, also on a Mac whose screen goes brighter than white, the brightest parts are rolled off at white instead of cut off, and the rest of the picture stays as it is. Converting one to a format that has no HDR, like JPEG, does the same.
 
 ### Converting
 
