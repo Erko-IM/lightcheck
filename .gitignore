@@ -1,4 +1,5 @@
 /target
+/testdata/raw/
 .DS_Store
 lightcheck-setup.exe
 lightcheck.deb

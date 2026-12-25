@@ -23,6 +23,8 @@ mod pattern;
 mod picture;
 #[cfg(feature = "lab")]
 mod pixels;
+#[cfg(test)]
+mod rawtest;
 mod read;
 mod settings;
 #[cfg(feature = "lab")]

@@ -1,0 +1,27 @@
+# Raw files for src/rawtest.rs, one of each maker, two where it packs them in two
+# ways. `make raws` fetches them into testdata/raw. All are from
+# https://raw.pixls.us, given to the public domain (CC0) by who took them; the
+# number after the name is the file's there.
+#
+# After those, what each comes out as: its size as the sensor lies, its turn as
+# Exif counts it, its bits, whether it has a preview large enough to show first,
+# how much a pixel differs from the one beside it, in thousandths, and the mean
+# colour of each of six parts, the upper three first, in sRGB. They were written
+# down once the picture had been looked at beside the camera's own and those
+# other programs make of the file. When a change gives other numbers, and the
+# picture looks right, the test says what to put here.
+74abb0a113d075ad9887a058082f40dd2a938c4813a08474d82356f11a027778 canon-r6.cr3           4659 3408x2272 1 14 preview 24.6 a3827b 956a60 b59e8f 925543 936155 9c624e
+4b47ba27c0090efa091aaf99babc76d9a3e6f6f121b443d6c58c3ce7275cd770 canon-rebel-xt.cr2     1230 3456x2304 8 12 preview 51.9 445c4d 3e68b0 2c5eb7 31492f 7c93b2 80a1ef
+6c46f9854033e7623ebbb5de8c951df6762ca44f05d45035ccc5cb7e9f4e5692 nikon-d70s.nef         1117 3008x2000 1 12 preview 24.4 7ba5c0 7aa4c0 769bb6 7a8d95 778890 727f86
+196971ea960cfa6f5c0a19cebe515ac118e079c57ceeef850ab3a4995dc7d20f nikon-z5-2.nef         7737 3984x2656 1 14 preview 22.0 7ca9e4 74a4e2 72a1df 59676d 616c73 656f76
+a35ebb2fbec929daa5beb20d1ce5c15a8aac7b1a7a231455387f3df8a7442e07 sony-a7s.arw           1582 2768x1848 1 14 preview 27.0 d5d7d8 d0d2d5 c8cbcf 6a5e4f 746751 857c64
+9419d1408ebf850395e5dd563beb96309466546252caf541466034c9cb7e9724 fujifilm-x-s10.raf     4190 6240x4160 1 14 preview 17.3 777171 a59990 978c89 7b7579 7c7079 726e6d
+c24a103e579089ef845c347e08b7e969f574a1c9efdfde54af51f2e1a4fc0900 panasonic-lx7.rw2      7011 1984x1116 1 12 preview 74.9 665a4c 70635a a2aab6 8d753f 6f6240 6f7862
+ce44576886d214d194896c32bdd05881f25a23053455decc3da18c46fee96fad olympus-e-450.orf      5782 3648x2736 1 12 preview 50.7 b9bebc 7e8380 889298 353a1e 3a3c31 2c3017
+7fdcca2371bb07fbf9483fcb08e3b5ab093eca1ca3924cbc86d6863736c31153 leica-m8.dng           2988 3916x2634 1 8 none 56.2 8f9090 c1c0bf b8bab9 5d5344 867669 70655a
+e35ae4154a468be3154f5f462e884ba5941f010d3e8f23d347fbec14809f44d3 pentax-k10d.pef        2239 3872x2592 1 12 preview 32.0 28311e 778284 4b5644 6c7165 717372 50564f
+44508f7df4191aacaecb6461e1841dae002e5b71a4f95a00aa3f52d1c6d6bc5f sigma-dp1.x3f          1116 2640x1760 1 9 preview 93.0 909db6 9eacc2 90a4b7 606f82 667585 5d717f
+912401b21d9c0fd5fb1fa4ff824c16ed789b49d6915c08c09ccde6a4e60a41a6 phase-one-p20-plus.iiq 4367 4096x4093 6 16 preview 28.4 9b9a9b c6c5c4 b3b3b1 a8abb4 c8c8ca bbc0c6
+50bc64ee8cfbbfb6c0531e29ab428ff985506a16fe2d1d2e74656f21b54505f6 apple-iphone-xs.dng    3372 4032x3024 1 12 preview 43.7 a3a5a5 9f9e9d a1a2a3 686758 6c6a5d 7a7768
+191901b64412083146256ccebeacd954783f6c40a4556ef355a067915136159b gopro-hero5.gpr        936  4000x3000 2 14 none 27.0 bbbeba b0b2b5 788594 2f2f29 2e2e29 2a2a28
+d60bfd80bcb1f7b9c88b14a5e46ea27885bbf92d990ab30b3939288678fea0d9 minolta-dimage-5.mrw   7795 2048x1544 1 12 none 117.7 c8cdd4 aaaeb3 95989b 827e80 7a7a7e 656b74

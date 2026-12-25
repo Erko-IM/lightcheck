@@ -57,7 +57,7 @@ endif
 # Cargo.toml has it take in.
 export LIGHTCHECK_PACKAGING := $(CURDIR)/packaging
 
-.PHONY: check fmt licences packager rust tools ci ci.rust ci.lint ci.deps ci.workflows ci.scripts ci.committed hooks
+.PHONY: check fmt licences packager raws rust tools ci ci.rust ci.lint ci.deps ci.workflows ci.scripts ci.committed hooks
 
 ifeq ($(SYSTEM),macOS)
 .PHONY: app install dmg exe linux packages builder docker release ci.test.mac ci.test.linux ci.test.windows
@@ -151,14 +151,14 @@ packages: dmg exe linux
 # The tests on this Mac, and on Apple silicon the Intel build's too, under
 # Rosetta told to show AVX2 and the rest of its generation, which it hides
 # otherwise: so the code the decoders have for it runs as well.
-ci.test.mac: rust
-	$(CARGO_BIN)cargo test --locked
+ci.test.mac: rust raws
+	$(CARGO_BIN)cargo test --locked -- --include-ignored
 ifeq ($(shell uname -m),arm64)
 	@arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license \
 		|| { echo "Rosetta didn't install: sudo softwareupdate --install-rosetta --agree-to-license" >&2; exit 1; }
 	@$(CARGO_BIN)rustup target list --installed | grep -qx x86_64-apple-darwin \
 		|| $(CARGO_BIN)rustup target add x86_64-apple-darwin
-	env ROSETTA_ADVERTISE_AVX=1 $(CARGO_BIN)cargo test --locked --target x86_64-apple-darwin
+	env ROSETTA_ADVERTISE_AVX=1 $(CARGO_BIN)cargo test --locked --target x86_64-apple-darwin -- --include-ignored
 endif
 
 ci.rust: ci.lint ci.test.mac ci.test.linux ci.test.windows
@@ -229,9 +229,9 @@ install: exe
 	@echo "installed lightcheck, it's in the Start menu"
 
 .PHONY: ci.test.windows
-ci.test.windows: rust
+ci.test.windows: rust raws
 	cargo clippy --all-targets --locked -- -D warnings
-	cargo test --locked
+	cargo test --locked -- --include-ignored
 
 ci.rust: ci.lint ci.test.windows
 endif
@@ -322,9 +322,9 @@ install: linux
 # run as nobody, 65534 on every distro, whom a folder shut to everyone keeps
 # out.
 AS_NOBODY := --config 'target."cfg(unix)".runner = "setpriv --reuid 65534 --regid 65534 --clear-groups"'
-ci.test.linux: rust
+ci.test.linux: rust raws
 	$(CARGO_BIN)cargo clippy --all-targets --locked -- -D warnings
-	$(CARGO_BIN)cargo test --locked $(if $(filter 0,$(shell id -u)),$(AS_NOBODY))
+	$(CARGO_BIN)cargo test --locked $(if $(filter 0,$(shell id -u)),$(AS_NOBODY)) -- --include-ignored
 
 # The Windows build's lints, through MinGW as `make exe` builds it. Its tests
 # run on Windows only, in the CI workflow.
@@ -383,6 +383,25 @@ ci.committed:
 # The git hook lefthook.yml describes, once per clone.
 hooks: tools
 	$(MISE) x -- lefthook install
+
+# The raw files that src/rawtest.rs reads, as testdata/raw.txt lists them,
+# 120 MB: too large for the repository, and not in target, so that they stay
+# when that is emptied. Each is fetched once, and again if it isn't what the
+# list says. Without them `cargo test` leaves their tests out and says so.
+SHA256 := $(if $(filter macOS,$(SYSTEM)),shasum -a 256,sha256sum)
+raws:
+	@mkdir -p testdata/raw
+	@grep -v '^#' testdata/raw.txt | while read -r sum name number _; do \
+		file="testdata/raw/$$name"; \
+		echo "$$sum  $$file" | $(SHA256) -c >/dev/null 2>&1 && continue; \
+		echo "fetching $$name"; \
+		curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$$file.part" \
+			"https://raw.pixls.us/getfile.php/$$number/nice/$$name" \
+			&& echo "$$sum  $$file.part" | $(SHA256) -c >/dev/null \
+			&& mv "$$file.part" "$$file" && continue; \
+		echo "$$name didn't come from raw.pixls.us as testdata/raw.txt lists it, so the tests of raw files can't run" >&2; \
+		exit 1; \
+	done
 
 # The quick round while working: formatting, lints and this machine's tests.
 check: ci.lint
