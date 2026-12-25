@@ -574,6 +574,14 @@ impl Source {
         matches!(&self.kind, Kind::Curves([curve, ..]) if curve.at(1.0) > 1.01)
     }
 
+    /// Whether it is ProPhoto RGB, or light in its primaries, whatever the
+    /// file calls it.
+    pub fn is_prophoto(&self) -> bool {
+        let (own, wide) = (self.to_xyz.as_flattened(), prophoto());
+        let mut pairs = own.iter().zip(wide.as_flattened());
+        matches!(self.kind, Kind::Curves(_)) && pairs.all(|(a, b)| (a - b).abs() < 2e-3)
+    }
+
     /// A profile that says what space this is, for RGB: the file's own, or
     /// one made up for a space it said in another way. `None` for light
     /// brighter than white, and for ink.
@@ -657,10 +665,11 @@ impl Target {
 
     /// For RGB, as that is what pictures are written in.
     pub fn from_icc(icc: &[u8]) -> Option<Target> {
-        let profile = ColorProfile::new_from_slice(icc).ok()?;
-        if profile.color_space != DataColorSpace::Rgb {
+        // Told before it is read, as one for ink has megabytes of tables.
+        if icc.get(16..20) != Some(b"RGB ") {
             return None;
         }
+        let profile = ColorProfile::new_from_slice(icc).ok()?;
         let icc = icc.to_vec();
         if let Some(table) = FromXyz::new(&profile) {
             return Some(Target {

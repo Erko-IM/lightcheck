@@ -526,14 +526,13 @@ fn check(
         return Err("the new file has another number of frames".into());
     }
     let same = Plan {
-        space: Space::Automatic,
         longest: None,
         ..plan.clone()
     };
     // Through a profile's tables there is no way back to the very same values.
     let exact = matches!(back.full(), Full::Coded(..));
     if exact && !kind.loses(plan) && kind.colors != Colors::Light && sheet.bits <= 16 {
-        let again = Sheet::new(&back, &same, kind, 0, ask.stop)?;
+        let again = Sheet::back(&back, &same, kind, ask.stop)?;
         let comparable = again.bits == sheet.bits && again.channels == sheet.channels;
         let mut frames = again.frames().zip(sheet.frames());
         if comparable && !frames.all(|(new, old)| new.samples == old.samples) {
@@ -652,6 +651,31 @@ mod tests {
         kept.sort();
         assert!(kept == makes, "16 files, each with its own bytes");
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_space_picked_for_few_bits_reads_back_as_it_went_in() {
+        let folder = std::env::temp_dir().join(format!("lightcheck-wide-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut sheet = trial::sheet([40, 30], 3, 16, |i| i * 977);
+        sheet.icc = Named::ProPhoto.profile().encode().ok();
+        let stop = AtomicBool::new(false);
+        let from = folder.join("wide.tif");
+        let wide = tiff::encode(&sheet, &Plan::new("tiff"), &stop).unwrap();
+        fs::write(&from, wide).unwrap();
+        let job = Job {
+            from,
+            page: 0,
+            quarters: 0,
+        };
+        let plan = Plan {
+            space: Space::Named(Named::ProPhoto),
+            depth: Some(Depth::Eight),
+            ..Plan::new("png")
+        };
+        let made = convert(&job, None, &plan, Named::Srgb, &stop);
+        fs::remove_dir_all(&folder).unwrap();
+        made.unwrap();
     }
 
     #[test]

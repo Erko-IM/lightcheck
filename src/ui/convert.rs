@@ -5,8 +5,9 @@ use super::{QUIET, State};
 use crate::app::{Act, Core};
 use crate::convert::Batch;
 use crate::files;
-use crate::write::sheet::fitted;
-use crate::write::{Colors, Depth, KINDS, Keep, Loss, Plan, find};
+use crate::settings::Space;
+use crate::write::sheet::{fitted, own_space, raw_space};
+use crate::write::{Colors, Depth, KINDS, Keep, Kind, Loss, Plan, find};
 use egui::{ComboBox, DragValue, ProgressBar, RichText, ScrollArea, Slider, Ui, vec2};
 
 pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
@@ -126,13 +127,15 @@ fn plan(ui: &mut Ui, plan: &mut Plan, core: &Core) {
         });
     }
     match kind.colors {
-        Colors::Any | Colors::Hdr => space(
-            ui,
-            "into",
-            "Colour space",
-            &mut plan.space,
-            "The picture's own",
-        ),
+        Colors::Any | Colors::Hdr => {
+            let own = own(core, plan, kind);
+            space(ui, "into", "Colour space", &mut plan.space, &own);
+            if core.ui.all && plan.space == Space::Automatic {
+                let raw = raw_space(plan, kind);
+                let text = format!("Raw files have none and go into {raw}.");
+                ui.label(RichText::new(text).color(QUIET));
+            }
+        }
         Colors::Srgb => {
             ui.label(RichText::new("In sRGB, as this format can't say otherwise.").color(QUIET));
         }
@@ -196,6 +199,18 @@ fn plan(ui: &mut Ui, plan: &mut Plan, core: &Core) {
             (Keep::Nothing, "None"),
         ],
     );
+}
+
+/// A picture's own colour space by the name of what is written: not all have
+/// one that a file can hold. It is known once the picture itself is there, and
+/// not only one to look at until then.
+fn own(core: &Core, plan: &Plan, kind: &Kind) -> String {
+    let shown = core.shown.as_ref().map(|shown| &shown.picture);
+    match shown.filter(|picture| picture.real.is_none()) {
+        _ if core.ui.all => "Each picture's own".into(),
+        Some(picture) => format!("The picture's own: {}", own_space(picture, plan, kind)),
+        None => "The picture's own".into(),
+    }
 }
 
 fn running(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {

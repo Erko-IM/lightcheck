@@ -10,6 +10,7 @@ use crate::settings::Space;
 use crate::tags::Tags;
 use crate::xmp;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -72,12 +73,33 @@ impl Sheet {
         quarters: u8,
         stop: &AtomicBool,
     ) -> Result<Sheet, String> {
-        let depth = plan
-            .depth
-            .filter(|d| kind.depths.contains(d))
-            .unwrap_or_else(|| best_depth(picture.bits, picture.float, kind.depths));
-        let size = fitted(picture.size, plan.longest);
+        let depth = depth_for(picture, plan, kind);
         let to = destination(picture, plan, kind, depth)?;
+        Sheet::into(picture, plan, kind, quarters, depth, to, stop)
+    }
+
+    /// What a new file holds, value for value, to compare with what went into
+    /// it.
+    pub fn back(
+        picture: &Picture,
+        plan: &Plan,
+        kind: &Kind,
+        stop: &AtomicBool,
+    ) -> Result<Sheet, String> {
+        let depth = depth_for(picture, plan, kind);
+        Sheet::into(picture, plan, kind, 0, depth, To::Same, stop)
+    }
+
+    fn into(
+        picture: &Picture,
+        plan: &Plan,
+        kind: &Kind,
+        quarters: u8,
+        depth: Depth,
+        to: To,
+        stop: &AtomicBool,
+    ) -> Result<Sheet, String> {
+        let size = fitted(picture.size, plan.longest);
         let after = if kind.moves { &picture.next[..] } else { &[] };
         let alpha = kind.alpha && (picture.has_alpha() || after.iter().any(Picture::has_alpha));
         let make = |picture: &Picture| {
@@ -224,6 +246,14 @@ impl Sheet {
     }
 }
 
+fn depth_for(picture: &Picture, plan: &Plan, kind: &Kind) -> Depth {
+    picked(plan, kind).unwrap_or_else(|| best_depth(picture.bits, picture.float, kind.depths))
+}
+
+fn picked(plan: &Plan, kind: &Kind) -> Option<Depth> {
+    plan.depth.filter(|d| kind.depths.contains(d))
+}
+
 /// The depth to write a picture in that the user doesn't name: enough for
 /// all it has, where the format goes that far.
 pub fn best_depth(bits: u32, float: bool, offered: &[Depth]) -> Depth {
@@ -276,42 +306,89 @@ fn destination(picture: &Picture, plan: &Plan, kind: &Kind, depth: Depth) -> Res
     }
 }
 
-/// The space a picture stays in, or for one the file couldn't hold as it is,
-/// one with room for its colours: ink, Lab, light without a curve, and HDR.
+/// The space a picture stays in, or what it goes into instead.
 fn natural(picture: &Picture, kind: &Kind, depth: Depth) -> To {
-    let source = &picture.source;
-    let room = |depth: Depth| {
-        if depth.bits() > 8 {
-            Named::ProPhoto
-        } else {
-            Named::AdobeRgb
+    match (instead(picture, kind, depth), &picture.source.said) {
+        (Some(space), _) => To::Space(Target::named(space)),
+        (None, Said::Icc(icc)) if matches!(picture.full(), Full::Light(_)) => {
+            Target::from_icc(icc).map_or(To::Same, To::Space)
         }
-    };
-    match &source.said {
-        Said::Icc(icc) => match (picture.full(), Target::from_icc(icc)) {
-            (Full::Coded(..), _) => To::Same,
-            (Full::Light(_), Some(target)) => To::Space(target),
-            (Full::Light(_), None) => To::Space(Target::named(Named::AdobeRgb)),
-        },
+        _ => To::Same,
+    }
+}
+
+/// What the space is called that a picture goes into a file in where none is
+/// picked for it.
+pub fn own_space(picture: &Picture, plan: &Plan, kind: &Kind) -> String {
+    let space = instead(picture, kind, depth_for(picture, plan, kind));
+    space.map_or_else(|| picture.source.name.clone(), |space| space.name().into())
+}
+
+/// The same for raw files, whichever they are. In some formats it goes by how
+/// many bits a camera has, which are 12 or 14 in most.
+pub fn raw_space(plan: &Plan, kind: &Kind) -> String {
+    let [few, many] = [12, 14].map(|bits| {
+        let depth = picked(plan, kind).unwrap_or_else(|| best_depth(bits, false, kind.depths));
+        room(depth).name()
+    });
+    if few == many {
+        few.into()
+    } else {
+        format!("{few} or, with more than 12 bits, {many}")
+    }
+}
+
+/// The space with room for the most colours whose steps don't show at this
+/// depth.
+fn room(depth: Depth) -> Named {
+    match depth {
+        Depth::Eight => Named::AdobeRgb,
+        // Of what cameras see it leaves out about half as much as Adobe RGB,
+        // which does better with ink.
+        Depth::Ten | Depth::Twelve => Named::DisplayP3,
+        Depth::Sixteen | Depth::Float => Named::ProPhoto,
+    }
+}
+
+/// The space a picture's file says it is in, which light made of it needn't
+/// be in.
+fn said(picture: &Picture) -> Cow<'_, Source> {
+    let source = &picture.source;
+    match (&source.said, picture.full()) {
+        (Said::Icc(icc), Full::Light(_)) => {
+            Source::from_icc(icc).map_or(Cow::Borrowed(source), Cow::Owned)
+        }
+        _ => Cow::Borrowed(source),
+    }
+}
+
+/// One with room for the colours of a picture that a file couldn't hold as it
+/// is: ink, Lab, light without a curve, which is what a raw file makes, and
+/// HDR. And for ProPhoto RGB in fewer than 16 bits, whose steps would show.
+fn instead(picture: &Picture, kind: &Kind, depth: Depth) -> Option<Named> {
+    let source = &picture.source;
+    let coded = matches!(picture.full(), Full::Coded(..));
+    let deep = depth.bits() >= 16;
+    let room = room(depth);
+    let space = match &source.said {
+        Said::Icc(icc) => {
+            let kept = coded || Target::from_icc(icc).is_some();
+            (!kept).then_some(Named::AdobeRgb)
+        }
         Said::Cicp(_) if source.is_hdr() && kind.colors != Colors::Hdr => {
             // The screens it is made for have about these colours.
-            To::Space(Target::named(if depth == Depth::Eight {
-                Named::DisplayP3
-            } else {
-                Named::ProPhoto
-            }))
+            Some(if deep { room } else { Named::DisplayP3 })
         }
-        Said::Cicp(_) if matches!(picture.full(), Full::Coded(..)) => To::Same,
-        Said::Nothing(space) if matches!(picture.full(), Full::Coded(..)) => {
-            if *space == Named::Srgb {
-                To::Same
-            } else {
-                To::Space(Target::named(*space))
-            }
-        }
-        _ if matches!(picture.full(), Full::Coded(..)) && source.rgb_icc().is_some() => To::Same,
-        _ => To::Space(Target::named(room(depth))),
-    }
+        Said::Cicp(_) if coded => None,
+        Said::Nothing(space) if coded => (*space != Named::Srgb).then_some(*space),
+        Said::Otherwise if coded && source.rgb_icc().is_some() => None,
+        _ => Some(room),
+    };
+    let wide = match space {
+        Some(space) => space == Named::ProPhoto,
+        None => said(picture).is_prophoto(),
+    };
+    if wide && !deep { Some(room) } else { space }
 }
 
 /// The file's own values, only made more or fewer bits.
@@ -644,7 +721,7 @@ mod tests {
     use super::*;
     use crate::color::Kind;
     use crate::color::Table;
-    use crate::picture::About;
+    use crate::picture::{About, Level};
     use crate::write::{Keep, find};
 
     fn picture(
@@ -794,6 +871,88 @@ mod tests {
                 color::roll_off(&mut want, picture.peak);
                 assert!((got - want[0]).abs() < 0.01, "{got} {want:?}");
             }
+        }
+    }
+
+    /// Light in a space's primaries, as a raw file or Lab ends up.
+    fn light(source: Source, bits: u32) -> Picture {
+        let light = vec![[half::f16::from_f32(0.2); 4]; 64];
+        let full = Full::Light(Level {
+            size: [8, 8],
+            light,
+        });
+        let about = About {
+            bits,
+            ..About::default()
+        };
+        Picture::new([8, 8], source, full, about)
+    }
+
+    #[test]
+    fn the_space_named_for_a_picture_is_the_one_its_file_is_in() {
+        let raw = light(Source::linear(Named::ProPhoto), 14);
+        let coded = |space: Named| {
+            let mut picture = picture([8, 8], 16, space, |x, _| [x as u16 * 8000; 3]);
+            let icc = Source::named(space).rgb_icc().unwrap();
+            picture.source = Source::from_icc(&icc).unwrap();
+            picture
+        };
+        let (wide, own) = (coded(Named::ProPhoto), coded(Named::DisplayP3));
+        // As JPEG XL gives one that only a profile tells of.
+        let source = Source {
+            name: wide.source.name.clone(),
+            said: wide.source.said.clone(),
+            ..Source::linear(Named::Srgb)
+        };
+        let told = light(source, 16);
+        let hdr = light(Source::from_cicp(9, 16).unwrap(), 10);
+        for (picture, format, depth, want) in [
+            (&raw, "jpeg", None, "Adobe RGB"),
+            (&raw, "heic", None, "Display P3"),
+            (&raw, "jp2", Some(Depth::Twelve), "Display P3"),
+            (&raw, "png", None, "ProPhoto RGB"),
+            (&raw, "tiff", Some(Depth::Float), "ProPhoto RGB"),
+            (&wide, "jpeg", None, "Adobe RGB"),
+            (&wide, "png", Some(Depth::Eight), "Adobe RGB"),
+            (&wide, "avif", None, "Display P3"),
+            (&wide, "tiff", None, "ProPhoto RGB"),
+            (&told, "jpeg", None, "Adobe RGB"),
+            (&told, "heic", None, "Display P3"),
+            (&told, "jxl", None, "ProPhoto RGB"),
+            (&own, "jpeg", None, "Display P3"),
+            (&hdr, "jpeg", None, "Display P3"),
+            (&hdr, "jp2", None, "Display P3"),
+            (&hdr, "tiff", None, "ProPhoto RGB"),
+        ] {
+            let plan = Plan {
+                depth,
+                ..Plan::new(format)
+            };
+            let kind = find(format).unwrap();
+            assert_eq!(own_space(picture, &plan, kind), want, "{format}");
+            let icc = sheet(picture, &plan, 0).icc.unwrap();
+            assert_eq!(Source::from_icc(&icc).unwrap().name, want, "{format}");
+        }
+        for (format, depth, want) in [
+            ("jpeg", None, "Adobe RGB"),
+            ("heic", None, "Display P3"),
+            (
+                "jp2",
+                None,
+                "Display P3 or, with more than 12 bits, ProPhoto RGB",
+            ),
+            ("jp2", Some(Depth::Eight), "Adobe RGB"),
+            ("tiff", None, "ProPhoto RGB"),
+        ] {
+            let plan = Plan {
+                depth,
+                ..Plan::new(format)
+            };
+            let kind = find(format).unwrap();
+            assert_eq!(raw_space(&plan, kind), want, "{format}");
+            assert!(want.ends_with(&own_space(&raw, &plan, kind)), "{format}");
+            let few = light(Source::linear(Named::ProPhoto), 12);
+            assert!(want.starts_with(&own_space(&few, &plan, kind)));
         }
     }
 

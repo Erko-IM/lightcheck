@@ -63,5 +63,5 @@ pub fn read(bytes: Vec<u8>, plan: &Plan) -> Sheet {
         stop,
     };
     let picture = input.read(&ask).unwrap();
-    Sheet::new(&picture, plan, kind, 0, stop).unwrap()
+    Sheet::back(&picture, plan, kind, stop).unwrap()
 }

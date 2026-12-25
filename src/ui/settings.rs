@@ -176,6 +176,7 @@ pub fn space(ui: &mut Ui, id: &str, name: &str, value: &mut Space, automatic: &s
     };
     ComboBox::from_id_salt(id)
         .selected_text(text)
+        .truncate()
         .width(ui.available_width())
         .height(300.0)
         .show_ui(ui, |ui| {
