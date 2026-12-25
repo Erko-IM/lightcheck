@@ -237,30 +237,54 @@ fn only_colours_that_dont_fit_are_marked() {
     assert!(marked([0, 65_535, 0], Proof::from_icc(SCREEN)));
 }
 
-#[test]
-fn light_past_white_rolls_off_unless_the_screen_goes_there() {
-    const WIDE: usize = 64;
-    let bands = [0.1, 0.4, 1.0, 2.0, 4.0];
+const WIDE: usize = 64;
+
+/// Greys of so much light, side by side.
+fn bands(bands: &[f32]) -> Picture {
     let size = [WIDE * bands.len(), 32];
     let pixel = |i: usize| {
         let light = f16::from_f32(bands[i % size[0] / WIDE]);
         [light, light, light, f16::ONE]
     };
     let light = (0..size[0] * size[1]).map(pixel).collect();
-    let picture = Picture::new(
+    Picture::new(
         size,
         Source::linear(Named::Srgb),
         Full::Light(Level { size, light }),
         About::default(),
-    );
+    )
+}
+
+/// What a system that converts gets for each pixel, on a screen that goes so
+/// many times past white. White is 2.5 there.
+fn sent(picture: &Picture, room: f32, change: impl FnOnce(&mut Look)) -> Vec<[f32; 4]> {
+    let mut look = Look {
+        output: Output::Extended { white: 2.5, room },
+        ..look(Named::Srgb, None)
+    };
+    change(&mut look);
+    let (bytes, _) = at_full_size(picture, 0, look, wgpu::TextureFormat::Rgba16Float);
+    let (pixels, _) = bytes.as_chunks::<8>();
+    let half = |b: &[u8]| f16::from_le_bytes([b[0], b[1]]).to_f32();
+    pixels
+        .iter()
+        .map(|p| [0, 2, 4, 6].map(|i| half(&p[i..])))
+        .collect()
+}
+
+#[test]
+fn light_past_white_rolls_off_unless_the_screen_goes_there() {
+    let lights = [0.1, 0.4, 1.0, 2.0, 4.0];
+    let picture = bands(&lights);
     let middle = |band: usize| band * WIDE + WIDE / 2;
 
     let ends = look(Named::Srgb, None);
     let (bytes, _) = at_full_size(&picture, 0, ends, wgpu::TextureFormat::Rgb10a2Unorm);
     let got = ten_bits(&bytes);
     let screen = Screen::named(Named::Srgb);
-    for (band, want) in [0.1, 0.4, 0.755, 0.898, 1.0].into_iter().enumerate() {
-        let want = screen.encode(D50.map(|v| v * want))[0] * 1023.0;
+    let at_white = [0.1f32, 0.4, 0.755, 0.898, 1.0];
+    for (band, want) in at_white.into_iter().enumerate() {
+        let want = screen.encode(D50.map(|v| v * f64::from(want)))[0] * 1023.0;
         let got = got[middle(band)];
         assert!(
             (got[0] as f32 - want).abs() <= 1.0,
@@ -268,18 +292,43 @@ fn light_past_white_rolls_off_unless_the_screen_goes_there() {
         );
     }
 
-    let goes = Look {
-        output: Output::Extended {
-            white: 2.5,
-            past: true,
-        },
-        ..look(Named::Srgb, None)
-    };
-    let (bytes, _) = at_full_size(&picture, 0, goes, wgpu::TextureFormat::Rgba16Float);
-    for (band, light) in bands.into_iter().enumerate() {
-        let red = &bytes[middle(band) * 8..][..2];
-        let red = f16::from_le_bytes([red[0], red[1]]).to_f32();
-        assert!((red / 2.5 / light - 1.0).abs() < 2e-3, "{band}: {red}");
+    // On one with some of the room, light keeps up to half of that, and the
+    // brightest is as bright as it gets.
+    for (room, want) in [
+        (1.0, at_white),
+        (2.0, [0.1, 0.4, 1.0, 1.555, 2.0]),
+        (3.0, [0.1, 0.4, 1.0, 1.92, 3.0]),
+        (4.0, lights),
+        (f32::MAX, lights),
+    ] {
+        let got = sent(&picture, room, |_| ());
+        for (band, want) in want.into_iter().enumerate() {
+            let red = got[middle(band)][0] / 2.5;
+            assert!((red / want - 1.0).abs() < 2e-3, "{room}, {band}: {red}");
+        }
+    }
+}
+
+/// How bright the screen gets matters to nothing that ends at white: neither
+/// to the photos most are, nor to what is seen as another screen shows it.
+#[test]
+fn a_brighter_screen_changes_nothing_up_to_white() {
+    let photo = spread(Named::AdobeRgb);
+    assert_eq!(sent(&photo, 1.0, |_| ()), sent(&photo, 8.0, |_| ()));
+    let bright = bands(&[0.2, 1.0, 4.0]);
+    let there = |look: &mut Look| look.proof = Some(Arc::new(Proof::named(Named::Srgb)));
+    let got = sent(&bright, 8.0, there);
+    assert_eq!(got, sent(&bright, 1.0, there));
+    assert!(got.iter().flatten().all(|v| *v <= 2.5 * 1.001));
+}
+
+/// What the screen is bright enough for isn't lost on it.
+#[test]
+fn light_the_screen_has_is_not_marked() {
+    let warn = |look: &mut Look| look.warn = true;
+    let bright = bands(&[0.2, 1.0, 4.0]);
+    for room in [1.0, 2.0, 8.0, f32::MAX] {
+        assert_eq!(sent(&bright, room, warn), sent(&bright, room, |_| ()));
     }
 }
 

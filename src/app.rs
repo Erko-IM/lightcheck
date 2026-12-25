@@ -62,6 +62,9 @@ pub enum Event {
     /// Windows has taken this finger away from the window.
     #[cfg(windows)]
     Taken(u64),
+    /// The screens are not what they were.
+    #[cfg(target_os = "macos")]
+    Screens,
 }
 
 /// The pictures among all that was to be opened.
@@ -232,6 +235,8 @@ pub struct Core {
     /// How much of these spaces the screen shows, 0 to 1, if that is known.
     pub covers: Option<[(Named, f64); 3]>,
     pub system_converts: bool,
+    /// The picture is shown brighter than white, on a Mac's screen that is.
+    pub past_white: bool,
     pub problem: Option<String>,
     pub ui: ui::State,
     pub batch: Option<Batch>,
@@ -269,6 +274,7 @@ impl Core {
             route: None,
             covers: None,
             system_converts: false,
+            past_white: false,
             problem: None,
             ui: ui::State::default(),
             batch: None,
@@ -759,6 +765,8 @@ pub struct App {
     looked: Instant,
     /// When the graphics driver restarted, lately.
     restarts: Vec<Instant>,
+    #[cfg(target_os = "macos")]
+    _watcher: crate::display::MacWatcher,
     trouble: Option<String>,
 }
 
@@ -769,7 +777,13 @@ impl App {
         early: Rc<RefCell<Option<Vec<PathBuf>>>>,
     ) -> App {
         let loaded = proxy.clone();
+        #[cfg(target_os = "macos")]
+        let screens = proxy.clone();
         App {
+            #[cfg(target_os = "macos")]
+            _watcher: crate::display::MacWatcher::new(move || {
+                let _ = screens.send_event(Event::Screens);
+            }),
             saved: settings.clone(),
             core: Core::new(settings, move || {
                 let _ = loaded.send_event(Event::Loaded);
@@ -1331,6 +1345,14 @@ impl App {
         let drawn = shown.gpu.draw(picture, panels, Duration::from_millis(12));
         if drawn == Drawn::Lost {
             return self.renew(events);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Known only now, and the info says it.
+            let before = std::mem::replace(&mut self.core.past_white, shown.gpu.past_white());
+            if before != self.core.past_white {
+                shown.window.request_redraw();
+            }
         }
         if more || drawn == Drawn::Part {
             shown.window.request_redraw();
@@ -1925,6 +1947,16 @@ impl ApplicationHandler<Event> for App {
             }
             #[cfg(target_os = "macos")]
             Event::Windowed => self.put_back(),
+            #[cfg(target_os = "macos")]
+            Event::Screens => {
+                if self
+                    .shown
+                    .as_ref()
+                    .is_some_and(|shown| shown.gpu.outdated())
+                {
+                    self.redraw();
+                }
+            }
             Event::Say(text) => {
                 self.core.ui.say(text);
                 self.redraw();

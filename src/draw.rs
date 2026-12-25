@@ -31,8 +31,9 @@ pub enum Output {
     Extended {
         /// In what the system counts light in.
         white: f32,
-        /// The screen gets brighter than that.
-        past: bool,
+        /// How many times brighter than that the screen gets: 1 where it ends
+        /// there, and `f32::MAX` where that isn't known.
+        room: f32,
     },
 }
 
@@ -67,6 +68,9 @@ struct LookData {
     warn: u32,
     cube: u32,
     peak: f32,
+    room: f32,
+    /// Up to a multiple of 16 bytes, as the shader counts them.
+    rest: [u32; 3],
 }
 
 #[repr(C)]
@@ -184,6 +188,21 @@ impl Painter {
     pub fn set_look(&mut self, look: Look) {
         self.group = look_group(&self.device, &self.queue, &self.looks, &self.data, &look);
         self.look = look;
+    }
+
+    /// Takes on how much brighter than white the screen gets, which on a Mac
+    /// changes from one moment to the next.
+    #[cfg(target_os = "macos")]
+    pub fn set_room(&mut self, now: f32) {
+        if let Output::Extended { room, .. } = &mut self.look.output {
+            *room = now;
+        }
+    }
+
+    /// Whether a picture is seen on another screen here, or on paper.
+    #[cfg(target_os = "macos")]
+    pub fn previews(&self) -> bool {
+        self.look.proof.is_some()
     }
 
     /// A texture for this to draw from, as the tiles and the panels are.
@@ -450,10 +469,13 @@ impl Painter {
             proof: proof.map_or(0, |p| if p.cube.is_some() { 2 } else { 1 }),
             warn: look.warn.into(),
             cube: matches!(&look.output, Output::Screen(s) if s.cube.is_some()).into(),
-            peak: match &look.output {
-                Output::Extended { past: true, .. } => 0.0,
-                _ => scene.picture.map_or(1.0, |(picture, ..)| picture.peak),
+            peak: scene.picture.map_or(1.0, |(picture, ..)| picture.peak),
+            // What is previewed ends at its white, as paper does.
+            room: match &look.output {
+                Output::Extended { room, .. } if proof.is_none() => *room,
+                _ => 1.0,
             },
+            rest: [0; 3],
         }
     }
 }

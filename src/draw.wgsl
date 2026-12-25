@@ -18,9 +18,9 @@ struct Look {
     proof: u32,
     warn: u32,
     cube: u32,
-    // The picture's brightest light, white being 1, or 0 for a screen that
-    // goes past white itself.
+    // The picture's brightest light, and the screen's, white being 1.
     peak: f32,
+    room: f32,
 }
 
 @group(0) @binding(0) var<uniform> look: Look;
@@ -160,16 +160,18 @@ fn encoded(light: vec3f, at: vec2f) -> vec3f {
 
 fn outside(light: vec3f) -> bool {
     // Rounding on the way lands a hair past the edge; that isn't outside.
-    return any(light < vec3f(-0.002)) || (look.peak > 0.0 && any(light > vec3f(1.002)));
+    return any(light < vec3f(-0.002)) || any(light > vec3f(look.room + 0.002));
 }
 
-// By how much light past white is less on a screen that ends there. In
-// color.rs, `roll_off` does the same for files.
+// By how much light is less on a screen that ends before the picture's
+// brightest: from half of what the screen has on. In color.rs, `roll_off`
+// does the same for files, which end at white.
 fn rolled_off(light: vec3f) -> f32 {
-    let most = max(light.r, max(light.g, light.b));
-    if look.peak <= 1.0 || most <= 0.5 { return 1.0; }
+    let most = max(light.r, max(light.g, light.b)) / look.room;
+    let peak = look.peak / look.room;
+    if peak <= 1.0 || most <= 0.5 { return 1.0; }
     let over = most * 2.0 - 1.0;
-    let last = look.peak * 2.0 - 1.0;
+    let last = peak * 2.0 - 1.0;
     return (0.5 + 0.5 * over * (1.0 + over / (last * last)) / (1.0 + over)) / most;
 }
 

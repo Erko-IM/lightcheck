@@ -182,7 +182,7 @@ pub fn screen(core: &Core) -> String {
         } else {
             "the desktop"
         };
-        let hdr = if matches!(display.managed, Managed::Hdr { .. }) {
+        let hdr = if core.past_white || matches!(display.managed, Managed::Hdr { .. }) {
             ", HDR"
         } else {
             ""

@@ -56,8 +56,14 @@ impl Display {
 #[cfg(target_os = "macos")]
 mod system {
     use super::{Display, Managed};
+    use block2::RcBlock;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSBitsPerSampleFromDepth, NSScreen, NSView, NSWindow};
+    use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+    use objc2_app_kit::{
+        NSApplicationDidChangeScreenParametersNotification, NSBitsPerSampleFromDepth, NSScreen,
+        NSView, NSWindow,
+    };
+    use objc2_foundation::NSNotificationCenter;
     use std::sync::Arc;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
@@ -76,6 +82,48 @@ mod system {
         view.window()
     }
 
+    /// How many times brighter than white the screen gets at the moment, or
+    /// `None` for one that never does. It has more the darker it is set.
+    pub fn room(window: &Window) -> Option<f32> {
+        let screen = screen(window)?;
+        if screen.maximumPotentialExtendedDynamicRangeColorComponentValue() <= 1.0 {
+            return None;
+        }
+        let now = screen.maximumExtendedDynamicRangeColorComponentValue();
+        // A screen set up as a reference is exact only up to here, and 0 is
+        // for one that isn't.
+        let exact = screen.maximumReferenceExtendedDynamicRangeColorComponentValue();
+        let room = if exact > 0.0 { now.min(exact) } else { now };
+        Some(room.max(1.0) as f32)
+    }
+
+    /// Calls back whenever anything about the screens changes, how much
+    /// brighter than white they get too, for as long as it lives.
+    pub struct Watcher(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+    impl Watcher {
+        pub fn new(changed: impl Fn() + 'static) -> Watcher {
+            let block = RcBlock::new(move |_| changed());
+            // SAFETY: the name is AppKit's own constant, which it only ever
+            // sends from the main thread, and the block is kept by the center.
+            Watcher(unsafe {
+                NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                    Some(NSApplicationDidChangeScreenParametersNotification),
+                    None,
+                    None,
+                    &block,
+                )
+            })
+        }
+    }
+
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            // SAFETY: this is what `new` was given for it.
+            unsafe { NSNotificationCenter::defaultCenter().removeObserver(self.0.as_ref()) };
+        }
+    }
+
     pub fn of(window: &Window) -> Option<Display> {
         let screen = screen(window)?;
         let profile = screen.colorSpace().and_then(|space| space.ICCProfileData());
@@ -91,10 +139,12 @@ mod system {
 
 #[cfg(windows)]
 pub use system::handle;
+#[cfg(target_os = "macos")]
+pub use system::{
+    Watcher as MacWatcher, own as mac_window, room as mac_room, screen as mac_screen,
+};
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
-#[cfg(target_os = "macos")]
-pub use system::{own as mac_window, screen as mac_screen};
 
 #[cfg(windows)]
 mod system {

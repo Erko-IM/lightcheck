@@ -138,6 +138,10 @@ pub struct Gpu {
     panels: egui_wgpu::Renderer,
     /// What the panels are drawn on, the size of the window.
     sheet: Option<(wgpu::TextureView, wgpu::BindGroup, [u32; 2])>,
+    /// How bright the picture on the screen gets where it goes past white, and
+    /// how bright the screen was then, white being 1.
+    #[cfg(target_os = "macos")]
+    bright: Option<[f32; 2]>,
 }
 
 /// Puts the letters and symbols the panels need next on the GPU, and takes them
@@ -319,6 +323,8 @@ impl Gpu {
             painter,
             panels,
             sheet: None,
+            #[cfg(target_os = "macos")]
+            bright: None,
         };
         gpu.configure();
         Ok(gpu)
@@ -403,7 +409,7 @@ impl Gpu {
             if self.route.system {
                 // Wide colours need no brighter-than-white range, and asking
                 // for it makes the whole screen shift.
-                layer.setWantsExtendedDynamicRangeContent(false);
+                layer.setWantsExtendedDynamicRangeContent(self.bright.is_some());
             } else if let Some(space) =
                 crate::display::mac_screen(&self.window).and_then(|s| s.colorSpace())
             {
@@ -412,12 +418,46 @@ impl Gpu {
         }
     }
 
+    /// Asks for more than white while a picture has it, and takes on how much
+    /// of it there is by now. The screen takes a second or so to get there.
+    #[cfg(target_os = "macos")]
+    fn brighten(&mut self, picture: Option<&Picture>) {
+        let peak = picture.map_or(1.0, |picture| picture.peak);
+        let room = (peak > 1.0 && self.route.system && !self.painter.previews())
+            .then(|| crate::display::mac_room(&self.window))
+            .flatten();
+        let asked = self.bright.is_some();
+        self.bright = room.map(|room| [peak, room]);
+        self.painter.set_room(room.unwrap_or(1.0));
+        if asked != room.is_some() {
+            self.tag_layer();
+        }
+    }
+
+    /// Whether the picture on the screen would look different by now, as the
+    /// screen has more or less room above white than it was drawn for.
+    #[cfg(target_os = "macos")]
+    pub fn outdated(&self) -> bool {
+        self.bright.is_some_and(|[peak, before]| {
+            let now = crate::display::mac_room(&self.window).unwrap_or(1.0);
+            differs(peak, before, now)
+        })
+    }
+
+    /// Whether the picture on the screen is brighter than white there.
+    #[cfg(target_os = "macos")]
+    pub fn past_white(&self) -> bool {
+        self.bright.is_some_and(|[_, room]| room > 1.0)
+    }
+
     fn put(
         &mut self,
         picture: Option<(&Picture, u64, Place)>,
         panels: &mut Panels,
         patience: Duration,
     ) -> Drawn {
+        #[cfg(target_os = "macos")]
+        self.brighten(picture.map(|(picture, ..)| picture));
         let new = &mut panels.textures;
         upload(&mut self.panels, &self.device, &self.queue, new);
         let frame = match self.surface.get_current_texture() {
@@ -553,6 +593,13 @@ impl Gpu {
     }
 }
 
+/// Whether a picture that gets this bright looks different for the screen having
+/// this much room now. What there is past its peak changes nothing.
+#[cfg(any(target_os = "macos", test))]
+fn differs(peak: f32, before: f32, now: f32) -> bool {
+    now.min(peak) != before.min(peak)
+}
+
 /// Panels are drawn in plain sRGB, and turned into the screen's colours with
 /// the picture.
 const SHEET: TextureFormat = TextureFormat::Rgba8Unorm;
@@ -604,7 +651,10 @@ pub fn look(wish: &Wish, route: &Route, preview: bool, warn: bool) -> (Look, Opt
         };
         Output::Extended {
             white,
-            past: matches!(wish.display.managed, Managed::Hdr { .. }),
+            room: match wish.display.managed {
+                Managed::Hdr { .. } => f32::MAX,
+                _ => 1.0,
+            },
         }
     } else {
         let screen = gamut.get_or_insert_with(|| Arc::new(Screen::named(Named::Srgb)));
@@ -673,6 +723,12 @@ mod tests {
         assert!(known(&display).is_some_and(|part| part > 0.999));
         display.primaries = Some(Named::Srgb.primaries());
         assert!(known(&display).is_some_and(|part| (0.7..0.8).contains(&part)));
+    }
+
+    #[test]
+    fn a_picture_is_drawn_again_while_the_room_for_it_changes() {
+        assert!(differs(4.0, 1.2, 1.3) && differs(4.0, 3.9, 9.0) && differs(4.0, 9.0, 1.0));
+        assert!(!differs(4.0, 1.2, 1.2) && !differs(4.0, 4.0, 4.1) && !differs(4.0, 9.0, 8.0));
     }
 
     #[cfg(windows)]
