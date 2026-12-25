@@ -530,7 +530,8 @@ fn pattern(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
         panel.show(ui, |ui| {
             ui.set_max_width((room.width() - 30.0).min(460.0));
             ui.label("Each colour has two ramps. The upper one has the steps 8 bits give, the lower one those of 10.");
-            ui.label("Steps in the upper and none in the lower: 10 bits reach your eyes. The same steps in both: something on the way cuts them to 8.");
+            ui.label("If the steps in the lower one are finer, a quarter as wide and hard to see, 10 bits reach your eyes. If both have the same steps, something on the way cuts them to 8.");
+            ui.label("Photos come out smoother than either with \"Smooth gradients\" on in the settings.");
             ui.label(RichText::new(facts::screen(core)).color(QUIET));
             if core.display.manageable {
                 settings::manage(ui, core, acts);

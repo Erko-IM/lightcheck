@@ -72,7 +72,7 @@ Out of the box it uses the profile your system has for the screen the window is 
 
 Either way your graphics driver has to send the screen 10 bits a colour (in NVIDIA's control panel under Change resolution, "Output color depth"). Where neither way is there, lightcheck sends 8 bits from a window and spreads the rounding, so that skies stay smooth, and all 10 in full screen, where the picture goes to the screen directly. macos does 10 bits in windows too, and so does Linux with Wayland, if the screen and driver do.
 
-"t" shows a test for it: four dark ramps, grey, red, green and blue, each in two strips, the upper one with the steps of 8 bits and the lower one with those of 10. If both strips look the same, 10 bits don't make it to your screen.
+"t" shows a test for it: four dark ramps, grey, red, green and blue, each in two strips, the upper one with the steps of 8 bits and the lower one with those of 10, which are a quarter as wide and hard to see, but there. If both strips look the same, 10 bits don't make it to your screen.
 
 "p" shows the picture the way another screen or a printer would, by whichever space or ICC profile you pick, and "g" marks the colours that don't fit there.
 

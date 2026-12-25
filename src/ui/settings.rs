@@ -26,6 +26,9 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
                 "Automatic, from the system",
             );
         }
+        if new.screen == Space::Named(Named::DciP3) {
+            ui.label("DCI-P3 is for cinema projectors. For a monitor sold as DCI-P3, Automatic or Display P3 is right.");
+        }
         let ours = core.route.is_none_or(|route| !route.system);
         let unknown = new.screen == Space::Automatic && ours && core.display.unknown();
         let own = unknown && core.display.own().is_some();

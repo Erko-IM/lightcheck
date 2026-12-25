@@ -1,6 +1,7 @@
 //! A picture that tells 10 bits from 8: slow ramps, each once in the steps 8
-//! bits have and right below in those 10 have. With 10 bits all the way to
-//! the screen, only the upper one of each pair shows its steps.
+//! bits have and right below in those 10 have. With 10 bits all the way to the
+//! screen, the lower one of each pair has steps a quarter as wide, and hard to
+//! see.
 
 use crate::color::{Source, Table};
 use crate::picture::{About, Alpha, Coded, Full, Picture, Sample};
