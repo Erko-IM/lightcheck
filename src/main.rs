@@ -28,6 +28,8 @@ mod loader;
 #[cfg(target_os = "macos")]
 mod memory;
 mod open_with;
+#[cfg(windows)]
+mod opengl;
 mod pattern;
 mod picture;
 #[cfg(feature = "lab")]

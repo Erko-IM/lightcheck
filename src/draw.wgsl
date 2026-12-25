@@ -120,12 +120,13 @@ fn filtered(at: vec2f, bounds: vec4f, reach: f32) -> vec4f {
 
 // The picture's light with its gain map, at a place in it.
 fn gained(pixel: vec4f, place: vec2f) -> vec3f {
-    let last = vec2f(textureDimensions(stops, look.halved)) - 1.0;
+    // OpenGL takes the number of a level with a sign only.
+    let level = i32(look.halved);
+    let last = vec2f(textureDimensions(stops, level)) - 1.0;
     let at = clamp(place * (last + 1.0) - 0.5, vec2f(0.0), last);
     let low = vec2i(at);
     let high = min(low + 1, vec2i(last));
     let part = fract(at);
-    let level = look.halved;
     let above = mix(
         textureLoad(stops, low, level),
         textureLoad(stops, vec2i(high.x, low.y), level),

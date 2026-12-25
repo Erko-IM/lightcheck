@@ -1936,6 +1936,7 @@ dependencies = [
  "filtra_types",
  "flashraw",
  "flate2",
+ "glow",
  "half",
  "heifer",
  "heifer-av1-dec",

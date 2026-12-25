@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{BOOL, HSTRING, PCWSTR};
 
 /// Asks for something again and again until it is there.
 fn wait<T>(seconds: u64, mut ask: impl FnMut() -> Option<T>) -> Option<T> {
@@ -138,6 +138,38 @@ impl Shot {
     }
 }
 
+/// How many windows of a program, the ones nobody sees included, leave Windows
+/// without an answer. One is enough for the program to hang when the keyboard
+/// changes its language, and for others to wait on it.
+fn deaf(program: u32) -> usize {
+    unsafe extern "system" fn each(window: HWND, to: LPARAM) -> BOOL {
+        let (mut of, mut said) = (0, 0);
+        // SAFETY: `to` is what `EnumWindows` was given below, and the rest is
+        // numbers.
+        unsafe {
+            let (program, deaf) = &mut *(to.0 as *mut (u32, usize));
+            GetWindowThreadProcessId(window, Some(&raw mut of));
+            if of == *program {
+                let answer = SendMessageTimeoutW(
+                    window,
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_NORMAL,
+                    5000,
+                    Some(&raw mut said),
+                );
+                *deaf += usize::from(answer.0 == 0);
+            }
+        }
+        true.into()
+    }
+    let mut all = (program, 0);
+    // SAFETY: `all` is there until the call is over.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
+    all.1
+}
+
 /// One test at a time has the screen.
 static SCREEN: Mutex<()> = Mutex::new(());
 
@@ -176,12 +208,26 @@ impl Drop for App {
 
 #[test]
 fn a_picture_gets_to_the_screen() {
+    gets_to_the_screen("automatic", "");
+}
+
+/// Asked for by hand, 10 bits in a window are tried on any Windows, with
+/// OpenGL. Without a driver that has them, it is the same as ever.
+#[test]
+fn a_picture_gets_to_the_screen_in_ten_bits() {
+    gets_to_the_screen("ten", "ten-");
+}
+
+fn gets_to_the_screen(depth: &str, name: &str) {
     let _screen = SCREEN.lock();
     if nobody_sees() {
         return;
     }
-    let folder = std::env::temp_dir().join(format!("lightcheck-window-{}", std::process::id()));
-    fs::create_dir_all(&folder).unwrap();
+    let folder = format!("lightcheck-window-{name}{}", std::process::id());
+    let folder = std::env::temp_dir().join(folder);
+    let settings_file = folder.join("lightcheck").join("settings.toml");
+    fs::create_dir_all(settings_file.parent().unwrap()).unwrap();
+    fs::write(&settings_file, format!("depth = \"{depth}\"\n")).unwrap();
     // Larger than any window, so that it always fills one from top to bottom.
     let side = 2400;
     let quarter = |i: usize| i % side / (side / 2) + i / side / (side / 2) * 2;
@@ -206,7 +252,8 @@ fn a_picture_gets_to_the_screen() {
     // SAFETY: a window and numbers.
     unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, still) }.unwrap();
 
-    let fills = |not: [usize; 2], name: &str| {
+    let fills = |not: [usize; 2], shot: &str| {
+        let name = &format!("{name}{shot}");
         let there = wait(30, || {
             Some(Shot::of(window)).filter(|shot| shot.size != not && shot.wrong().is_empty())
         });
@@ -228,7 +275,8 @@ fn a_picture_gets_to_the_screen() {
     fills(size, "window-flat.png");
 
     let press_s = || press(window, 0x53, 0x1f);
-    let settings = |name: &str| {
+    let settings = |shot: &str| {
+        let name = &format!("{name}{shot}");
         press_s();
         // The picture makes room for them, while a window that isn't drawn on
         // has nothing red.
@@ -255,16 +303,16 @@ fn a_picture_gets_to_the_screen() {
         fills([0; 2], "window-renewed.png");
     }
 
+    assert_eq!(deaf(app.0.id()), 0, "windows that answer nothing");
+
     // What another window saves in the meantime stays, as nothing was changed
     // in this one.
-    let settings = folder.join("lightcheck").join("settings.toml");
-    fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    fs::write(&settings, "dither = false\n").unwrap();
+    fs::write(&settings_file, "dither = false\n").unwrap();
     // SAFETY: a message without anything in it.
     unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
     let end = wait(20, || app.0.try_wait().unwrap());
     assert!(end.expect("a closed window ends it").success());
-    let kept = fs::read_to_string(&settings).unwrap();
+    let kept = fs::read_to_string(&settings_file).unwrap();
     assert!(
         kept.contains("dither = false") && kept.contains("[window]"),
         "{kept}"

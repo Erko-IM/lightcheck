@@ -59,12 +59,7 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
                     (Depth::Ten, "10"),
                 ],
             );
-            // Nobody sets that on a Mac, which says 8 of screens that take 10.
-            if cfg!(windows)
-                && let Some(bits) = core.display.bits.filter(|&bits| bits < 10)
-            {
-                ui.label(format!("The graphics card sends this screen {bits} bits a colour. If the screen takes 10, that is set in the card's own control panel."));
-            }
+            narrow(ui, core);
         }
         manage(ui, core, acts);
         if choice {
@@ -150,9 +145,6 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         );
         ui.checkbox(&mut new.fade, "Hide the buttons when the pointer rests");
         ui.checkbox(&mut new.full_screen, "Open pictures in full screen");
-        if cfg!(windows) && ours && !core.display.manageable {
-            ui.label(RichText::new("That gets all 10 bits a colour to the screen, which Windows doesn't let through from a window.").color(QUIET));
-        }
         ui.add_space(12.0);
         if ui.button("Back to the defaults").clicked() {
             let Settings {
@@ -187,6 +179,19 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
     });
     if new != core.settings {
         acts.push(Act::Apply(Box::new(new)));
+    }
+}
+
+/// Why 10 bits don't get to the screen from a window, where that is so.
+pub fn narrow(ui: &mut Ui, core: &Core) {
+    // Nobody sets that on a Mac, which says 8 of screens that take 10.
+    if cfg!(windows)
+        && let Some(bits) = core.display.bits.filter(|&bits| bits < 10)
+    {
+        ui.label(format!("The graphics card sends this screen {bits} bits a colour. If the screen takes 10, that is set in the card's own control panel."));
+    }
+    if let Some(why) = &core.narrow {
+        ui.label(RichText::new(why).color(QUIET));
     }
 }
 

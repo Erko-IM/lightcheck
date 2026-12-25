@@ -7,11 +7,11 @@
 use crate::color::{Kind, Named, Source};
 use crate::convert::{Batch, Job, Work};
 use crate::default_app::{self, Standing};
-use crate::display::Display;
+use crate::display::{Display, Managed};
 use crate::draw::{self, Look};
 use crate::files;
 use crate::folder;
-use crate::gpu::{self, Drawn, Gpu, Panels, Route, Wish};
+use crate::gpu::{self, Drawn, Gpu, On, Panels, Route, Wish};
 use crate::loader::{self, Key, Loaded, Loader};
 use crate::open_with;
 use crate::pattern;
@@ -239,6 +239,13 @@ pub struct Core {
     /// How much of these spaces the screen shows, 0 to 1, if that is known.
     pub covers: Option<[(Named, f64); 3]>,
     pub system_converts: bool,
+    /// The window is drawn on a canvas, by OpenGL.
+    pub canvas: bool,
+    /// Why only 8 bits a colour get through from a window, where it is Windows
+    /// that is in the way.
+    pub narrow: Option<String>,
+    /// Why the graphics driver has none that 10 bits would get through from.
+    no_canvas: Option<String>,
     /// The picture is shown brighter than white.
     pub past_white: bool,
     pub problem: Option<String>,
@@ -277,6 +284,9 @@ impl Core {
             route: None,
             covers: None,
             system_converts: false,
+            canvas: false,
+            narrow: None,
+            no_canvas: None,
             past_white: false,
             problem: None,
             ui: ui::State::default(),
@@ -301,6 +311,34 @@ impl Core {
             display: &self.display,
             full_screen: self.full_screen,
         }
+    }
+
+    /// Notes what becomes of the colours by way of this.
+    fn drawn_with(&mut self, gpu: &Gpu) {
+        self.system_converts = gpu.system_converts(&self.display);
+        self.canvas = gpu.has_canvas();
+        self.narrow = self.why_narrow();
+    }
+
+    /// What to say of 10 bits in a window on Windows, unless they get through,
+    /// or it is the graphics card that sends fewer.
+    fn why_narrow(&self) -> Option<String> {
+        if !cfg!(windows) {
+            return None;
+        }
+        let display = &self.display;
+        let sends = display.bits.is_none_or(|bits| bits >= 10);
+        let settled = self.canvas || display.managed != Managed::No || display.manageable;
+        if settled || !sends || self.settings.depth == crate::settings::Depth::Eight {
+            return None;
+        }
+        Some(if let Some(why) = &self.no_canvas {
+            format!("Only 8 bits get through from a window here, and all 10 in full screen: {why}.")
+        } else if gpu::canvas_wanted(&self.wish()) {
+            "10 bits get through from a window once lightcheck is closed and opened again.".into()
+        } else {
+            "Windows only lets 10 bits through in full screen, or with HDR or automatic colour management on.".into()
+        })
     }
 
     pub fn look(&mut self, route: &Route) -> Look {
@@ -762,6 +800,9 @@ pub struct App {
     looked: Instant,
     /// When the graphics driver restarted, lately.
     restarts: Vec<Instant>,
+    /// The window has been drawn on by its own surface, after which Windows
+    /// has no canvas on it.
+    on_surface: bool,
     #[cfg(target_os = "macos")]
     _watcher: crate::display::MacWatcher,
     trouble: Option<String>,
@@ -813,6 +854,7 @@ impl App {
             leaving: false,
             looked: Instant::now(),
             restarts: Vec::new(),
+            on_surface: false,
             trouble: None,
         }
     }
@@ -1206,12 +1248,8 @@ impl App {
     fn adapt(&mut self) {
         let Some(shown) = &mut self.shown else { return };
         self.screen = shown.window.current_monitor();
-        let mut display = Display::of(&shown.window);
-        if display.unknown() {
-            display.primaries = shown.gpu.primaries();
-        }
-        self.core.display = display;
-        self.core.system_converts = shown.gpu.system_converts(&self.core.display);
+        self.core.display = Display::all_of(&shown.window);
+        self.core.drawn_with(&shown.gpu);
         let route = {
             let wish = self.core.wish();
             shown.gpu.route_for(&wish)
@@ -1383,9 +1421,12 @@ impl App {
             .chain(moves)
             .min()
             .unwrap_or(Duration::MAX);
-        if drawn == Drawn::Nothing {
+        const WHILE: Duration = Duration::from_millis(250);
+        match drawn {
             // Out of sight, no screen sets the pace.
-            delay = delay.max(Duration::from_millis(250));
+            Drawn::Nothing => delay = delay.max(WHILE),
+            Drawn::Refused => delay = WHILE,
+            _ => {}
         }
         if delay.is_zero() {
             shown.window.request_redraw();
@@ -1491,12 +1532,15 @@ impl App {
         if full {
             crate::display::begin_full_x11(&window);
         }
-        self.equip(window)
+        self.equip(window, false)
     }
 
     /// Makes what a window is drawn with.
-    fn equip(&mut self, window: Arc<Window>) -> Result<Shown, String> {
-        self.core.display = Display::of(&window);
+    ///
+    /// `again` is for one that had a canvas until the driver restarted, and may
+    /// have to wait for the next.
+    fn equip(&mut self, window: Arc<Window>, again: bool) -> Result<Shown, String> {
+        self.core.display = Display::all_of(&window);
         let core = &mut self.core;
         let (settings, display) = (core.settings.clone(), core.display.clone());
         let wish = Wish {
@@ -1504,8 +1548,15 @@ impl App {
             display: &display,
             full_screen: core.full_screen,
         };
-        let gpu = Gpu::new(Arc::clone(&window), &wish, |route| core.look(route))?;
-        core.system_converts = gpu.system_converts(&core.display);
+        let on = match !self.on_surface && gpu::canvas_wanted(&wish) {
+            true if again => On::OnlyCanvas,
+            true => On::Canvas,
+            false => On::Surface,
+        };
+        let gpu = Gpu::new(Arc::clone(&window), &wish, on, |route| core.look(route))?;
+        self.on_surface |= !gpu.has_canvas();
+        core.no_canvas = gpu.no_canvas.clone().or(core.no_canvas.take());
+        core.drawn_with(&gpu);
         let context = egui::Context::default();
         ui::style(&context);
         let scale = Some(window.scale_factor() as f32);
@@ -1529,6 +1580,11 @@ impl App {
         let Some(Shown { window, gpu, egui }) = self.shown.take() else {
             return;
         };
+        let had_canvas = gpu.has_canvas();
+        if had_canvas && gpu.no_canvas.is_some() {
+            self.core.no_canvas = gpu.no_canvas.clone();
+            self.on_surface = true;
+        }
         // A window can be drawn on by one at a time. wgpu may panic over what a
         // lost device leaves undone.
         let _ = catch_unwind(AssertUnwindSafe(|| drop((gpu, egui))));
@@ -1538,8 +1594,9 @@ impl App {
         let mut made = Err("it has done so several times within a minute".into());
         if self.restarts.len() <= MOST {
             // A new driver may take a moment to be there.
-            for _ in 0..10 {
-                let anew = AssertUnwindSafe(|| self.equip(Arc::clone(&window)));
+            for i in 0..10 {
+                let again = had_canvas && i < 5;
+                let anew = AssertUnwindSafe(|| self.equip(Arc::clone(&window), again));
                 made = catch_unwind(anew)
                     .unwrap_or_else(|_| Err("the driver fails as it is being set up".into()));
                 if made.is_ok() {
@@ -1554,7 +1611,7 @@ impl App {
                 self.adapt();
             }
             Err(why) => {
-                let what = "The graphics driver has restarted, and lightcheck can't go on drawing";
+                let what = "The graphics driver doesn't let lightcheck go on drawing";
                 self.trouble = Some(format!("{what}: {why}"));
                 events.exit();
             }

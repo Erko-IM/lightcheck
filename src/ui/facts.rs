@@ -216,7 +216,8 @@ pub fn screen(core: &Core) -> String {
     } else {
         8
     };
-    format!("{name}, {bits} bits, colours matched to {profile}")
+    let way = if core.canvas { " through OpenGL" } else { "" };
+    format!("{name}, {bits} bits{way}, colours matched to {profile}")
 }
 
 #[cfg(test)]

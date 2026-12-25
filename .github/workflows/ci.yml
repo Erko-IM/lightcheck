@@ -48,8 +48,8 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install --no-self-update
       # The tests draw, and a runner has no graphics card.
-      - name: Vulkan in software
-        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      - name: Vulkan and OpenGL in software
+        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
       - name: Lints and tests on Linux
         run: make ci.test.linux
 

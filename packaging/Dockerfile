@@ -6,6 +6,7 @@ ARG TARGETARCH
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl file gcc-mingw-w64-x86-64 nsis libvulkan1 mesa-vulkan-drivers \
+        libegl1 libgl1-mesa-dri \
     && rm -rf /var/lib/apt/lists/*
 
 # On an Apple silicon Mac the container is arm64, and the Linux packages are

@@ -28,9 +28,9 @@
 #   winget install --id Rustlang.Rustup -e
 #   winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 # On Linux, set up a C compiler, curl and file once, MinGW and NSIS for the
-# exe, and for the tests, which draw, Vulkan and a driver that needs no
-# graphics card, on Debian or Ubuntu with:
-#   sudo apt-get install -y build-essential curl file gcc-mingw-w64-x86-64 nsis libvulkan1 mesa-vulkan-drivers
+# exe, and for the tests, which draw, Vulkan and OpenGL and drivers that need
+# no graphics card, on Debian or Ubuntu with:
+#   sudo apt-get install -y build-essential curl file gcc-mingw-w64-x86-64 nsis libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri
 PACKAGER_VERSION := 0.11.8
 APPS ?= /Applications
 
@@ -328,11 +328,13 @@ install: linux
 
 # The lints and tests on Linux. Under root, as in a Mac's container, the tests
 # run as nobody, 65534 on every distro, whom a folder shut to everyone keeps
-# out.
+# out. Those that draw run with OpenGL as well, which takes the same shaders
+# in a language of its own.
 AS_NOBODY := --config 'target."cfg(unix)".runner = "setpriv --reuid 65534 --regid 65534 --clear-groups"'
 ci.test.linux: rust raws
 	$(CARGO_BIN)cargo clippy --all-targets --locked -- -D warnings
 	$(CARGO_BIN)cargo test --locked $(if $(filter 0,$(shell id -u)),$(AS_NOBODY)) -- --include-ignored
+	WGPU_BACKEND=gl $(CARGO_BIN)cargo test --locked $(if $(filter 0,$(shell id -u)),$(AS_NOBODY)) drawtest
 
 # The Windows build's lints, through MinGW as `make exe` builds it. Its tests
 # run on Windows only, in the CI workflow.

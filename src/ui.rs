@@ -534,8 +534,8 @@ fn pattern(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
             ui.label(RichText::new(facts::screen(core)).color(QUIET));
             if core.display.manageable {
                 settings::manage(ui, core, acts);
-            } else if cfg!(windows) && !core.full_screen {
-                ui.label(RichText::new("Windows only lets 10 bits through in full screen, or with HDR or automatic colour management on.").color(QUIET));
+            } else if !core.full_screen {
+                settings::narrow(ui, core);
             }
             ui.horizontal(|ui| {
                 if ui.button("Close").clicked() {

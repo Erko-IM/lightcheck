@@ -18,13 +18,15 @@ fn gpu() -> (wgpu::Device, wgpu::Queue) {
 }
 
 fn open_gpu() -> (wgpu::Device, wgpu::Queue) {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    // WGPU_BACKEND=gl is for the drawing done by OpenGL.
+    let wanted = wgpu::InstanceDescriptor::new_without_display_handle();
+    let instance = wgpu::Instance::new(wanted.with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .expect("a GPU to test on");
     pollster::block_on(adapter.request_device(&Default::default())).expect("a GPU to test on")
 }
 
-fn look(space: Named, levels: Option<u32>) -> Look {
+pub fn look(space: Named, levels: Option<u32>) -> Look {
     look_on(Screen::named(space), levels)
 }
 
@@ -40,7 +42,11 @@ fn look_on(screen: Screen, levels: Option<u32>) -> Look {
     }
 }
 
-fn sixteen(size: [usize; 2], space: Named, value: impl Fn(usize, usize) -> [u16; 3]) -> Picture {
+pub fn sixteen(
+    size: [usize; 2],
+    space: Named,
+    value: impl Fn(usize, usize) -> [u16; 3],
+) -> Picture {
     let mut bytes = Vec::with_capacity(size[0] * size[1] * 6);
     for y in 0..size[1] {
         for x in 0..size[0] {
@@ -89,7 +95,7 @@ fn drawn(
 }
 
 /// A picture with this number in a window of its size.
-fn scene_of(picture: &Picture, id: u64, quarters: u8, zoom: f64) -> (Scene<'_>, [u32; 2]) {
+pub fn scene_of(picture: &Picture, id: u64, quarters: u8, zoom: f64) -> (Scene<'_>, [u32; 2]) {
     let view = View {
         zoom: Zoom::By(zoom),
         quarters,
@@ -114,7 +120,7 @@ fn scene_of(picture: &Picture, id: u64, quarters: u8, zoom: f64) -> (Scene<'_>, 
     (scene, size)
 }
 
-fn ten_bits(bytes: &[u8]) -> Vec<[u32; 3]> {
+pub fn ten_bits(bytes: &[u8]) -> Vec<[u32; 3]> {
     let (pixels, _) = bytes.as_chunks();
     pixels
         .iter()

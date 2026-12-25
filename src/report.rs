@@ -174,22 +174,27 @@ fn date(since_1970: Duration) -> String {
     )
 }
 
+/// The version of Windows, and its build, which alone tells 11 from 10.
+#[cfg(windows)]
+pub fn windows() -> [u32; 3] {
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    let mut about = Default::default();
+    // SAFETY: only fills in what it is given.
+    let _ = unsafe { RtlGetVersion(&raw mut about) };
+    [
+        about.dwMajorVersion,
+        about.dwMinorVersion,
+        about.dwBuildNumber,
+    ]
+}
+
 fn system() -> String {
     #[cfg(target_os = "macos")]
     let version = objc2_foundation::NSProcessInfo::processInfo()
         .operatingSystemVersionString()
         .to_string();
     #[cfg(windows)]
-    let version = {
-        use windows::Wdk::System::SystemServices::RtlGetVersion;
-        let mut about = Default::default();
-        // SAFETY: only fills in what it is given.
-        let _ = unsafe { RtlGetVersion(&raw mut about) };
-        format!(
-            "{}.{}.{}",
-            about.dwMajorVersion, about.dwMinorVersion, about.dwBuildNumber
-        )
-    };
+    let version = windows().map(|part| part.to_string()).join(".");
     #[cfg(all(unix, not(target_os = "macos")))]
     let version = {
         let about = fs::read_to_string("/etc/os-release").unwrap_or_default();

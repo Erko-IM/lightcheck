@@ -4,6 +4,8 @@
 use crate::color::{Named, Proof, Screen};
 use crate::display::{Display, Managed};
 use crate::draw::{Look, Output, Painter, Scene};
+#[cfg(windows)]
+use crate::opengl::{Canvas, ResetStatus};
 use crate::picture::Picture;
 use crate::report;
 use crate::settings::{Converter, Depth, Settings, Space};
@@ -73,9 +75,9 @@ pub fn route(wish: &Wish, offers: impl Fn(TextureFormat, SurfaceColorSpace) -> b
         };
     }
     // Windows draws windows with 8 bits, and cuts off the rest of a deeper
-    // one without spreading it. Only full screen, or with Windows composing
-    // in light, do 10 bits arrive, and only where the graphics card sends the
-    // screen as many.
+    // one without spreading it. Only full screen, on a canvas, or with Windows
+    // composing in light, do 10 bits arrive, and only where the graphics card
+    // sends the screen as many.
     let arrives = !cfg!(windows)
         || wish.display.bits.is_none_or(|bits| bits >= 10)
             && (wish.full_screen || wish.display.managed != Managed::No);
@@ -109,6 +111,47 @@ pub fn route(wish: &Wish, offers: impl Fn(TextureFormat, SurfaceColorSpace) -> b
     }
 }
 
+/// The same for a canvas, from which 10 bits get to the screen as they do in
+/// full screen. Turning colours it leaves to a surface.
+#[cfg(windows)]
+fn route_on_canvas(wish: &Wish) -> Route {
+    let wish = Wish {
+        full_screen: true,
+        ..*wish
+    };
+    route(&wish, |format, space| match format {
+        TextureFormat::Rgba16Float => space == SurfaceColorSpace::ExtendedSrgbLinear,
+        TextureFormat::Rgb10a2Unorm | TextureFormat::Bgra8Unorm => space == SurfaceColorSpace::Srgb,
+        _ => false,
+    })
+}
+
+/// Whether a window is to be drawn on a canvas, given the most bits a colour
+/// that any screen here gets and the build of Windows.
+///
+/// From Windows 11 on, drivers leave 10 bits in windows to its own switch, and
+/// those that offer them all the same may cut them off without spreading them.
+#[cfg(any(windows, test))]
+fn wants_canvas(wish: &Wish, most_bits: Option<u32>, build: u32) -> bool {
+    const WINDOWS_11: u32 = 22000;
+    wish.display.managed == Managed::No
+        && match wish.settings.depth {
+            Depth::Automatic => build < WINDOWS_11 && most_bits.is_none_or(|bits| bits >= 10),
+            Depth::Eight => false,
+            Depth::Ten => true,
+        }
+}
+
+pub fn canvas_wanted(wish: &Wish) -> bool {
+    #[cfg(windows)]
+    return wants_canvas(wish, crate::display::most_bits(), report::windows()[2]);
+    #[cfg(not(windows))]
+    {
+        let _ = wish;
+        false
+    }
+}
+
 /// Mesa names light in which 1.0 is white to a Wayland compositor. From
 /// version 27 on it names Windows' own, in which white is 203 nits and 1.0 is
 /// 80 of them.
@@ -123,11 +166,49 @@ fn white(driver: &str) -> f32 {
     }
 }
 
+/// How a window is to be drawn on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum On {
+    Surface,
+    /// A canvas, or a surface where there is none to be had.
+    Canvas,
+    /// Nothing else than a canvas, which may take a moment to be there.
+    OnlyCanvas,
+}
+
+/// What frames go to.
+enum Onto {
+    Surface {
+        surface: wgpu::Surface<'static>,
+        offered: wgpu::SurfaceCapabilities,
+    },
+    #[cfg(windows)]
+    Canvas {
+        /// What the next frame is drawn on, once the size is known.
+        next: Option<wgpu::Texture>,
+        // Last, as the texture is made with it.
+        canvas: Box<Canvas>,
+    },
+}
+
+enum Frame {
+    Surface(wgpu::SurfaceTexture),
+    #[cfg(windows)]
+    Canvas(wgpu::Texture),
+}
+
+impl Frame {
+    fn texture(&self) -> &wgpu::Texture {
+        match self {
+            Frame::Surface(frame) => &frame.texture,
+            #[cfg(windows)]
+            Frame::Canvas(texture) => texture,
+        }
+    }
+}
+
 pub struct Gpu {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    adapter: wgpu::Adapter,
-    offered: wgpu::SurfaceCapabilities,
     device: wgpu::Device,
     loss: Loss,
     queue: wgpu::Queue,
@@ -144,6 +225,12 @@ pub struct Gpu {
     bright: Option<[f32; 2]>,
     /// The picture on the screen is brighter than white there.
     pub past_white: bool,
+    /// Why there is no canvas, where one was wanted, or why it is given up.
+    pub no_canvas: Option<String>,
+    /// How many frames in a row the driver hasn't shown.
+    refused: u32,
+    // Last, as all of the above may be made with it.
+    onto: Onto,
 }
 
 /// Puts the letters and symbols the panels need next on the GPU, and takes them
@@ -174,6 +261,9 @@ pub struct Panels {
 pub struct Loss {
     device: wgpu::Device,
     lost: Arc<AtomicBool>,
+    /// Asks OpenGL, which says so only when asked.
+    #[cfg(windows)]
+    reset: Option<ResetStatus>,
 }
 
 impl Loss {
@@ -186,6 +276,8 @@ impl Loss {
         Loss {
             device: device.clone(),
             lost,
+            #[cfg(windows)]
+            reset: None,
         }
     }
 
@@ -194,8 +286,24 @@ impl Loss {
         self.lost.load(Ordering::Relaxed)
     }
 
+    fn note(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes it if OpenGL says so.
+    #[cfg(windows)]
+    fn ask(&self) {
+        // SAFETY: only a canvas has it, whose context stays current on the
+        // thread that draws.
+        if self.reset.is_some_and(|reset| unsafe { reset() } != 0) {
+            self.note();
+        }
+    }
+
     /// Asks the driver for a little.
     fn found_out(&self) -> bool {
+        #[cfg(windows)]
+        self.ask();
         if !self.known() {
             let _ = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("still there"),
@@ -232,16 +340,80 @@ pub enum Drawn {
     Part,
     /// The window is out of sight, or not ready.
     Nothing,
+    /// The driver hasn't shown it, for now.
+    Refused,
     /// The driver has restarted, and nothing made with it before works any
-    /// more. It takes a new `Gpu`.
+    /// more. Or a canvas has to make room for a surface. It takes a new `Gpu`.
     Lost,
 }
 
 impl Gpu {
+    /// What a window is drawn with: a canvas where one is wanted and to be had,
+    /// or else its own surface.
     pub fn new(
         window: Arc<Window>,
         wish: &Wish,
-        look: impl FnOnce(&Route) -> Look,
+        on: On,
+        mut look: impl FnMut(&Route) -> Look,
+    ) -> Result<Gpu, String> {
+        #[cfg(windows)]
+        let no_canvas = if on != On::Surface {
+            let made = AssertUnwindSafe(|| Gpu::on_canvas(&window, wish, &mut look));
+            // wgpu panics over what a driver doesn't do as it should.
+            let made = catch_unwind(made)
+                .unwrap_or_else(|_| Err("the graphics driver's OpenGL fails at it".into()));
+            match made {
+                Err(why) if on == On::Canvas => Some(why),
+                made => return made,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let no_canvas = {
+            let _ = on;
+            None
+        };
+        let mut gpu = Gpu::on_surface(window, wish, &mut look)?;
+        gpu.no_canvas = no_canvas;
+        Ok(gpu)
+    }
+
+    #[cfg(windows)]
+    fn on_canvas(
+        window: &Arc<Window>,
+        wish: &Wish,
+        look: &mut impl FnMut(&Route) -> Look,
+    ) -> Result<Gpu, String> {
+        let over = crate::display::handle(window).ok_or("the window has no handle")?;
+        let canvas = Canvas::new(over)?;
+        let adapter = canvas
+            .adapter()
+            .ok_or("the graphics driver's OpenGL is too old")?;
+        let reset = canvas.reset;
+        let onto = Onto::Canvas {
+            next: None,
+            canvas: Box::new(canvas),
+        };
+        let mut gpu = Gpu::with(Arc::clone(window), wish, &adapter, onto, look)?;
+        gpu.loss.reset = reset;
+        let Onto::Canvas {
+            next: Some(next),
+            canvas,
+        } = &gpu.onto
+        else {
+            return Err("the graphics driver has restarted".into());
+        };
+        if !canvas.works(next) {
+            return Err("the graphics driver offers it, and then doesn't show it".into());
+        }
+        Ok(gpu)
+    }
+
+    fn on_surface(
+        window: Arc<Window>,
+        wish: &Wish,
+        look: &mut impl FnMut(&Route) -> Look,
     ) -> Result<Gpu, String> {
         let mut wanted =
             wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(&window)));
@@ -272,6 +444,18 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
+        let offered = surface.get_capabilities(&adapter);
+        let onto = Onto::Surface { surface, offered };
+        Gpu::with(window, wish, &adapter, onto, look)
+    }
+
+    fn with(
+        window: Arc<Window>,
+        wish: &Wish,
+        adapter: &wgpu::Adapter,
+        onto: Onto,
+        look: &mut impl FnMut(&Route) -> Look,
+    ) -> Result<Gpu, String> {
         let limits = adapter.limits();
         let usual = wgpu::Limits::default().using_resolution(limits.clone());
         let least = wgpu::Limits::downlevel_defaults().using_resolution(limits.clone());
@@ -289,13 +473,12 @@ impl Gpu {
         }))
         .map_err(|e| e.to_string())?;
         let loss = Loss::of(&device);
-        let offered = surface.get_capabilities(&adapter);
         let card = adapter.get_info();
         report::draws_with(&card);
         let white = white(&card.driver_info);
         let route = Route {
             white,
-            ..route(wish, offers(&offered))
+            ..onto.route(wish)
         };
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
@@ -311,11 +494,8 @@ impl Gpu {
         };
         let painter = Painter::new(&device, &queue, route.format, look(&route));
         let panels = egui_wgpu::Renderer::new(&device, SHEET, Default::default());
-        let gpu = Gpu {
+        let mut gpu = Gpu {
             window,
-            surface,
-            adapter,
-            offered,
             device,
             loss,
             queue,
@@ -328,41 +508,58 @@ impl Gpu {
             #[cfg(target_os = "macos")]
             bright: None,
             past_white: false,
+            no_canvas: None,
+            refused: 0,
+            onto,
         };
         gpu.configure();
         Ok(gpu)
     }
 
-    /// The screen's own red, green, blue and white as xy, which only Windows
-    /// says.
-    pub fn primaries(&self) -> Option<[[f64; 2]; 4]> {
-        let said = self.surface.display_hdr_info(&self.adapter).chromaticity?;
-        let all = [said.red?, said.green?, said.blue?, said.white?];
-        // Zeros stand for not knowing.
-        let real = all.iter().flatten().all(|v| *v > 0.0);
-        real.then(|| all.map(|xy| xy.map(f64::from)))
+    /// Has what is asked of the driver go to the right place, before anything is
+    /// made, drawn or let go of.
+    fn hold(&self) {
+        #[cfg(windows)]
+        if let Onto::Canvas { canvas, .. } = &self.onto
+            && !canvas.hold()
+        {
+            self.loss.note();
+        }
+    }
+
+    pub fn has_canvas(&self) -> bool {
+        !matches!(self.onto, Onto::Surface { .. })
     }
 
     /// Whether the system may be asked to turn the colours into the screen's.
     pub fn system_converts(&self, display: &Display) -> bool {
-        system_converts(
-            display,
-            offers(&self.offered)(
+        let extended = match &self.onto {
+            Onto::Surface { offered, .. } => offers(offered)(
                 TextureFormat::Rgba16Float,
                 SurfaceColorSpace::ExtendedSrgbLinear,
             ),
-        )
+            #[cfg(windows)]
+            Onto::Canvas { .. } => true,
+        };
+        system_converts(display, extended)
     }
 
     pub fn route_for(&self, wish: &Wish) -> Route {
         Route {
             white: self.white,
-            ..route(wish, offers(&self.offered))
+            ..self.onto.route(wish)
         }
     }
 
     /// Takes on another route, or other colours on the same one.
+    ///
+    /// Only a surface can leave the colours to the system, and only a new `Gpu`
+    /// has one in place of a canvas.
     pub fn adapt(&mut self, route: Route, look: Look) {
+        if route.system && self.has_canvas() {
+            return self.loss.note();
+        }
+        self.hold();
         self.loss.clone().unless_lost(|| {
             self.painter.set_look(look);
             self.painter.set_format(route.format);
@@ -388,12 +585,35 @@ impl Gpu {
     }
 
     pub fn painter(&mut self) -> &mut Painter {
+        self.hold();
         &mut self.painter
     }
 
-    fn configure(&self) {
-        self.loss
-            .unless_lost(|| self.surface.configure(&self.device, &self.config));
+    fn configure(&mut self) {
+        self.hold();
+        let (config, device) = (&self.config, &self.device);
+        self.loss.unless_lost(|| match &mut self.onto {
+            Onto::Surface { surface, .. } => surface.configure(device, config),
+            #[cfg(windows)]
+            Onto::Canvas { next, canvas } => {
+                canvas.resize([config.width, config.height]);
+                *next = Some(device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("canvas"),
+                    size: wgpu::Extent3d {
+                        width: config.width,
+                        height: config.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: config.format,
+                    // One only ever drawn on would be no texture to OpenGL.
+                    usage: config.usage | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }));
+            }
+        });
         #[cfg(target_os = "macos")]
         self.tag_layer();
     }
@@ -405,7 +625,8 @@ impl Gpu {
         // SAFETY: the layer is only told its colour space, which wgpu sets
         // again itself whenever it configures the surface.
         unsafe {
-            let Some(surface) = self.surface.as_hal::<wgpu::hal::api::Metal>() else {
+            let Onto::Surface { surface, .. } = &self.onto;
+            let Some(surface) = surface.as_hal::<wgpu::hal::api::Metal>() else {
                 return;
             };
             let layer = surface.render_layer().lock();
@@ -446,6 +667,56 @@ impl Gpu {
         })
     }
 
+    /// What to draw on next, or nothing while the window is out of sight. An
+    /// error is for a lost device.
+    fn next_frame(&mut self) -> Result<Option<Frame>, ()> {
+        for again in [true, false] {
+            let surface = match &self.onto {
+                Onto::Surface { surface, .. } => surface,
+                #[cfg(windows)]
+                Onto::Canvas { next, .. } => {
+                    let seen = self.window.is_minimized() != Some(true);
+                    return Ok(next.clone().filter(|_| seen).map(Frame::Canvas));
+                }
+            };
+            match surface.get_current_texture() {
+                CurrentSurfaceTexture::Success(frame)
+                | CurrentSurfaceTexture::Suboptimal(frame) => {
+                    return Ok(Some(Frame::Surface(frame)));
+                }
+                CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost if again => {
+                    self.configure();
+                    // Then there is no surface left to ask.
+                    if self.loss.known() {
+                        return Err(());
+                    }
+                }
+                // All a device lost before says of itself. Any other mistake
+                // would have panicked.
+                CurrentSurfaceTexture::Validation if again => return Err(()),
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Gives whether the driver takes it.
+    fn show(&self, frame: Frame) -> bool {
+        match frame {
+            Frame::Surface(frame) => {
+                self.queue.present(frame);
+                true
+            }
+            #[cfg(windows)]
+            Frame::Canvas(drawn) => {
+                let shown =
+                    matches!(&self.onto, Onto::Canvas { canvas, .. } if canvas.show(&drawn));
+                self.loss.ask();
+                shown
+            }
+        }
+    }
+
     fn put(
         &mut self,
         picture: Option<(&Picture, u64, Place)>,
@@ -458,26 +729,8 @@ impl Gpu {
         self.past_white = peak > 1.0 && self.painter.room() > 1.0;
         let new = &mut panels.textures;
         upload(&mut self.panels, &self.device, &self.queue, new);
-        let frame = match self.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => {
-                Some(frame)
-            }
-            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
-                self.configure();
-                // Then there is no surface left to ask.
-                if self.loss.known() {
-                    return Drawn::Lost;
-                }
-                match self.surface.get_current_texture() {
-                    CurrentSurfaceTexture::Success(frame)
-                    | CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-                    _ => None,
-                }
-            }
-            // All a device lost before says of itself. Any other mistake would
-            // have panicked.
-            CurrentSurfaceTexture::Validation => return Drawn::Lost,
-            _ => None,
+        let Ok(frame) = self.next_frame() else {
+            return Drawn::Lost;
         };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let drawn = frame.map(|frame| {
@@ -486,7 +739,7 @@ impl Gpu {
             if used {
                 self.draw_panels(&mut encoder, panels, size);
             }
-            let view = frame.texture.create_view(&Default::default());
+            let view = frame.texture().create_view(&Default::default());
             let ui = self
                 .sheet
                 .as_ref()
@@ -504,11 +757,30 @@ impl Gpu {
         match drawn {
             Some((frame, done)) => {
                 self.window.pre_present_notify();
-                self.queue.present(frame);
+                if !self.show(frame) {
+                    return self.refuse();
+                }
+                self.refused = 0;
                 if done { Drawn::All } else { Drawn::Part }
             }
             None => Drawn::Nothing,
         }
+    }
+
+    /// A frame didn't get to the screen, which may be for a moment. Once it is
+    /// for good, a surface is better than a canvas that stays black.
+    fn refuse(&mut self) -> Drawn {
+        const MOST: u32 = 20;
+        #[cfg(windows)]
+        if !crate::opengl::on_screen() {
+            return Drawn::Refused;
+        }
+        self.refused += 1;
+        if self.refused >= MOST {
+            self.no_canvas = Some("the graphics driver has stopped showing it".into());
+            self.loss.note();
+        }
+        Drawn::Refused
     }
 
     pub fn draw(
@@ -517,6 +789,7 @@ impl Gpu {
         mut panels: Panels,
         patience: Duration,
     ) -> Drawn {
+        self.hold();
         let loss = self.loss.clone();
         let drawn = loss.unless_lost(|| self.put(picture, &mut panels, patience));
         panels.textures.clear();
@@ -526,6 +799,9 @@ impl Gpu {
     /// As when the driver restarts.
     #[cfg(debug_assertions)]
     pub fn lose(&self) {
+        if self.has_canvas() {
+            return self.loss.note();
+        }
         #[cfg(windows)]
         // SAFETY: Windows has this call for trying what a restart does. The
         // device stays there to be asked, and to be let go of.
@@ -588,6 +864,23 @@ impl Gpu {
         });
         self.panels
             .render(&mut pass.forget_lifetime(), &panels.shapes, &screen);
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // All of it goes right after this.
+        self.hold();
+    }
+}
+
+impl Onto {
+    fn route(&self, wish: &Wish) -> Route {
+        match self {
+            Onto::Surface { offered, .. } => route(wish, offers(offered)),
+            #[cfg(windows)]
+            Onto::Canvas { .. } => route_on_canvas(wish),
+        }
     }
 }
 
@@ -895,6 +1188,81 @@ mod tests {
             (route.format, route.system, route.levels),
             (TextureFormat::Bgra8Unorm, false, Some(256))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_canvas_has_ten_bits_in_a_window_where_the_screen_gets_as_many() {
+        let on = |depth, bits, managed| {
+            let settings = Settings {
+                depth,
+                ..Settings::default()
+            };
+            let display = Display {
+                bits,
+                managed,
+                ..Display::default()
+            };
+            let wish = Wish {
+                settings: &settings,
+                display: &display,
+                full_screen: false,
+            };
+            let route = route_on_canvas(&wish);
+            (route.format, route.system, route.levels)
+        };
+        let ten = (TextureFormat::Rgb10a2Unorm, false, Some(1024));
+        assert_eq!(on(Depth::Automatic, Some(10), Managed::No), ten);
+        assert_eq!(on(Depth::Automatic, None, Managed::No), ten);
+        assert_eq!(on(Depth::Ten, Some(8), Managed::No), ten);
+        let eight = (TextureFormat::Bgra8Unorm, false, Some(256));
+        assert_eq!(on(Depth::Eight, Some(10), Managed::No), eight);
+        assert_eq!(on(Depth::Automatic, Some(8), Managed::No), eight);
+        let hdr = Managed::Hdr {
+            white: 200.0,
+            peak: None,
+        };
+        let light = (TextureFormat::Rgba16Float, true, None);
+        assert_eq!(on(Depth::Automatic, Some(10), hdr), light);
+    }
+
+    #[test]
+    fn a_canvas_is_for_windows_10_and_screens_that_get_ten_bits() {
+        let wanted = |depth, managed, bits, build| {
+            let settings = Settings {
+                depth,
+                ..Settings::default()
+            };
+            let display = Display {
+                managed,
+                ..Display::default()
+            };
+            let wish = Wish {
+                settings: &settings,
+                display: &display,
+                full_screen: false,
+            };
+            wants_canvas(&wish, bits, build)
+        };
+        let (ten, eleven) = (19045, 26100);
+        let any = Depth::Automatic;
+        assert!(wanted(any, Managed::No, Some(10), ten));
+        assert!(wanted(any, Managed::No, Some(12), ten));
+        assert!(wanted(any, Managed::No, None, ten));
+        assert!(!wanted(any, Managed::No, Some(8), ten));
+        assert!(!wanted(any, Managed::No, Some(10), eleven));
+        // Asked for by hand, it is tried whatever Windows says.
+        assert!(wanted(Depth::Ten, Managed::No, Some(8), ten));
+        assert!(wanted(Depth::Ten, Managed::No, Some(10), eleven));
+        assert!(!wanted(Depth::Eight, Managed::No, Some(10), ten));
+        // Where Windows converts, it gets all there is.
+        let hdr = Managed::Hdr {
+            white: 200.0,
+            peak: None,
+        };
+        for managed in [Managed::Yes, hdr] {
+            assert!(!wanted(Depth::Ten, managed, Some(10), ten));
+        }
     }
 
     #[cfg(windows)]

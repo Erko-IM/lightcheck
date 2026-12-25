@@ -49,6 +49,18 @@ impl Display {
         display
     }
 
+    /// The same with what the screen says of itself where nobody else does,
+    /// which takes Windows longer to find.
+    pub fn all_of(window: &Window) -> Display {
+        #[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows says"))]
+        let mut display = Display::of(window);
+        #[cfg(windows)]
+        if display.unknown() {
+            display.primaries = system::primaries(window);
+        }
+        display
+    }
+
     /// Has Windows manage colour on the screen a window is on, for every app,
     /// or leave that be.
     pub fn manage(window: &Window, on: bool) -> Result<(), String> {
@@ -176,14 +188,14 @@ mod system {
     }
 }
 
-#[cfg(windows)]
-pub use system::handle;
 #[cfg(target_os = "macos")]
 pub use system::{
     Watcher as MacWatcher, own as mac_window, room as mac_room, screen as mac_screen,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
+#[cfg(windows)]
+pub use system::{handle, most_bits};
 
 #[cfg(windows)]
 mod system {
@@ -192,7 +204,9 @@ mod system {
     use windows::Win32::Devices::Display::*;
     use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6,
+    };
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::ColorSystem::GetICMProfileW;
     use windows::core::{Interface, PCWSTR, PWSTR};
@@ -282,10 +296,8 @@ mod system {
         Some(display)
     }
 
-    /// How many nits a screen in HDR gets to: as Windows' own calibration
-    /// found, or else as the screen says of itself. This says for certain that
-    /// a screen is in HDR, and nothing of automatic colour management.
-    fn hdr(monitor: HMONITOR) -> Option<f32> {
+    /// What the graphics card knows of a screen.
+    fn about(monitor: HMONITOR) -> Option<DXGI_OUTPUT_DESC1> {
         // SAFETY: nothing but calls to objects that are there for as long.
         unsafe {
             let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
@@ -294,11 +306,53 @@ mod system {
                 cards.flat_map(|card| (0..).map_while(move |i| card.EnumOutputs(i).ok()));
             screens.find_map(|screen| {
                 let about = screen.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()?;
-                (about.Monitor == monitor
-                    && about.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-                    .then_some(about.MaxLuminance)
+                (about.Monitor == monitor).then_some(about)
             })
         }
+    }
+
+    /// How many nits a screen in HDR gets to: as Windows' own calibration
+    /// found, or else as the screen says of itself. This says for certain that
+    /// a screen is in HDR, and nothing of automatic colour management.
+    fn hdr(monitor: HMONITOR) -> Option<f32> {
+        about(monitor)
+            .filter(|about| about.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            .map(|about| about.MaxLuminance)
+    }
+
+    /// The red, green, blue and white of the screen a window is on, as xy, by
+    /// the screen's own account.
+    pub fn primaries(window: &Window) -> Option<[[f64; 2]; 4]> {
+        let (monitor, _) = screen(handle(window)?)?;
+        let said = about(monitor)?;
+        let all = [
+            said.RedPrimary,
+            said.GreenPrimary,
+            said.BluePrimary,
+            said.WhitePoint,
+        ];
+        // Zeros stand for not knowing.
+        let real = all.iter().flatten().all(|v| *v > 0.0);
+        real.then(|| all.map(|xy| xy.map(f64::from)))
+    }
+
+    /// How many bits a colour the screen gets that gets the most, if Windows
+    /// says so of any.
+    pub fn most_bits() -> Option<u32> {
+        let bits = |path: &DISPLAYCONFIG_PATH_INFO| {
+            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                header: header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(
+                    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                    path.targetInfo.adapterId,
+                    path.targetInfo.id,
+                ),
+                ..Default::default()
+            };
+            // SAFETY: the packet starts with its header, which has its size.
+            let known = unsafe { DisplayConfigGetDeviceInfo((&raw mut color).cast()) } == 0;
+            Some(color.bitsPerColorChannel).filter(|&bits| known && bits > 0)
+        };
+        paths()?.iter().filter_map(bits).max()
     }
 
     /// The profile set for a screen, there being none while Windows manages
@@ -331,8 +385,8 @@ mod system {
             .map(Arc::new)
     }
 
-    /// The way from the graphics card to the screen of this name.
-    fn path(device: &[u16]) -> Option<DISPLAYCONFIG_PATH_INFO> {
+    /// The ways from the graphics cards to all screens in use.
+    fn paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
         let (mut paths, mut modes) = (Vec::new(), Vec::new());
         // SAFETY: the counts are those of the arrays they come with, which
         // Windows filled in as many of as it then says.
@@ -359,7 +413,12 @@ mod system {
             }
             paths.truncate(path_count as usize);
         }
-        paths.into_iter().find(|path| {
+        Some(paths)
+    }
+
+    /// The one to the screen of this name.
+    fn path(device: &[u16]) -> Option<DISPLAYCONFIG_PATH_INFO> {
+        paths()?.into_iter().find(|path| {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: header::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(
                     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
