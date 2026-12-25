@@ -86,7 +86,6 @@ pub enum Act {
     Page(isize),
     Fit,
     FullSize,
-    KeepView,
     ZoomIn,
     ZoomOut,
     Rotate {
@@ -220,8 +219,6 @@ pub struct Core {
     pub pattern: Option<(Picture, [u32; 2])>,
     pub failed: Option<(Key, String)>,
     pub view: View,
-    /// The next picture has the zoom and the place of the one before.
-    pub keep: bool,
     /// Turned by hand, for as long as the app runs.
     quarters: HashMap<PathBuf, u8>,
     /// The files made here, and what each was made from.
@@ -265,7 +262,6 @@ impl Core {
             pattern: None,
             failed: None,
             view: View::default(),
-            keep: false,
             quarters: HashMap::new(),
             made: HashMap::new(),
             preview: false,
@@ -490,15 +486,9 @@ impl Core {
             self.view.resized(on.upright()[0], next.upright()[0]);
         } else {
             let quarters = self.quarters.get(&next.key.path).copied().unwrap_or(0);
-            self.view = if self.keep {
-                let about = |on: &OnScreen| (on.picture.turn, on.size());
-                let before = self.shown.as_ref().map(about);
-                self.view.carried(before, about(&next), quarters)
-            } else {
-                View {
-                    quarters,
-                    ..View::default()
-                }
+            self.view = View {
+                quarters,
+                ..View::default()
             };
         }
         // What was said of the last picture isn't true of this one.
@@ -1004,14 +994,6 @@ impl App {
                 });
                 let middle = [frame.x + frame.w / 2.0, frame.y + frame.h / 2.0];
                 core.zoom_to(1.0, if on_picture { core.pointer } else { middle }, frame);
-            }
-            Act::KeepView => {
-                core.keep = !core.keep;
-                core.ui.say(if core.keep {
-                    "The next pictures keep this zoom and place".into()
-                } else {
-                    "The next pictures are shown whole".into()
-                });
             }
             Act::ZoomIn | Act::ZoomOut => core.step_zoom(act == Act::ZoomIn, frame),
             Act::Rotate { clockwise } => core.rotate(clockwise),
@@ -1596,7 +1578,6 @@ impl App {
                 ("-", _) => Act::ZoomOut,
                 ("0", _) => Act::Fit,
                 ("1", _) => Act::FullSize,
-                ("z", false) if !repeat => Act::KeepView,
                 ("f", _) if !repeat => Act::FullScreen,
                 ("r", false) => Act::Rotate {
                     clockwise: !modifiers.shift_key(),
@@ -2187,7 +2168,6 @@ fn latin(key: &Pressed, place: PhysicalKey) -> Pressed {
         KeyT => "t",
         KeyE => "e",
         KeyC => "c",
-        KeyZ => "z",
         Digit0 => "0",
         Digit1 => "1",
         _ => return key.clone(),
@@ -2206,7 +2186,16 @@ fn same(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::picture::{About, Full, Level, Turn};
+    use crate::picture::{About, Full, Level};
+
+    /// A picture of this size, or a small one until it is there.
+    fn blank(size: [usize; 2], real: Option<[usize; 2]>) -> Picture {
+        let light = vec![Default::default(); size[0] * size[1]];
+        let full = Full::Light(Level { size, light });
+        let mut picture = Picture::new(size, Source::named(Named::Srgb), full, About::default());
+        picture.real = real;
+        picture
+    }
 
     #[test]
     fn a_folder_is_listed_again_for_another_order_and_a_selection_is_not() {
@@ -2391,107 +2380,13 @@ mod tests {
         assert_eq!(jobs, files[1..]);
     }
 
-    /// A picture of this size, held as Exif has it, or a small one until it is
-    /// there.
-    fn blank(size: [usize; 2], turn: u32, real: Option<[usize; 2]>) -> Picture {
-        let light = vec![Default::default(); size[0] * size[1]];
-        let full = Full::Light(Level { size, light });
-        let about = About {
-            turn: Turn::from_exif(turn),
-            ..About::default()
-        };
-        let mut picture = Picture::new(size, Source::named(Named::Srgb), full, about);
-        picture.real = real;
-        picture
-    }
-
-    #[test]
-    fn a_zoom_that_is_kept_shows_the_same_place_of_the_next_picture() {
-        let mut core = Core::new(Settings::default(), || {});
-        let frame = core.frame([100, 80], 1.0);
-        let mut count = 0;
-        // The zoom, and what is in the middle of the window, in hundredths of
-        // the picture as it is stored.
-        let mut show = |core: &mut Core, name: &str, picture: Picture| {
-            count += 1;
-            let key = Key {
-                path: name.into(),
-                page: 0,
-            };
-            let small = picture.real.is_some();
-            let new = if small {
-                Loaded::Early
-            } else {
-                Loaded::Picture
-            };
-            core.put(key, new(Arc::new(picture), count));
-            seen(core)
-        };
-        fn seen(core: &Core) -> (f64, [f64; 2]) {
-            let frame = core.frame([100, 80], 1.0);
-            let place = core.place(frame).unwrap();
-            let size = core.shown.as_ref().unwrap().size();
-            let at = place.stored_pixel([50.0, 40.0]).unwrap();
-            let part = |i: usize| (at[i] as f64 + 0.5) / size[i] as f64;
-            (place.scale, [0, 1].map(|i| (part(i) * 100.0).round()))
-        }
-        let photo = |turn| blank([600, 400], turn, None);
-
-        show(&mut core, "a", photo(1));
-        core.zoom_to(1.0, [50.0, 40.0], frame);
-        let place = core.place(frame).unwrap();
-        core.view.pan([150.0, 100.0], place, frame);
-        assert_eq!(seen(&core), (1.0, [25.0, 25.0]));
-        let (whole, _) = show(&mut core, "b", photo(1));
-        assert_eq!(whole, 1.0 / 6.0, "until it is switched on");
-        show(&mut core, "a", photo(1));
-        core.keep = true;
-        core.zoom_to(1.0, [50.0, 40.0], frame);
-        let place = core.place(frame).unwrap();
-        core.view.pan([150.0, 100.0], place, frame);
-
-        let there = (1.0, [25.0, 25.0]);
-        // First a small one, then the real one in its place.
-        let small = blank([60, 40], 1, Some([600, 400]));
-        assert_eq!(show(&mut core, "b", small), there);
-        assert_eq!(show(&mut core, "b", photo(1)), there);
-        // Of another size, at the same zoom.
-        assert_eq!(show(&mut core, "c", blank([1200, 800], 1, None)), there);
-        // One that is all in sight changes nothing for those after it, and
-        // neither does one that can't be read.
-        show(&mut core, "d", blank([60, 40], 1, None));
-        assert_eq!(show(&mut core, "e", photo(1)), there);
-        let gone = Key {
-            path: "f".into(),
-            page: 0,
-        };
-        core.put(gone, Loaded::Failed(String::new()));
-        assert_eq!(show(&mut core, "g", photo(1)), there);
-        // Turned by the camera or by hand, it is the same place on the sensor.
-        assert_eq!(show(&mut core, "h", photo(6)), there);
-        assert_eq!(show(&mut core, "g", photo(1)), there);
-        core.quarters.insert("i".into(), 3);
-        assert_eq!(show(&mut core, "i", photo(1)), there);
-        assert_eq!(core.view.quarters, 3);
-        assert_eq!(show(&mut core, "j", photo(1)), there);
-        assert_eq!(core.view.quarters, 0);
-        // A copy whose pixels were turned looks like the camera's own, and has
-        // the place where it is there.
-        show(&mut core, "h", photo(6));
-        let turned = blank([400, 600], 1, None);
-        assert_eq!(show(&mut core, "k", turned), (1.0, [76.0, 25.0]));
-        core.keep = false;
-        show(&mut core, "l", photo(1));
-        assert_eq!(core.view, View::default());
-    }
-
     #[test]
     fn what_is_read_anew_stays_where_it_was() {
         let mut core = Core::new(Settings::default(), || {});
         let frame = core.frame([800, 600], 1.0);
         let mut id = 0;
         let mut read = |size: [usize; 2], real: Option<[usize; 2]>| {
-            let picture = blank(size, 1, real);
+            let picture = blank(size, real);
             id += 1;
             let new = if real.is_some() {
                 Loaded::Early(Arc::new(picture), id)
@@ -2528,13 +2423,13 @@ mod tests {
         };
         core.asked = Some(key.clone());
         assert_eq!(core.awaited(frame), Some(&key));
-        let small = Arc::new(blank([120, 80], 1, Some([240, 160])));
+        let small = Arc::new(blank([120, 80], Some([240, 160])));
         core.put(key.clone(), Loaded::Early(small, 1));
         core.zoom_to(0.5, [0.0; 2], frame);
         assert_eq!(core.awaited(frame), None);
         core.zoom_to(1.0, [0.0; 2], frame);
         assert_eq!(core.awaited(frame), Some(&key));
-        let real = Arc::new(blank([240, 160], 1, None));
+        let real = Arc::new(blank([240, 160], None));
         core.put(key, Loaded::Picture(real, 2));
         assert_eq!(core.awaited(frame), None);
     }
@@ -2605,7 +2500,7 @@ mod tests {
             path: "1.tif".into(),
             page: 1,
         };
-        let mut picture = blank([8, 8], 1, None);
+        let mut picture = blank([8, 8], None);
         picture.pages = 3;
         core.shown = Some(OnScreen::new(key, Arc::new(picture), 1));
         let ways = || ui::keys::ALL.iter().flat_map(|(_, ways)| *ways);

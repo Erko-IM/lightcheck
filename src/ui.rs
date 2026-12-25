@@ -419,7 +419,6 @@ fn buttons(
         .map(|s| (s.key.page + 1, s.picture.pages));
     let page = page.filter(|&(_, pages)| pages > 1 && fits(190.0));
     let zooms = fits(140.0);
-    let keeps = zooms && fits(36.0);
     let bar = egui::Area::new(Id::unique("bar"))
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(room.center_bottom() - vec2(0.0, 18.0))
@@ -483,14 +482,6 @@ fn buttons(
                         acts.push(act);
                     }
                     asks(ui, icon::PLUS, false, Act::ZoomIn, acts);
-                    if keeps {
-                        let picture = if core.keep {
-                            icon::LOCK_SIMPLE
-                        } else {
-                            icon::LOCK_SIMPLE_OPEN
-                        };
-                        asks(ui, picture, core.keep, Act::KeepView, acts);
-                    }
                     gap(ui);
                 }
                 let turns = [true, false].map(|clockwise| Act::Rotate { clockwise });

@@ -80,11 +80,6 @@ pub static ALL: &[(&str, &[Way])] = &[
             key(&["-"], "Smaller", Act::ZoomOut),
             key(&["0"], "Whole picture", Act::Fit),
             key(&["1"], "100%", Act::FullSize),
-            key(
-                &["Z"],
-                "Keep the zoom and the place for the next pictures",
-                Act::KeepView,
-            ),
         ],
     ),
     (
