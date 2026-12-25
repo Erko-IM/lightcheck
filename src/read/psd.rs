@@ -452,7 +452,7 @@ impl<'a> File<'a> {
             (Way::Lab, Source::linear(Named::ProPhoto))
         } else {
             // Photoshop's own have a profile, whose curve is none.
-            let source = source.unwrap_or_else(|| Source::linear(ask.untagged));
+            let source = source.unwrap_or_else(|| Source::assumed_light(ask.untagged));
             Way::new(Some(source), colors, ask.untagged)?
         };
         let used = colors + usize::from(see_through);
@@ -888,6 +888,14 @@ mod tests {
         bits.row(0, 0, &mut row);
         let white = row.map(|p| p[0]);
         assert_eq!(white, [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn light_without_a_profile_is_in_a_space_that_is_assumed() {
+        let start = file(RGB, 32, 3, [1, 1], &[]);
+        let picture = opened([&start, &[0; 2][..], &[0; 12]].concat());
+        let name = &picture.source.name;
+        assert_eq!(name, "sRGB linear, assumed, as the file doesn't say");
     }
 
     #[test]

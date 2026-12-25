@@ -1,9 +1,12 @@
 //! About the photo, and about how its colours get to the screen.
 
-use super::{EDGE, FLOATING, QUIET};
+use super::{EDGE, FLOATING, QUIET, State};
 use crate::app::Core;
+use crate::color::{ASSUMED, Said};
 use crate::display::Managed;
-use crate::picture::{Full, Sample};
+use crate::exif;
+use crate::files;
+use crate::picture::{Full, Picture, Sample};
 use crate::settings::Space;
 use crate::view::Frame as Room;
 use egui::{Context, Frame, Grid, Id, Margin, RichText, Stroke, Ui, vec2};
@@ -59,7 +62,11 @@ fn rows(ui: &mut Ui, core: &Core, frame: Room) {
         "Format",
         format!("{}, {} {kind}", picture.format, picture.bits),
     );
-    row("Colours", picture.source.name.clone());
+    if let Some((at, length)) = core.loader.stamp(&shown.key) {
+        let at = files::local(at).map(|at| format!(", modified {at}"));
+        row("File", State::size(length) + &at.unwrap_or_default());
+    }
+    row("Colours", colours(picture));
     if let Some(why) = &shown.only {
         row(
             "Preview",
@@ -111,6 +118,20 @@ fn rows(ui: &mut Ui, core: &Core, frame: Room) {
         row("Pixel", value);
     }
     row("Screen", screen(core));
+}
+
+/// The colour space, and how it is known where no profile says it.
+fn colours(picture: &Picture) -> String {
+    let told = || picture.exif.as_deref().and_then(exif::space);
+    let name = picture.source.name.clone();
+    let how = match picture.source.said {
+        // Ink has a name of its own, which says that there is no profile.
+        Said::Nothing(space) if name != space.name() => "",
+        Said::Nothing(space) if told() == Some(space) => ", by its Exif",
+        Said::Nothing(_) => ASSUMED,
+        _ => "",
+    };
+    name + how
 }
 
 /// The file's own values under the pointer.
@@ -187,4 +208,44 @@ pub fn screen(core: &Core) -> String {
         8
     };
     format!("{name}, {bits} bits, colours matched to {profile}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::{Named, Source};
+    use crate::exif::{Block, Value};
+    use crate::picture::{About, Level};
+
+    #[test]
+    fn a_space_is_told_from_one_that_is_only_assumed() {
+        let told = |number| {
+            let photo = Block(vec![(0xa001, Value::short(number))]);
+            Some(Block(vec![(0x8769, Value::Block(photo))]).file())
+        };
+        let adobe = || Source::assumed(Named::AdobeRgb);
+        let ink = Source {
+            name: "CMYK without a profile".into(),
+            ..Source::assumed(Named::Srgb)
+        };
+        for (source, exif, want) in [
+            (Source::named(Named::Srgb), None, "sRGB"),
+            (Source::named(Named::Srgb), told(1), "sRGB"),
+            (adobe(), told(2), "Adobe RGB, by its Exif"),
+            (adobe(), None, "Adobe RGB, assumed, as the file doesn't say"),
+            (ink.clone(), None, "CMYK without a profile"),
+            (ink, told(1), "CMYK without a profile"),
+        ] {
+            let light = vec![Default::default()];
+            let full = Full::Light(Level {
+                size: [1, 1],
+                light,
+            });
+            let about = About {
+                exif,
+                ..About::default()
+            };
+            assert_eq!(colours(&Picture::new([1, 1], source, full, about)), want);
+        }
+    }
 }

@@ -112,7 +112,7 @@ fn decode(raw: &FlashRaw, info: &PreviewInfo, ask: &Ask) -> Option<Picture> {
         PreviewEncoding::Jpeg => jpeg::read(Arc::new(bytes), &ask).ok()?,
         PreviewEncoding::Rgb8 => {
             let size = [info.width as usize, info.height as usize];
-            let source = Source::named(ask.untagged);
+            let source = Source::assumed(ask.untagged);
             let table = Table::of_bits(&source, 8);
             let coded = Coded::packed(bytes, size[0], Sample::U8, 3, Alpha::None);
             if !coded.holds(size) {
@@ -123,6 +123,7 @@ fn decode(raw: &FlashRaw, info: &PreviewInfo, ask: &Ask) -> Option<Picture> {
         _ => return None,
     };
     let own = picture.exif.as_deref().and_then(space);
+    let own = own.or_else(|| raw.exif_bytes().and_then(space));
     let turn = Turn::from_exif(raw.frame_info().orientation.exif());
     let upright = info.orientation == Orientation::Normal
         || matches!(raw.format(), RawFormat::Iiq | RawFormat::Mos)
@@ -139,7 +140,7 @@ fn decode(raw: &FlashRaw, info: &PreviewInfo, ask: &Ask) -> Option<Picture> {
         let whole = SAME_SHAPE.contains(&(shape(info.active_area) * h / w));
         whole.then(|| inside(picture.size, info.active_area, info.crop))?
     })?;
-    if area != [0, 0, picture.size[0], picture.size[1]] || own.is_some_and(|s| s != ask.untagged) {
+    if area != [0, 0, picture.size[0], picture.size[1]] || own.is_some() {
         picture = part(&picture, area, own)?;
     }
     Some(picture)

@@ -144,7 +144,7 @@ impl Sheet {
             && picture.exif.as_deref().and_then(exif::space) != Some(Named::AdobeRgb)
             && matches!(
                 source.said,
-                Said::Nothing(Named::Srgb) | Said::Cicp([1, 13])
+                Said::Name(Named::Srgb) | Said::Nothing(Named::Srgb) | Said::Cicp([1, 13])
             );
         // A profile for RGB doesn't go with one channel.
         let gray = matches!(picture.full(), Full::Coded(coded, _) if coded.colors == 1)
@@ -284,7 +284,10 @@ fn destination(picture: &Picture, plan: &Plan, kind: &Kind, depth: Depth) -> Res
     match kind.colors {
         Colors::Light => return Ok(To::Light),
         Colors::Srgb => {
-            let already = matches!(picture.source.said, Said::Nothing(Named::Srgb));
+            let already = matches!(
+                picture.source.said,
+                Said::Name(Named::Srgb) | Said::Nothing(Named::Srgb)
+            );
             return Ok(if already {
                 To::Same
             } else {
@@ -380,7 +383,9 @@ fn instead(picture: &Picture, kind: &Kind, depth: Depth) -> Option<Named> {
             Some(if deep { room } else { Named::DisplayP3 })
         }
         Said::Cicp(_) if coded => None,
-        Said::Nothing(space) if coded => (*space != Named::Srgb).then_some(*space),
+        Said::Name(space) | Said::Nothing(space) if coded => {
+            (*space != Named::Srgb).then_some(*space)
+        }
         Said::Otherwise if coded && source.rgb_icc().is_some() => None,
         _ => Some(room),
     };

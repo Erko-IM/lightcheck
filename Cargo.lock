@@ -1946,6 +1946,7 @@ dependencies = [
  "jixel",
  "jxl",
  "jxr",
+ "libc",
  "libjpeg-turbo-rs",
  "libloading",
  "memchr",

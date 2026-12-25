@@ -47,7 +47,7 @@ impl Space {
             .as_ref()
             .is_none_or(|s| matches!(s.kind, Kind::Curves(_)));
         let (way, source) = if curves && colors < 4 {
-            let source = source.unwrap_or_else(|| Source::named(untagged));
+            let source = source.unwrap_or_else(|| Source::assumed(untagged));
             (ToLight::Curve(Table::of_bits(&source, bits)), source)
         } else {
             // A table takes greys as RGB.
@@ -205,7 +205,7 @@ impl Way {
         untagged: Named,
     ) -> Result<(Way, Source), Error> {
         let plain = || {
-            let source = Source::named(untagged);
+            let source = Source::assumed(untagged);
             let Kind::Curves(curves) = &source.kind else {
                 unreachable!("built-in spaces have curves")
             };

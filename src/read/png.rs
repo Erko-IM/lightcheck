@@ -252,7 +252,7 @@ impl<'a> File<'a> {
             Some(gamma) => Source::from_gamma(gamma, self.primaries),
             None => None,
         })
-        .unwrap_or_else(|| Source::named(ask.told(self.exif.as_deref()).untagged))
+        .unwrap_or_else(|| Source::assumed(ask.told(self.exif.as_deref()).untagged))
     }
 
     fn sample(&self) -> Sample {

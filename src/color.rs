@@ -174,6 +174,8 @@ pub enum Said {
     Icc(Arc<Vec<u8>>),
     /// Primaries and transfer as ITU-T H.273 numbers them.
     Cicp([u8; 2]),
+    /// By a word for it, or by being of a kind that always is in this one.
+    Name(Named),
     /// It didn't, and is taken to be this.
     Nothing(Named),
     /// Some other way, or as light without a curve.
@@ -371,12 +373,33 @@ impl Table {
     }
 }
 
+/// What comes after the name of a space that is only taken for granted.
+pub const ASSUMED: &str = ", assumed, as the file doesn't say";
+
 impl Source {
     pub fn named(space: Named) -> Source {
         let source =
             Source::from_profile(space.profile(), space.name().into()).expect("a built-in profile");
         Source {
+            said: Said::Name(space),
+            ..source
+        }
+    }
+
+    /// For a file that doesn't say what it is in.
+    pub fn assumed(space: Named) -> Source {
+        Source {
             said: Said::Nothing(space),
+            ..Source::named(space)
+        }
+    }
+
+    /// For one in floating point that doesn't say, which is as good as always
+    /// light.
+    pub fn assumed_light(space: Named) -> Source {
+        let source = Source::linear(space);
+        Source {
+            name: source.name + ASSUMED,
             ..source
         }
     }
@@ -602,7 +625,7 @@ impl Source {
         if self.is_hdr() {
             return None;
         }
-        if let Said::Nothing(space) = self.said {
+        if let Said::Name(space) | Said::Nothing(space) = self.said {
             return space.profile().encode().ok();
         }
         let mut profile = Named::Srgb.profile();

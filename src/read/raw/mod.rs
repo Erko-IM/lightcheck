@@ -121,7 +121,11 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     };
     let by = if square { [1.0; 2] } else { stretch(&raw) };
     let (size, full) = develop::squared(size, full, by)?;
-    let source = Source::linear(Named::ProPhoto);
+    // The space this app develops it in says nothing of the photo.
+    let source = Source {
+        name: concat!("Raw, developed by ", env!("CARGO_PKG_NAME")).into(),
+        ..Source::linear(Named::ProPhoto)
+    };
     let about = about(&raw);
     Ok(Picture::new(size, source, full, About { short, ..about }))
 }

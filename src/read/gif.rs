@@ -44,7 +44,7 @@ fn pictures(bytes: &[u8], most: usize, ask: &Ask) -> Result<Picture, Error> {
         )));
     }
     let source = file.icc.as_deref().and_then(Source::from_icc);
-    let source = source.unwrap_or_else(|| Source::named(ask.untagged));
+    let source = source.unwrap_or_else(|| Source::assumed(ask.untagged));
     let mut film = Film::new(size, source, Sample::U8, 3, ask)?;
     let mut about = About {
         format: "GIF",

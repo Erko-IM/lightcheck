@@ -318,7 +318,12 @@ mod tests {
         for (format, space) in [(PLAIN, Named::AdobeRgb), (SRGB, Named::Srgb)] {
             let picture = picture(file(format, 0, &BC1), 0);
             assert_eq!((picture.size, picture.bits), ([4, 4], 8));
-            assert!(matches!(picture.source.said, Said::Nothing(s) if s == space));
+            let said = match picture.source.said {
+                Said::Name(said) => format == SRGB && said == space,
+                Said::Nothing(taken) => format == PLAIN && taken == space,
+                _ => false,
+            };
+            assert!(said, "{format}");
             let pixels = bytes(&picture);
             let each = pixels.len() / 16;
             let rows = [[255, 0, 0], [0, 0, 255], [170, 0, 85], [85, 0, 170]];

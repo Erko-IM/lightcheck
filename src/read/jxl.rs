@@ -336,7 +336,7 @@ impl Shape {
         if own_colors && !profile.can_output_to() {
             // The decoder can't make the profile's own values, and light holds
             // colours that sRGB's whole numbers would cut off.
-            let own = source.unwrap_or_else(|| Source::named(ask.untagged));
+            let own = source.unwrap_or_else(|| Source::assumed(ask.untagged));
             return Ok(Shape {
                 size,
                 colors: 3,

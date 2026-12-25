@@ -80,13 +80,13 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     };
     let lab = matches!(frame.photometric, CIE_LAB | ICC_LAB | ITU_LAB);
     // Floating point is light, unless a profile says otherwise.
-    let source = source
-        .or_else(|| (frame.format == FLOAT && inks < 4).then(|| Source::linear(ask.untagged)));
+    let light = || Source::assumed_light(ask.untagged);
+    let source = source.or_else(|| (frame.format == FLOAT && inks < 4).then(light));
     let curves = source
         .as_ref()
         .is_none_or(|s| matches!(s.kind, Kind::Curves(_)));
     if frame.format == WHOLE && frame.bits <= 16 && inks != 4 && !lab && curves {
-        let source = source.unwrap_or_else(|| Source::named(ask.untagged));
+        let source = source.unwrap_or_else(|| Source::assumed(ask.untagged));
         let table = Table::of_bits(&source, frame.bits);
         let mut coded = Coded {
             colors: inks,
@@ -936,7 +936,7 @@ fn palette(
     about.bits = bytes as u32 * 8;
     let source = source
         .filter(|s| matches!(s.kind, Kind::Curves(_)))
-        .unwrap_or_else(|| Source::named(ask.untagged));
+        .unwrap_or_else(|| Source::assumed(ask.untagged));
     let table = Table::of_bits(&source, about.bits);
     let coded = Coded::packed(out, size[0], sample, 3, Alpha::None);
     Ok(Picture::new(size, source, Full::Coded(coded, table), about))

@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What people call it there.
 pub const MANAGER: &str = if cfg!(target_os = "macos") {
@@ -24,6 +25,25 @@ pub const TO_TRASH: &str = if cfg!(windows) {
 } else {
     "Move to the Trash"
 };
+
+/// A time as clocks here show it, to the minute.
+pub fn local(at: SystemTime) -> Option<String> {
+    let seconds = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let seconds = libc::time_t::try_from(seconds).ok()?;
+    // SAFETY: zeros will do for its numbers, and for a pointer that nobody
+    // follows here, until the call has filled it in.
+    let at = unsafe {
+        let mut at: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
+        let done = !libc::localtime_r(&raw const seconds, &raw mut at).is_null();
+        #[cfg(windows)]
+        let done = libc::localtime_s(&raw mut at, &raw const seconds) == 0;
+        done.then_some(at)?
+    };
+    let (year, month) = (at.tm_year + 1900, at.tm_mon + 1);
+    let (day, hour, minute) = (at.tm_mday, at.tm_hour, at.tm_min);
+    Some(format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}"))
+}
 
 /// Opens the folder a file is in, with the file picked out.
 pub fn reveal(path: &Path) {
@@ -151,6 +171,26 @@ pub fn trash(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_time_is_one_of_here() {
+        // Five and a half hours ahead of London in winter.
+        const HERE: &str = "HERE-5:30";
+        if std::env::var_os("TZ").is_some_and(|zone| zone == HERE) {
+            // Noon in London in summer.
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_781_521_200);
+            assert_eq!(super::local(at).unwrap(), "2026-06-15 16:30");
+            return;
+        }
+        // A program has one zone from its start on, so this is one of its own.
+        let done = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "files::tests::a_time_is_one_of_here"])
+            .env("TZ", HERE)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(said.contains("1 passed"), "{said}");
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn an_address_has_nothing_in_it_that_ends_it_early() {

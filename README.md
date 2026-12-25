@@ -53,7 +53,7 @@ On a Mac, macOS asks the first time you open a picture from Downloads, Desktop, 
 - In the settings you can have a folder go by date, oldest or newest first, instead of by name. The date is the one Explorer and Finder show as modified, which for a photo straight out of a camera is when it was taken.
 - "f", Enter, F11 or the middle button is full screen. Esc goes back out of that, or out of whatever else is open, and with nothing open it closes lightcheck. In the settings you can have pictures open in full screen right away, which on Windows is what gets all 10 bits to the screen (more on that below).
 - "r" turns the picture, "shift+r" the other way. That goes for looking at it and for converting, the file itself stays as it is.
-- "i" shows what the photo says about itself: camera, lens, exposure, place, and its colour space, plus the values under the pointer.
+- "i" shows what the photo says about itself: camera, lens, exposure, place, and its colour space, or that it says none and which one lightcheck assumes, plus the size and date of the file and the values under the pointer.
 - Page up and page down go through a file with several pictures in it.
 - Delete moves the file to the bin right away, without asking (on a Mac also command and backspace).
 - Right-click for copying the picture, opening it in another program, showing the file in its folder, the bin, and the settings. Ctrl+c copies too (on a Mac command and c), and "o" opens other files.

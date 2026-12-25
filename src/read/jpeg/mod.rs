@@ -67,7 +67,7 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let coded = Coded::packed(samples, size[0], sample, inks.min(3), Alpha::None);
     let curves = |s: &Source| matches!(s.kind, color::Kind::Curves(_));
     if inks < 4 && source.as_ref().is_none_or(curves) {
-        let source = source.unwrap_or_else(|| Source::named(ask.untagged));
+        let source = source.unwrap_or_else(|| Source::assumed(ask.untagged));
         let table = Table::of_bits(&source, bits);
         return Ok(Picture::new(size, source, Full::Coded(coded, table), about));
     }

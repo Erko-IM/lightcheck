@@ -50,7 +50,7 @@ pub fn knows(bytes: &[u8], _: &str) -> bool {
 pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let (file, layers) = File::new(&bytes)?;
     let own = file.icc.and_then(Source::from_icc);
-    let own = own.unwrap_or_else(|| Source::named(ask.untagged));
+    let own = own.unwrap_or_else(|| Source::assumed(ask.untagged));
     let source = match file.space {
         Space::Own => own.clone(),
         Space::Light => curved(&own, Source::linear(Named::Srgb), ", linear"),

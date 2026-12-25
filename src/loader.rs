@@ -37,7 +37,7 @@ pub enum Loaded {
 
 /// When a file was last written to, and how long it is. One saved anew by
 /// another program, or copied further, has others.
-type Stamp = Option<(SystemTime, u64)>;
+pub type Stamp = Option<(SystemTime, u64)>;
 
 /// Whether a file was written to so lately that more of it may be on its way.
 fn fresh(stamp: &Stamp) -> bool {
@@ -144,6 +144,11 @@ impl Loader {
 
     pub fn get(&self, key: &Key) -> Option<Loaded> {
         self.shared.lock().done.get(key).cloned()
+    }
+
+    /// What there was to know of the file when its picture was read.
+    pub fn stamp(&self, key: &Key) -> Stamp {
+        self.shared.lock().stamps.get(key).copied().flatten()
     }
 
     /// Reads everything anew, as the file or how to read it changed.

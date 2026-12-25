@@ -36,6 +36,7 @@ heifer-isobmff = "=1.9.0"
 jixel = { version = "0.5.17", default-features = false, features = ["avx", "neon", "sse"] }
 jxl = { version = "0.8.0", default-features = false, features = ["avx", "neon", "sse42"] }
 jxr = "=0.1.2"
+libc = "0.2.192"
 libjpeg-turbo-rs = "=0.10.2"
 memchr = "2.8.4"
 moxcms = { version = "0.9.3", default-features = false }
