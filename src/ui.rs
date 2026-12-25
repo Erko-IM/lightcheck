@@ -267,7 +267,7 @@ pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
         context.set_cursor_icon(egui::CursorIcon::None);
     }
     menu(&context, core, acts);
-    message(&context, core, room);
+    message(&context, core, frame, room);
 }
 
 /// What there is to do with the file, where the picture was clicked.
@@ -556,14 +556,7 @@ fn nothing(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
                 let name = key.path.file_name().unwrap_or_default().to_string_lossy();
                 ui.label(RichText::new(name).size(17.0));
                 ui.label(RichText::new(why).color(QUIET));
-            } else if core.asked.is_some() {
-                // Most pictures are there before this could be read.
-                if core.since.elapsed() > Duration::from_millis(250) {
-                    ui.spinner();
-                } else {
-                    ui.ctx().request_repaint_after(Duration::from_millis(260));
-                }
-            } else {
+            } else if core.asked.is_none() {
                 ui.label(
                     RichText::new(icon::IMAGE)
                         .font(FontId::new(56.0, icons()))
@@ -604,18 +597,26 @@ fn nothing(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
     });
 }
 
-fn message(context: &Context, core: &mut Core, room: egui::Rect) {
-    let Some((text, since)) = &core.ui.message else {
-        return;
-    };
+/// What there is to say, and which picture is still being read.
+fn message(context: &Context, core: &mut Core, frame: Room, room: egui::Rect) {
+    // Most pictures are there before this could be read.
+    const SOON: Duration = Duration::from_millis(250);
+    let again = |left: Duration| context.request_repaint_after(left + Duration::from_millis(10));
     // A long one takes longer to read.
-    let shown = Duration::from_millis((text.len() as u64 * 60).max(4000));
-    if since.elapsed() > shown {
-        core.ui.message = None;
+    let stays = |text: &str| Duration::from_millis((text.len() as u64 * 60).max(4000));
+    let over = |(text, since): &mut (String, Instant)| since.elapsed() > stays(text);
+    core.ui.message.take_if(over);
+    if let Some((text, since)) = &core.ui.message {
+        again(stays(text).saturating_sub(since.elapsed()));
+    }
+    let mut awaited = core.awaited(frame);
+    if awaited.is_some() && core.since.elapsed() < SOON {
+        again(SOON.saturating_sub(core.since.elapsed()));
+        awaited = None;
+    }
+    if awaited.is_none() && core.ui.message.is_none() {
         return;
     }
-    context
-        .request_repaint_after(shown.saturating_sub(since.elapsed()) + Duration::from_millis(10));
     egui::Area::new(Id::unique("message"))
         .pivot(Align2::CENTER_TOP)
         .constrain_to(room)
@@ -626,7 +627,19 @@ fn message(context: &Context, core: &mut Core, room: egui::Rect) {
                 .fill(FLOATING)
                 .corner_radius(10)
                 .inner_margin(Margin::symmetric(14, 9));
-            panel.show(ui, |ui| ui.label(text));
+            panel.show(ui, |ui| {
+                ui.set_max_width(room.width() - 60.0);
+                if let Some(key) = awaited {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        let name = key.path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.add(egui::Label::new(name).truncate());
+                    });
+                }
+                if let Some((text, _)) = &core.ui.message {
+                    ui.label(text);
+                }
+            });
         });
 }
 
@@ -635,6 +648,7 @@ mod tests {
     use super::*;
     use crate::settings::Settings;
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
+    use std::path::PathBuf;
 
     fn find(shape: &Shape, text: &str) -> Option<Rect> {
         match shape {
@@ -689,6 +703,57 @@ mod tests {
     }
 
     #[test]
+    fn what_takes_long_is_named_and_what_failed_before_it_is_not() {
+        let mut core = Core::new(Settings::default(), || {});
+        let context = Context::default();
+        style(&context);
+        // Whether a text is there, and the sign that turns, the only line here
+        // with bends in it.
+        let drawn = |core: &mut Core, text: &str| {
+            let frame = core.frame([900, 700], 1.0);
+            let pass = |_| {
+                let mut output = context.run_ui(RawInput::default(), |ui| {
+                    show(ui, core, frame, &mut Vec::new())
+                });
+                output.textures_delta.clear();
+                let has = |has: &dyn Fn(&Shape) -> bool| {
+                    output.shapes.iter().any(|clipped| has(&clipped.shape))
+                };
+                (
+                    has(&|shape| find(shape, text).is_some()),
+                    has(&|shape| matches!(shape, Shape::Path(_))),
+                )
+            };
+            (0..4).map(pass).last().unwrap()
+        };
+        let seen = |core: &mut Core, text: &str| drawn(core, text).0;
+        core.files = ["1.jpg", "2.jpg"].map(PathBuf::from).to_vec();
+        core.go_to(0, 0);
+        // These files aren't there, which the loader may have found already.
+        core.failed = None;
+        // A busy machine draws this for longer than people wait.
+        let hour = Duration::from_secs(3600);
+        core.since += hour;
+        assert_eq!(drawn(&mut core, "1.jpg"), (false, false));
+        let long = Duration::from_secs(1);
+        core.since -= hour + long;
+        assert_eq!(drawn(&mut core, "1.jpg"), (true, true));
+        // As its folder being listed does.
+        core.go_to(0, 0);
+        assert!(core.since.elapsed() >= long);
+
+        core.failed = core.asked.clone().map(|key| (key, "Not a picture".into()));
+        assert!(seen(&mut core, "Not a picture"));
+        assert_eq!(core.awaited(core.frame([900, 700], 1.0)), None);
+        core.go(1);
+        assert!(!seen(&mut core, "Not a picture"));
+        core.failed = None;
+        core.since -= long;
+        core.ui.say("Copied".into());
+        assert!(seen(&mut core, "2.jpg") && seen(&mut core, "Copied"));
+    }
+
+    #[test]
     fn a_folder_that_is_shut_is_said_once_and_to_the_arrow_keys() {
         let mut core = Core::new(Settings::default(), || {});
         let mut said = |act: &dyn Fn(&mut Core)| {
@@ -736,7 +801,7 @@ mod tests {
     fn another_app_can_have_the_file() {
         const SIZE: [u32; 2] = [900, 700];
         let mut core = Core::new(Settings::default(), || {});
-        let file = std::path::PathBuf::from("/a/one.jpg");
+        let file = PathBuf::from("/a/one.jpg");
         core.files = vec![file.clone()];
         let key = crate::loader::Key {
             path: file.clone(),

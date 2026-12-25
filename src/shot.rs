@@ -46,7 +46,8 @@ pub fn command(words: &[OsString]) -> ExitCode {
 /// `size` in pixels, `scale` of them to a point. `keys` says what to open:
 /// s, i and e as the keys do, k for the list of them, m for the menu, M for one opened near the
 /// lower right corner, o for the apps a Mac has for the file, h to leave the buttons out, 1 to stop at what a file
-/// has to show first, z for the zoom to be kept.
+/// has to show first, z for the zoom to be kept, w for the last of the files
+/// to be waited for.
 fn take(
     files: Vec<PathBuf>,
     to: &Path,
@@ -76,6 +77,12 @@ fn take(
     core.settings.info = keys.contains('i');
     core.settings.fade = false;
     core.keep = keys.contains('z');
+    if let (true, Some(last), Some(asked)) =
+        (keys.contains('w'), core.files.last(), &mut core.asked)
+    {
+        asked.path = last.clone();
+        core.since -= Duration::from_secs(1);
+    }
     core.ui.side = match keys {
         k if k.contains('s') => Some(ui::Side::Settings),
         k if k.contains('e') => Some(ui::Side::Convert),

@@ -360,8 +360,13 @@ impl Core {
                 keys.push(near);
             }
         }
+        // Why another one can't be read is not for under this one's title.
+        self.failed.take_if(|(failed, _)| *failed != key);
+        // Its folder being listed asks for the same one again.
+        if self.asked.as_ref() != Some(&key) {
+            self.since = Instant::now();
+        }
         self.asked = Some(key);
-        self.since = Instant::now();
         self.loader.want(keys);
         self.arrived();
     }
@@ -593,6 +598,22 @@ impl Core {
         let failed = self.failed.as_ref().map(|(key, _)| key);
         let seen = self.shown.as_ref().map(|shown| &shown.key).or(failed);
         seen.filter(|key| self.files.get(self.index) == Some(&key.path))
+    }
+
+    /// The picture asked for, while another one or none is on the screen, or
+    /// only a small one in its stead that is too coarse for the zoom.
+    pub fn awaited(&self, frame: Frame) -> Option<&Key> {
+        let asked = self.asked.as_ref()?;
+        let there = match (&self.shown, &self.failed) {
+            (Some(shown), _) if shown.key == *asked => {
+                let small = shown.picture.size;
+                let scale = self.place(frame).map(|place| place.of(small).scale);
+                !shown.stands_in() || scale.is_none_or(|scale| scale <= 1.0)
+            }
+            (_, Some((failed, _))) => failed == asked,
+            _ => false,
+        };
+        (!there).then_some(asked)
     }
 
     /// Takes the picture seen off the list, as its file is gone.
@@ -2005,6 +2026,27 @@ mod tests {
         // the new one is there.
         assert_eq!(read([80, 60], Some([320, 240])), None);
         assert_eq!(read([320, 240], None), Some(8.0));
+    }
+
+    #[test]
+    fn a_small_one_does_for_the_picture_until_it_is_zoomed_into() {
+        let mut core = Core::new(Settings::default(), || {});
+        let frame = core.frame([800, 600], 1.0);
+        let key = Key {
+            path: "one".into(),
+            page: 0,
+        };
+        core.asked = Some(key.clone());
+        assert_eq!(core.awaited(frame), Some(&key));
+        let small = Arc::new(blank([120, 80], 1, Some([240, 160])));
+        core.put(key.clone(), Loaded::Early(small, 1));
+        core.zoom_to(0.5, [0.0; 2], frame);
+        assert_eq!(core.awaited(frame), None);
+        core.zoom_to(1.0, [0.0; 2], frame);
+        assert_eq!(core.awaited(frame), Some(&key));
+        let real = Arc::new(blank([240, 160], 1, None));
+        core.put(key, Loaded::Picture(real, 2));
+        assert_eq!(core.awaited(frame), None);
     }
 
     /// The keys, as they are called in the list of them.
