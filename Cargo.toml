@@ -1,6 +1,6 @@
 [package]
 name = "lightcheck"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Erko-IM"]
 edition = "2024"
 description = "Fast photo viewer and converter with true colours"
