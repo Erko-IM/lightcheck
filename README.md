@@ -74,7 +74,9 @@ Out of the box it uses the profile your system has for the screen the window is 
 
 A photo's own colour space is always honoured, and one that doesn't say is taken for sRGB, which you can change too.
 
-HDR photos and renders hold light that is brighter than white. On Windows with HDR on, and on a Mac whose screen goes brighter than white, like that of a MacBook Pro, that's how you see them. A Mac's screen has the more room for it the darker it is set, and lightcheck asks for it only while such a picture is on the screen, so your other photos and apps look the same as always (with a colour space picked by hand for the screen it ends at white). What is too bright for a Mac's screen, and everywhere else what is brighter than white, is rolled off instead of cut off, and the rest of the picture stays as it is. Converting one to a format that has no HDR, like JPEG, does the same.
+HDR photos and renders hold light that is brighter than white. On Windows with HDR on, and on a Mac whose screen goes brighter than white, like that of a MacBook Pro, that's how you see them. What is too bright for the screen, and everywhere else what is brighter than white, is rolled off instead of cut off, and the rest of the picture stays as it is. Converting one to a format that has no HDR, like JPEG, does the same.
+
+A Mac's screen has the more room above white the darker it is set, and lightcheck asks for it only while such a picture is on the screen, so your other photos and apps look the same as always. With a colour space picked by hand for the screen, it ends at white. On Windows, how bright a screen gets is what the screen says of itself. If bright parts look flat there, Microsoft's free Windows HDR Calibration app sets that right, for every app.
 
 ### Converting
 

@@ -646,13 +646,14 @@ pub fn look(wish: &Wish, route: &Route, preview: bool, warn: bool) -> (Look, Opt
     let output = if route.system {
         let white = match wish.display.managed {
             // Windows counts in units of 80 nits.
-            Managed::Hdr { white } => white / 80.0,
+            Managed::Hdr { white, .. } => white / 80.0,
             _ => route.white,
         };
         Output::Extended {
             white,
+            // What is brighter than a screen in HDR gets, Windows cuts off.
             room: match wish.display.managed {
-                Managed::Hdr { .. } => f32::MAX,
+                Managed::Hdr { white, peak } => peak.map_or(f32::MAX, |peak| peak / white),
                 _ => 1.0,
             },
         }
@@ -729,6 +730,30 @@ mod tests {
     fn a_picture_is_drawn_again_while_the_room_for_it_changes() {
         assert!(differs(4.0, 1.2, 1.3) && differs(4.0, 3.9, 9.0) && differs(4.0, 9.0, 1.0));
         assert!(!differs(4.0, 1.2, 1.2) && !differs(4.0, 4.0, 4.1) && !differs(4.0, 9.0, 8.0));
+    }
+
+    #[test]
+    fn a_screen_in_hdr_has_the_room_above_white_that_it_says() {
+        let settings = Settings::default();
+        let room = |managed| {
+            let display = Display {
+                managed,
+                ..Display::default()
+            };
+            let wish = Wish {
+                settings: &settings,
+                display: &display,
+                full_screen: false,
+            };
+            match look(&wish, &route(&wish, wide), false, false).0.output {
+                Output::Extended { room, .. } => room,
+                Output::Screen(_) => panic!("the system converts"),
+            }
+        };
+        let hdr = |peak| Managed::Hdr { white: 200.0, peak };
+        assert_eq!(room(hdr(Some(1000.0))), 5.0);
+        assert_eq!(room(hdr(None)), f32::MAX);
+        assert_eq!(room(Managed::Yes), 1.0);
     }
 
     #[cfg(windows)]

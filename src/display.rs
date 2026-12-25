@@ -35,8 +35,9 @@ pub enum Managed {
     No,
     /// The system turns every app's colours into the screen's.
     Yes,
-    /// The same, with a normal white of this many nits among brighter ones.
-    Hdr { white: f32 },
+    /// The same, with a normal white of this many nits among brighter ones, up
+    /// to the peak of the screen where that is known.
+    Hdr { white: f32, peak: Option<f32> },
 }
 
 impl Display {
@@ -191,23 +192,21 @@ mod system {
         Some(display)
     }
 
-    /// Whether a screen is in HDR, which this says for certain and nothing of
-    /// automatic colour management.
-    fn is_hdr(monitor: HMONITOR) -> bool {
+    /// How many nits a screen in HDR gets to: as Windows' own calibration
+    /// found, or else as the screen says of itself. This says for certain that
+    /// a screen is in HDR, and nothing of automatic colour management.
+    fn hdr(monitor: HMONITOR) -> Option<f32> {
         // SAFETY: nothing but calls to objects that are there for as long.
         unsafe {
-            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-                return false;
-            };
+            let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
             let cards = (0..).map_while(|i| factory.EnumAdapters1(i).ok());
             let mut screens =
                 cards.flat_map(|card| (0..).map_while(move |i| card.EnumOutputs(i).ok()));
-            screens.any(|screen| {
-                let about = screen.cast::<IDXGIOutput6>().and_then(|s| s.GetDesc1());
-                about.is_ok_and(|about| {
-                    about.Monitor == monitor
-                        && about.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-                })
+            screens.find_map(|screen| {
+                let about = screen.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()?;
+                (about.Monitor == monitor
+                    && about.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                    .then_some(about.MaxLuminance)
             })
         }
     }
@@ -348,13 +347,17 @@ mod system {
         // manages colour on a screen in SDR. What that one says with HDR on as
         // well isn't known.
         let (composed, managed) = (bits & 2 != 0, bits & 4 != 0);
-        display.managed = match (composed, managed && !is_hdr(monitor)) {
+        let peak = composed.then(|| hdr(monitor)).flatten();
+        display.managed = match (composed, managed && peak.is_none()) {
             (false, _) => Managed::No,
             (true, true) => Managed::Yes,
             // In thousandths of 80 nits.
-            (true, false) => Managed::Hdr {
-                white: white.SDRWhiteLevel as f32 / 1000.0 * 80.0,
-            },
+            (true, false) => {
+                let white = white.SDRWhiteLevel as f32 / 1000.0 * 80.0;
+                // Some screens say 0 or next to nothing.
+                let peak = peak.filter(|peak| *peak > white);
+                Managed::Hdr { white, peak }
+            }
         };
     }
 }
