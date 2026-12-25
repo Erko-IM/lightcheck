@@ -32,6 +32,8 @@ pub struct Settings {
     /// Started with a picture, it fills the screen.
     pub full_screen: bool,
     pub info: bool,
+    /// lightcheck was made the app that pictures open with.
+    pub opens_pictures: bool,
     pub window: Option<Placed>,
     /// What was last picked for converting.
     pub convert: Plan,
@@ -138,6 +140,7 @@ impl Default for Settings {
             fade: true,
             full_screen: false,
             info: false,
+            opens_pictures: false,
             window: None,
             convert: Plan::default(),
             convert_to: None,

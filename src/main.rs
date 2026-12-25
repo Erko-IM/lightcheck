@@ -7,6 +7,11 @@ mod broken;
 mod color;
 mod command;
 mod convert;
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "macOS asks about each format one by one")
+)]
+mod default_app;
 mod display;
 mod draw;
 #[cfg(test)]

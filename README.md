@@ -38,7 +38,7 @@ This project is open-source - no catch, nothing proprietary. Use it, fork it, do
 
 ### Making it the app your pictures open with
 
-On Windows, start lightcheck without a picture and click "Open pictures with lightcheck…", which is in its settings too (the gear, or "s"): it opens the page in Windows' own settings where you pick which kinds of files go to it, as Windows lets no app do that by itself. On a Mac, right-click a picture in Finder, pick Get Info, then lightcheck under "Open with", and click Change All. On Linux your file manager has it under "Open with".
+On Windows and Linux, start lightcheck without a picture and click "Open pictures with lightcheck", which is in its settings too (the gear, or "s"). "Undo" there gives every format back to the app it had, and so does uninstalling on Windows. Files that other programs keep their work in, like PSD, XCF and SVG, stay with those. Windows lets only you change the formats that have an app picked for them already, mostly the common ones like JPEG and PNG: the settings name them, with a button to the page in Windows' own settings where you do that. On a Mac, right-click a picture in Finder, pick Get Info, then lightcheck under "Open with", and click Change All. On Linux your file manager has it under "Open with".
 
 ### Looking at pictures
 

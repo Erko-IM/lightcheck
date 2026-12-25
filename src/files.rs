@@ -101,7 +101,7 @@ fn address(path: &Path) -> String {
 }
 
 /// Opens the page of Windows' settings where lightcheck can be made the app
-/// that pictures open with. No app may do that itself.
+/// for formats that somebody has picked another for. No app may do that itself.
 #[cfg(windows)]
 pub fn choose_as_default() {
     use windows::Win32::UI::Shell::ShellExecuteW;

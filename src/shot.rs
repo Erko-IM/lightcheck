@@ -3,6 +3,7 @@
 
 use crate::app::{Act, Core};
 use crate::color::{Named, Screen};
+use crate::default_app::Standing;
 use crate::draw::{Look, Output, Painter, Scene, into_memory};
 use crate::gpu;
 use crate::settings::Settings;
@@ -48,7 +49,8 @@ pub fn command(words: &[OsString]) -> ExitCode {
 /// opened near the lower right corner, o for the apps a Mac has for the file, h
 /// to leave the buttons out, 1 to stop at what a file has to show first, w for
 /// the last of the files to be waited for, p for a screen that says it shows
-/// more than sRGB.
+/// more than sRGB, a for one whose colours Windows can manage, d for formats of
+/// which some open with lightcheck and D for some that it was given.
 fn take(
     files: Vec<PathBuf>,
     to: &Path,
@@ -90,6 +92,16 @@ fn take(
         _ => None,
     };
     core.display.primaries = keys.contains('p').then(|| Named::DisplayP3.primaries());
+    core.display.manageable = keys.contains('a');
+    core.ui.standing = keys.contains(['d', 'D']).then(|| Standing {
+        all: 113,
+        left: [
+            ".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".bmp", ".heic", ".webp",
+        ]
+        .map(Into::into)
+        .to_vec(),
+        taken: keys.contains('D'),
+    });
     core.pointer = [f64::from(size[0]) / 2.0, f64::from(size[1]) / 2.0];
     let part = if keys.contains('M') { 0.96 } else { 0.33 };
     core.ui.menu = keys.contains(['m', 'M']).then(|| {

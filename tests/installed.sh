@@ -70,6 +70,12 @@ made=$(cygpath -m "$(mktemp -d)")
 [ -s "$made/heic-tiles.png" ] || die "it made no file"
 rm -r "$made"
 
-echo "removing it"
+echo "removing it, once it was made the app for two formats"
+for end in cr3 qoi; do reg add "HKCU\\Software\\Classes\\.$end" /ve /d lightcheck.picture /f >/dev/null; done
+reg add 'HKCU\Software\lightcheck\Before' /v .cr3 /d their.app /f >/dev/null
+reg add 'HKCU\Software\lightcheck\Before' /v .qoi /d "" /f >/dev/null
 "$app/uninstall.exe" /S
 soon gone || die "this is left behind: $(there)"
+reg query 'HKCU\Software\Classes\.cr3' /ve | grep -q their.app || die "the app a format had before isn't back"
+if reg query 'HKCU\Software\Classes\.qoi' /ve | grep -q lightcheck; then die "a format is left without an app"; fi
+reg delete 'HKCU\Software\Classes\.cr3' /ve /f >/dev/null

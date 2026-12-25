@@ -3,6 +3,7 @@
 use super::{QUIET, facts, keys};
 use crate::app::{Act, Core};
 use crate::color::Named;
+use crate::default_app::Standing;
 use crate::display::Managed;
 use crate::settings::{Background, Converter, Depth, Order, Settings, Space, Wheel};
 use egui::{ComboBox, OpenUrl, RichText, ScrollArea, Ui};
@@ -125,8 +126,9 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
             ],
         );
 
-        #[cfg(windows)]
-        choose_as_default(ui);
+        if let Some(standing) = &core.ui.standing {
+            opens_pictures(ui, standing, acts);
+        }
 
         title(ui, "Window");
         pick(
@@ -154,12 +156,14 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         ui.add_space(12.0);
         if ui.button("Back to the defaults").clicked() {
             let Settings {
+                opens_pictures,
                 window,
                 convert,
                 convert_to,
                 ..
             } = new.clone();
             new = Settings {
+                opens_pictures,
                 window,
                 convert,
                 convert_to,
@@ -199,13 +203,51 @@ pub fn manage(ui: &mut Ui, core: &Core, acts: &mut Vec<Act>) {
     ui.label(RichText::new("Windows lets only 8 bits through from a window, even a maximized one. This turns on its \u{201c}Automatically manage colour for apps\u{201d} for this screen, which goes for every app. Programs that match colours themselves may then show no more than sRGB.").color(QUIET));
 }
 
-/// The way to Windows' own settings, as only there an app is made the one that
-/// pictures open with.
-#[cfg(windows)]
-pub fn choose_as_default(ui: &mut Ui) {
-    if ui.button("Open pictures with lightcheck…").clicked() {
-        crate::files::choose_as_default();
+/// Which formats open with lightcheck, and the way to change that. Those that
+/// somebody has picked an app for, Windows lets only them change, in its own
+/// settings.
+fn opens_pictures(ui: &mut Ui, standing: &Standing, acts: &mut Vec<Act>) {
+    let Standing { all, left, taken } = standing;
+    ui.add_space(4.0);
+    ui.label(match all - left.len() {
+        0 => "Pictures open with other apps.".into(),
+        ours if ours == *all => "Pictures open with lightcheck.".into(),
+        ours => format!("{ours} of {all} formats open with lightcheck."),
+    });
+    let theirs = cfg!(windows) && !left.is_empty();
+    if *taken && theirs {
+        const MOST: usize = 30;
+        let more = left.len().saturating_sub(MOST);
+        let names = left[..left.len() - more].join(" ");
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        ui.label(
+            RichText::new(format!(
+                "Windows lets only you change the app for {names}{more}."
+            ))
+            .color(QUIET),
+        );
     }
+    ui.horizontal_wrapped(|ui| {
+        if !taken && !left.is_empty() {
+            let hint = "Makes lightcheck the app for every picture format, but for those that programs for editing keep their work in, like PSD, XCF and SVG. You can undo it here.";
+            if ui.button("Open pictures with lightcheck").on_hover_text(hint).clicked() {
+                acts.push(Act::OpenPictures(true));
+            }
+        }
+        #[cfg(windows)]
+        if (*taken && theirs || !taken && left.len() < *all)
+            && ui.button("Windows' settings…").clicked()
+        {
+            crate::files::choose_as_default();
+        }
+        if *taken && ui.button("Undo").clicked() {
+            acts.push(Act::OpenPictures(false));
+        }
+    });
 }
 
 pub fn title(ui: &mut Ui, text: &str) {

@@ -11,6 +11,7 @@ pub mod keys;
 mod settings;
 
 use crate::app::{Act, Core};
+use crate::default_app::Standing;
 use crate::files;
 use crate::settings::Space;
 use crate::view::{Frame as Room, Zoom};
@@ -56,6 +57,8 @@ pub struct State {
     pub apps: Option<Vec<(String, PathBuf)>>,
     /// The finger that opened the menu by resting is still down.
     pub rests: bool,
+    /// Which formats open with lightcheck, once asked for.
+    pub standing: Option<Standing>,
     moved: Instant,
     message: Option<(String, Instant)>,
 }
@@ -70,6 +73,7 @@ impl Default for State {
             #[cfg(target_os = "macos")]
             apps: None,
             rests: false,
+            standing: None,
             moved: Instant::now(),
             message: None,
         }
@@ -594,8 +598,12 @@ fn nothing(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
                     let beside = Layout::left_to_right(Align::Center);
                     ui.allocate_ui_with_layout(both, beside, buttons);
                 }
-                #[cfg(windows)]
-                settings::choose_as_default(ui);
+                let standing = core.ui.standing.as_ref();
+                if standing.is_some_and(|s| !s.taken && !s.left.is_empty())
+                    && ui.button("Open pictures with lightcheck").clicked()
+                {
+                    acts.push(Act::OpenPictures(true));
+                }
             }
         });
     });

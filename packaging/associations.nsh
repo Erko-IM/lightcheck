@@ -1,9 +1,9 @@
 ; Taken in by the installer cargo-packager makes, through preinstall-section in
 ; Cargo.toml: lightcheck among the apps Windows offers for pictures, under Open
 ; with and in Settings, Apps, Default apps. Which app opens them stays as it
-; is, as only the user can change that in Settings. cargo-packager's own file
-; associations would take each format over, and leave it with no app once
-; lightcheck is uninstalled.
+; is until lightcheck is asked to change that (src/default_app.rs), and is as
+; before again once it is uninstalled. cargo-packager's own file associations
+; would take each format over, and leave it with no app then.
 
 !define PICTURE "lightcheck.picture"
 !define CLASSES "Software\Classes"
@@ -155,6 +155,14 @@
 
 !macro Withdraw End
   DeleteRegValue SHCTX "${CLASSES}\.${End}\OpenWithProgids" "${PICTURE}"
+  ; The app it had before lightcheck was made the one for it, or none.
+  ReadRegStr $0 HKCU "${CLASSES}\.${End}" ""
+  StrCmp $0 "${PICTURE}" 0 +6
+  ReadRegStr $0 HKCU "${OWN}\Before" ".${End}"
+  StrCmp $0 "" +3
+  WriteRegStr HKCU "${CLASSES}\.${End}" "" "$0"
+  Goto +2
+  DeleteRegValue HKCU "${CLASSES}\.${End}" ""
 !macroend
 
 ; Has Explorer look again.
@@ -190,6 +198,7 @@ Section "un.OpenWith"
   DeleteRegKey SHCTX "${CLASSES}\Applications\${MAINBINARYNAME}.exe"
   DeleteRegKey SHCTX "${CLASSES}\${PICTURE}"
   DeleteRegKey SHCTX "${OWN}"
+  DeleteRegKey HKCU "${OWN}"
   !insertmacro TellExplorer
 SectionEnd
 

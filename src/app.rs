@@ -6,6 +6,7 @@
 
 use crate::color::{Kind, Named, Source};
 use crate::convert::{Batch, Job, Work};
+use crate::default_app::{self, Standing};
 use crate::display::Display;
 use crate::draw::{self, Look};
 use crate::files;
@@ -50,6 +51,8 @@ pub enum Event {
     Found(Found),
     /// The pictures in a folder, listed for this one of them.
     Listed(PathBuf, Order, io::Result<Vec<PathBuf>>),
+    /// Which formats open with lightcheck, where that can be told.
+    Standing(Option<Standing>),
     /// One more picture is converted, or none will be any more.
     Converted,
     Say(String),
@@ -98,6 +101,8 @@ pub enum Act {
     /// Whether Windows is to manage colour on this screen.
     Manage(bool),
     Settings,
+    /// Makes lightcheck the app that pictures open with, or undoes that.
+    OpenPictures(bool),
     Info,
     Convert,
     StartConverting,
@@ -769,6 +774,9 @@ impl App {
         early: Rc<RefCell<Option<Vec<PathBuf>>>>,
     ) -> App {
         let loaded = proxy.clone();
+        if settings.opens_pictures {
+            std::thread::spawn(default_app::stay);
+        }
         #[cfg(target_os = "macos")]
         let screens = proxy.clone();
         App {
@@ -818,6 +826,7 @@ impl App {
     /// at on their own.
     pub fn open(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
+            self.stand(None);
             return;
         }
         let whole = paths.len() == 1;
@@ -902,6 +911,18 @@ impl App {
         std::thread::spawn(move || {
             let files = folder::around(&path, order);
             let _ = proxy.send_event(Event::Listed(path, order, files));
+        });
+    }
+
+    /// Asks away from the window which formats open with lightcheck, once it was
+    /// made the app for them, or no longer is.
+    fn stand(&self, take: Option<bool>) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(Event::Standing(default_app::stand(take)));
         });
     }
 
@@ -1040,7 +1061,16 @@ impl App {
                 };
                 self.adapt();
             }
-            Act::Settings => core.ui.toggle(ui::Side::Settings),
+            Act::Settings => {
+                core.ui.toggle(ui::Side::Settings);
+                self.stand(None);
+            }
+            Act::OpenPictures(on) => {
+                core.ui.side = Some(ui::Side::Settings);
+                core.settings.opens_pictures = on;
+                self.unsaved = true;
+                self.stand(Some(on));
+            }
             Act::Keys => core.ui.toggle(ui::Side::Keys),
             Act::Info => {
                 core.settings.info = !core.settings.info;
@@ -1933,6 +1963,10 @@ impl ApplicationHandler<Event> for App {
                 }
                 self.redraw();
             }
+            Event::Standing(standing) => {
+                self.core.ui.standing = standing;
+                self.redraw();
+            }
             #[cfg(target_os = "macos")]
             Event::Windowed => self.put_back(),
             #[cfg(target_os = "macos")]
@@ -2019,6 +2053,11 @@ impl ApplicationHandler<Event> for App {
                 // So may the pictures, by a program for editing them, and there
                 // may be more of them.
                 self.core.loader.look_again();
+                // And so may the apps that formats open with, in the system's
+                // settings.
+                if self.core.ui.standing.is_some() {
+                    self.stand(None);
+                }
                 let core = &self.core;
                 if core.whole
                     && !self.listing
