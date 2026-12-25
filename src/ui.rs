@@ -339,7 +339,10 @@ fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
             });
         });
     });
-    if menu.response.clicked_elsewhere() {
+    // The click that opens it may be over before it is there: a tap is.
+    let layer = menu.response.layer_id;
+    let there = context.memory(|memory| memory.areas().visible_last_frame(&layer));
+    if there && menu.response.clicked_elsewhere() {
         core.ui.menu = None;
     }
 }
@@ -792,6 +795,37 @@ mod tests {
             page: 0,
         });
         assert_eq!(press(&mut core, SIZE, "Settings…"), [Act::Settings]);
+        assert_eq!(core.ui.menu, None);
+    }
+
+    #[test]
+    fn a_right_click_that_is_over_at_once_opens_the_menu() {
+        let mut core = Core::new(Settings::default(), || {});
+        let context = Context::default();
+        style(&context);
+        let frame = core.frame([900, 700], 1.0);
+        let click = |core: &mut Core, pos: Pos2| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let click = vec![Event::PointerMoved(pos), button(true), button(false)];
+            for events in [click, Vec::new(), Vec::new()] {
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = context.run_ui(input, |ui| show(ui, core, frame, &mut Vec::new()));
+                output.textures_delta.clear();
+            }
+        };
+        let at = Pos2::new(300.0, 200.0);
+        core.ui.menu = Some(at);
+        click(&mut core, at);
+        assert_eq!(core.ui.menu, Some(at));
+        click(&mut core, Pos2::new(700.0, 500.0));
         assert_eq!(core.ui.menu, None);
     }
 
