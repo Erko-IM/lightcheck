@@ -12,6 +12,7 @@ use crate::files;
 use crate::folder;
 use crate::gpu::{self, Drawn, Gpu, Panels, Route, Wish};
 use crate::loader::{self, Key, Loaded, Loader};
+use crate::open_with;
 use crate::pattern;
 use crate::picture::Picture;
 use crate::settings::{Order, Placed, Settings, Space, Wheel};
@@ -46,6 +47,7 @@ pub enum Event {
     Listed(PathBuf, Order, io::Result<Vec<PathBuf>>),
     /// One more picture is converted, or none will be any more.
     Converted,
+    Say(String),
     /// macOS is done with taking the window out of full screen.
     #[cfg(target_os = "macos")]
     Windowed,
@@ -73,7 +75,9 @@ pub enum Act {
     KeepView,
     ZoomIn,
     ZoomOut,
-    Rotate { clockwise: bool },
+    Rotate {
+        clockwise: bool,
+    },
     FullScreen,
     Preview,
     Warn,
@@ -85,6 +89,11 @@ pub enum Act {
     StopConverting,
     Copy,
     Reveal(PathBuf),
+    /// Asks which app is to have this file.
+    OpenWith(PathBuf),
+    /// This app, or one picked from all there are.
+    #[cfg(target_os = "macos")]
+    OpenIn(PathBuf, Option<PathBuf>),
     Trash,
     Apply(Box<Settings>),
     Close,
@@ -931,6 +940,20 @@ impl App {
                 }
             }
             Act::Reveal(path) => files::reveal(&path),
+            #[cfg(target_os = "macos")]
+            Act::OpenWith(file) => core.ui.apps = Some(open_with::apps(&file)),
+            #[cfg(target_os = "macos")]
+            Act::OpenIn(file, app) => {
+                if let Some(shown) = &self.shown {
+                    open_with::open(&shown.window, file, app, says(&self.proxy));
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            Act::OpenWith(file) => {
+                if let Some(shown) = &self.shown {
+                    open_with::choose(&shown.window, file, says(&self.proxy));
+                }
+            }
             Act::Trash => {
                 let Some(path) = core.seen().map(|key| key.path.clone()) else {
                     return;
@@ -1419,8 +1442,8 @@ impl App {
             (MouseButton::Left, false) => self.dragging = None,
             (MouseButton::Right, true) if self.core.pattern.is_none() => {
                 let scale = self.scale();
-                self.core.ui.menu =
-                    Some(egui::pos2((at[0] / scale) as f32, (at[1] / scale) as f32));
+                let at = at.map(|v| (v / scale) as f32);
+                self.core.ui.open_menu(at.into());
             }
             (MouseButton::Back, true) => self.act(Act::Go(-1), events),
             (MouseButton::Forward, true) => self.act(Act::Go(1), events),
@@ -1429,6 +1452,14 @@ impl App {
         }
         self.core.ui.dragging = self.dragging.is_some();
         self.redraw();
+    }
+}
+
+/// Has the window say something that came of what a thread did.
+fn says(proxy: &EventLoopProxy<Event>) -> impl Fn(String) + Send + 'static {
+    let proxy = proxy.clone();
+    move |text| {
+        let _ = proxy.send_event(Event::Say(text));
     }
 }
 
@@ -1545,6 +1576,10 @@ impl ApplicationHandler<Event> for App {
             }
             #[cfg(target_os = "macos")]
             Event::Windowed => self.put_back(),
+            Event::Say(text) => {
+                self.core.ui.say(text);
+                self.redraw();
+            }
             Event::Converted => {
                 self.core.remember();
                 let core = &self.core;

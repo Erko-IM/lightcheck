@@ -20,6 +20,8 @@ use egui::{
 };
 use egui_phosphor::regular as icon;
 use egui_system_font_provider::SystemFontProvider;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,6 +49,9 @@ pub struct State {
     pub all: bool,
     /// Where the menu is, while there is one, in points.
     pub menu: Option<egui::Pos2>,
+    /// The apps to choose from, which are then in the menu instead.
+    #[cfg(target_os = "macos")]
+    pub apps: Option<Vec<(String, PathBuf)>>,
     moved: Instant,
     message: Option<(String, Instant)>,
 }
@@ -58,6 +63,8 @@ impl Default for State {
             dragging: false,
             all: false,
             menu: None,
+            #[cfg(target_os = "macos")]
+            apps: None,
             moved: Instant::now(),
             message: None,
         }
@@ -81,6 +88,13 @@ impl State {
         } else {
             Some(side)
         };
+    }
+
+    /// With all there is to do in it, even where the apps were just now.
+    pub fn open_menu(&mut self, at: egui::Pos2) {
+        self.menu = Some(at);
+        #[cfg(target_os = "macos")]
+        (self.apps = None);
     }
 
     pub fn moved(&mut self) {
@@ -250,7 +264,11 @@ pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
 
 /// What there is to do with the file, where the picture was clicked.
 fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
-    let Some(at) = core.ui.menu else { return };
+    let Some(at) = core.ui.menu else {
+        #[cfg(target_os = "macos")]
+        (core.ui.apps = None);
+        return;
+    };
     let shown = core.shown.as_ref();
     let seen = core.seen().map(|key| key.path.clone());
     let (reveal, trash) = (
@@ -261,10 +279,27 @@ fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
         ("Open…", Some(Act::Open)),
         ("Copy", shown.map(|_| Act::Copy)),
         ("Convert…", shown.map(|_| Act::Convert)),
+        ("Open with…", seen.clone().map(Act::OpenWith)),
         (&reveal, seen.clone().map(Act::Reveal)),
-        (&trash, seen.map(|_| Act::Trash)),
+        (&trash, seen.as_ref().map(|_| Act::Trash)),
         ("Settings…", Some(Act::Settings)),
     ];
+    let all = all.into_iter();
+    let all: Vec<_> = all
+        .filter_map(|(text, act)| Some((text.to_string(), act?)))
+        .collect();
+    #[cfg(target_os = "macos")]
+    let all = match (&core.ui.apps, seen) {
+        (Some(apps), Some(file)) => {
+            let other = ("Other…".into(), Act::OpenIn(file.clone(), None));
+            let apps = apps.iter().map(|(name, app)| {
+                let act = Act::OpenIn(file.clone(), Some(app.clone()));
+                (name.clone(), act)
+            });
+            apps.chain([other]).collect()
+        }
+        _ => all,
+    };
     // Away from the edges, so that a corner of it is at the pointer, and not
     // an entry that a second click would then hit.
     let middle = context.content_rect().center();
@@ -278,14 +313,23 @@ fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
         Frame::menu(ui.style()).show(ui, |ui| {
             ui.set_width(190.0);
             ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
-                for (text, act) in all {
-                    if let Some(act) = act
-                        && ui.selectable_label(false, text).clicked()
-                    {
-                        acts.push(act);
-                        core.ui.menu = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    #[cfg(target_os = "macos")]
+                    if core.ui.apps.is_some() {
+                        ui.add_enabled(false, egui::Button::selectable(false, "Open with"));
                     }
-                }
+                    for (text, act) in all {
+                        let entry = ui.add(egui::Button::selectable(false, text).truncate());
+                        // The second click of two would be on what the first
+                        // one has put there.
+                        if entry.clicked() && !entry.double_clicked() {
+                            let stays =
+                                cfg!(target_os = "macos") && matches!(act, Act::OpenWith(_));
+                            acts.push(act);
+                            core.ui.menu = core.ui.menu.filter(|_| stays);
+                        }
+                    }
+                });
             });
         });
     });
@@ -689,5 +733,39 @@ mod tests {
         });
         assert_eq!(press(&mut core, SIZE, "Settings…"), [Act::Settings]);
         assert_eq!(core.ui.menu, None);
+    }
+
+    /// Nothing is opened on a Mac before an app is chosen from the list that
+    /// comes in place of the menu.
+    #[test]
+    fn another_app_can_have_the_file() {
+        const SIZE: [u32; 2] = [900, 700];
+        let mut core = Core::new(Settings::default(), || {});
+        let file = std::path::PathBuf::from("/a/one.jpg");
+        core.files = vec![file.clone()];
+        let key = crate::loader::Key {
+            path: file.clone(),
+            page: 0,
+        };
+        core.failed = Some((key, "no".into()));
+        core.ui.menu = Some(Pos2::new(20.0, 20.0));
+        let asks = [Act::OpenWith(file.clone())];
+        assert_eq!(press(&mut core, SIZE, "Open with…"), asks);
+        assert_eq!(core.ui.menu.is_some(), cfg!(target_os = "macos"));
+        #[cfg(target_os = "macos")]
+        for (text, app) in [("Preview", Some(PathBuf::from("/a.app"))), ("Other…", None)] {
+            core.ui.menu = Some(Pos2::new(20.0, 20.0));
+            core.ui.apps = Some(vec![("Preview".into(), "/a.app".into())]);
+            let opens = [Act::OpenIn(file.clone(), app)];
+            assert_eq!(press(&mut core, SIZE, text), opens);
+            assert_eq!(core.ui.menu, None);
+        }
+        // A right click elsewhere has the menu again, and not what is in it.
+        #[cfg(target_os = "macos")]
+        {
+            core.ui.apps = Some(Vec::new());
+            core.ui.open_menu(Pos2::new(60.0, 40.0));
+            assert_eq!(press(&mut core, SIZE, "Open with…"), asks);
+        }
     }
 }

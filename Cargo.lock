@@ -1947,6 +1947,7 @@ dependencies = [
  "jxl",
  "jxr",
  "libjpeg-turbo-rs",
+ "libloading",
  "memchr",
  "moxcms 0.9.3",
  "objc2 0.6.5",

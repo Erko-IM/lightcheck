@@ -90,7 +90,7 @@ mod system {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub use system::{begin_full as begin_full_x11, deep as deep_x11};
+pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
 #[cfg(target_os = "macos")]
 pub use system::{own as mac_window, screen as mac_screen};
 
@@ -352,15 +352,20 @@ mod system {
         })
     }
 
+    /// The number X11 knows a window by.
+    pub fn id(window: &Window) -> Option<u32> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+            RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+            _ => None,
+        }
+    }
+
     /// Has a window of X11 that isn't in sight yet come up in full screen. By
     /// itself winit asks for that only once the window was there in its own
     /// size.
     pub fn begin_full(window: &Window) -> Option<()> {
-        let id = match window.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok()?,
-            RawWindowHandle::Xcb(handle) => handle.window.get(),
-            _ => return None,
-        };
+        let id = id(window)?;
         let (connection, _) = x11rb::connect(None).ok()?;
         let atom = |name: &str| {
             let atom = connection.intern_atom(false, name.as_bytes()).ok()?;
