@@ -30,9 +30,14 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
             .shown
             .as_ref()
             .map(|s| (s.key.page + 1, s.picture.pages));
+        let gain = core.shown.as_ref().is_some_and(|s| s.picture.gain.is_some());
         let some = match page {
-            _ if core.ui.all => "Of a file with several pages, the first.".into(),
+            _ if core.ui.all => {
+                "Of a file with several pages, the first, and of a phone's HDR photo the normal picture."
+                    .into()
+            }
             Some((page, pages)) if pages > 1 => format!("Page {page} of its {pages}."),
+            _ if gain => "The normal picture. Its HDR part is left behind.".into(),
             _ => String::new(),
         };
         if !some.is_empty() {

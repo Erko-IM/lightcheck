@@ -1,6 +1,8 @@
 What lightcheck is made of besides its own code, and the licences of it. Its own
 is in LICENSE.txt.
 
+This product includes Gain Map technology under license by Adobe.
+
 ================================================================================
 BSD Zero Clause License
   adler2 2.0.1 https://github.com/oyvindln/adler2

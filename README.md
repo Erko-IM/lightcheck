@@ -76,6 +76,8 @@ A photo's own colour space is always honoured, and one that doesn't say is taken
 
 HDR photos and renders hold light that is brighter than white. On Windows with HDR on, and on a Mac whose screen goes brighter than white, like that of a MacBook Pro, that's how you see them. What is too bright for the screen, and everywhere else what is brighter than white, is rolled off instead of cut off, and the rest of the picture stays as it is. Converting one to a format that has no HDR, like JPEG, does the same.
 
+HDR photos from phones are usually a normal picture with a gain map beside it, which says how much brighter each part gets on a screen that can show it. lightcheck applies these maps, those of iPhones, of Android's Ultra HDR and of the ISO standard, by as much as the screen has room for. Everywhere else you see the normal picture, just as it is, and that's also what converting takes. A file that has it the other way round, with the bright picture as its main one and a map to darken it, is shown without its map. The info says whether a photo has such a map and whether it is shown.
+
 A Mac's screen has the more room above white the darker it is set, and lightcheck asks for it only while such a picture is on the screen, so your other photos and apps look the same as always. With a colour space picked by hand for the screen, it ends at white. On Windows, how bright a screen gets is what the screen says of itself. If bright parts look flat there, Microsoft's free Windows HDR Calibration app sets that right, for every app.
 
 ### Converting
@@ -122,3 +124,5 @@ Click "Report a problem…" at the bottom of the settings. It opens [the page fo
 ## License
 
 This project is licensed under the GNU General Public License v3.0 (GPL-3.0) - see the [LICENSE](LICENSE) file for details.
+
+This product includes Gain Map technology under license by Adobe.

@@ -1,12 +1,16 @@
 //! Holds what the GPU draws against what it should.
 
-use crate::color::{D50, Kind, Named, Proof, Screen, Source, Table};
-use crate::draw::{Look, Output, Painter, Scene, into_memory};
+use crate::color::{self, D50, Kind, Matrix, Named, Proof, Screen, Source, Table};
+use crate::draw::{Look, Output, Painter, Scene, in_time, into_memory};
+use crate::gain::{self, Gain, How};
 use crate::picture::{About, Alpha, Coded, Full, Level, Picture, Sample, Turn};
 use crate::table::{FromXyz, ToXyz};
 use crate::view::{Frame, View, Zoom};
 use half::f16;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 fn gpu() -> (wgpu::Device, wgpu::Queue) {
     static GPU: OnceLock<(wgpu::Device, wgpu::Queue)> = OnceLock::new();
@@ -64,17 +68,37 @@ fn at_full_size(
     look: Look,
     format: wgpu::TextureFormat,
 ) -> (Vec<u8>, [u32; 2]) {
+    drawn(picture, quarters, 1.0, look, format)
+}
+
+fn at_zoom(picture: &Picture, zoom: f64, look: Look, format: wgpu::TextureFormat) -> Vec<u8> {
+    drawn(picture, 0, zoom, look, format).0
+}
+
+fn drawn(
+    picture: &Picture,
+    quarters: u8,
+    zoom: f64,
+    look: Look,
+    format: wgpu::TextureFormat,
+) -> (Vec<u8>, [u32; 2]) {
     let (device, queue) = gpu();
     let mut painter = Painter::new(&device, &queue, format, look);
+    let (scene, size) = scene_of(picture, 1, quarters, zoom);
+    (into_memory(&mut painter, &scene), size)
+}
+
+/// A picture with this number in a window of its size.
+fn scene_of(picture: &Picture, id: u64, quarters: u8, zoom: f64) -> (Scene<'_>, [u32; 2]) {
     let view = View {
-        zoom: Zoom::By(1.0),
+        zoom: Zoom::By(zoom),
         quarters,
         ..View::default()
     };
     let size = view
         .turned(picture.turn)
         .turned(picture.size)
-        .map(|v| v as u32);
+        .map(|v| (v as f64 * zoom) as u32);
     let frame = Frame {
         x: 0.0,
         y: 0.0,
@@ -83,11 +107,11 @@ fn at_full_size(
     };
     let place = view.place(picture.size, picture.turn, frame);
     let scene = Scene {
-        picture: Some((picture, 1, place)),
+        picture: Some((picture, id, place)),
         ui: None,
         size,
     };
-    (into_memory(&mut painter, &scene), size)
+    (scene, size)
 }
 
 fn ten_bits(bytes: &[u8]) -> Vec<[u32; 3]> {
@@ -264,6 +288,10 @@ fn sent(picture: &Picture, room: f32, change: impl FnOnce(&mut Look)) -> Vec<[f3
     };
     change(&mut look);
     let (bytes, _) = at_full_size(picture, 0, look, wgpu::TextureFormat::Rgba16Float);
+    half_lights(&bytes)
+}
+
+fn half_lights(bytes: &[u8]) -> Vec<[f32; 4]> {
     let (pixels, _) = bytes.as_chunks::<8>();
     let half = |b: &[u8]| f16::from_le_bytes([b[0], b[1]]).to_f32();
     pixels
@@ -330,6 +358,276 @@ fn light_the_screen_has_is_not_marked() {
     for room in [1.0, 2.0, 8.0, f32::MAX] {
         assert_eq!(sent(&bright, room, warn), sent(&bright, room, |_| ()));
     }
+}
+
+/// The picture with a gain map that says these numbers, has the same row of
+/// values from 0 to 1 eight times, and is made for light in `space`, or the
+/// picture's own.
+fn with_gain(
+    mut picture: Picture,
+    numbers: &[f64],
+    colors: usize,
+    row: &[f64],
+    space: Option<Named>,
+) -> Picture {
+    let several = if numbers.len() > 7 { 0x80 } else { 0 };
+    let own = if space.is_none() { 0x40 } else { 0 };
+    let how = How::iso(&gain::said(several | own, numbers)).unwrap();
+    let values = row.iter().map(|v| (v * 65535.0).round() as u16);
+    let bytes = values.flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let (bytes, size) = (bytes.repeat(8), [row.len() / colors, 8]);
+    let read = move |_: &AtomicBool| {
+        let coded = Coded::packed(bytes.clone(), size[0], Sample::U16, colors, Alpha::None);
+        Some((size, coded, 16))
+    };
+    picture.gain = Gain::new(how, space.map(Source::named), 0, read);
+    assert!(picture.gain.is_some());
+    picture
+}
+
+/// The formula of ISO 21496-1, worked out here for every pixel, over the seams
+/// between tiles too.
+#[test]
+fn a_gain_map_makes_light_as_much_brighter_as_it_says() {
+    let size = [1300, 40];
+    let photo = || {
+        let value = |i: usize| (i * 40_503 % 65_536) as u16;
+        sixteen(size, Named::DisplayP3, |x, y| {
+            [value(x * 3 + y), value(x + y * 7), value(x * y + 11)]
+        })
+    };
+    let matrix = |space| Source::named(space).to_xyz;
+    let times =
+        |m: &Matrix, v: [f64; 3]| [0, 1, 2].map(|i| (0..3).map(|j| m[i][j] * v[j]).sum::<f64>());
+    // Least and most stops, gamma, and what is added before and after.
+    let colors = [
+        [0.0, 2.0, 1.0, 0.0, 0.0],
+        [-0.5, 1.5, 1.0, 0.02, 0.01],
+        [0.25, 1.0, 1.0, 0.0, 0.03],
+    ];
+    let one = [&[0.0, 2.0][..], &colors[1]].concat();
+    let each = [&[0.0, 2.0][..], &colors[0], &colors[1], &colors[2]].concat();
+    for (numbers, row, space) in [
+        (&one, vec![0.0, 1.0], None),
+        (&each, vec![0.0, 1.0, 0.5, 1.0, 0.0, 0.5], None),
+        (&one, vec![0.0, 1.0], Some(Named::Rec2020)),
+    ] {
+        let several = row.len() / 2;
+        let picture = with_gain(photo(), numbers, several, &row, space);
+        let its = matrix(space.unwrap_or(Named::DisplayP3));
+        let to = color::multiply(&color::inverse(its).unwrap(), &matrix(Named::DisplayP3));
+        let from = color::multiply(&color::inverse(matrix(Named::Srgb)).unwrap(), &its);
+        let mut lights = vec![[0f32; 4]; size[0]];
+        for (room, weight) in [(2.0, 0.5), (4.0, 1.0), (f32::MAX, 1.0)] {
+            let got = sent(&picture, room, |_| ());
+            for y in [0, 7, 39] {
+                picture.row(0, y, &mut lights);
+                for (x, light) in lights.iter().enumerate() {
+                    // Between the middles of the map's two pixels.
+                    let part = ((x as f64 + 0.5) / 1300.0 * 2.0 - 0.5).clamp(0.0, 1.0);
+                    let mut light = times(&to, [0, 1, 2].map(|c| light[c].into()));
+                    for (c, light) in light.iter_mut().enumerate() {
+                        let [least, most, _, before, after] =
+                            colors[if several > 1 { c } else { 1 }];
+                        let c = c % several;
+                        let value = row[c] * (1.0 - part) + row[several + c] * part;
+                        let stops = least + (most - least) * value;
+                        *light = (*light + before) * (stops * weight).exp2() - after;
+                    }
+                    let want = times(&from, light);
+                    let got = got[y * size[0] + x];
+                    for c in 0..3 {
+                        let got = f64::from(got[c]) / 2.5;
+                        let near = (got - want[c]).abs() < 4e-3 * want[c].abs().max(0.25);
+                        assert!(near, "{x}, {y} at {room}: {got} {want:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Turned pictures, and those shown small, have the map's pixels where the
+/// picture's are, and as many of them together as fall on one of the screen's.
+#[test]
+fn a_gain_map_goes_with_its_picture() {
+    let gray = |size| sixteen(size, Named::Srgb, |_, _| [40_000; 3]);
+    let numbers = [0.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0];
+    let plain = sent(&gray([8, 8]), 1.0, |_| ())[0][0];
+    let stops = |got: [f32; 4]| (got[0] / plain).log2();
+    let mut turned = with_gain(gray([900, 60]), &numbers, 1, &[0.0, 1.0], None);
+    turned.turn = Turn::from_exif(6);
+    let got = sent(&turned, 4.0, |_| ());
+    for y in [0, 100, 450, 700, 899] {
+        let part = ((y as f32 + 0.5) / 450.0 - 0.5).clamp(0.0, 1.0);
+        for x in [0, 59] {
+            let got = stops(got[y * 60 + x]);
+            assert!((got - part * 2.0).abs() < 5e-3, "{y}: {got} {part}");
+        }
+    }
+
+    let look = || Look {
+        output: Output::Extended {
+            white: 2.5,
+            room: 4.0,
+        },
+        ..look(Named::Srgb, None)
+    };
+    let small = |row: &[f64]| {
+        let picture = with_gain(gray([2048, 512]), &numbers, 1, row, None);
+        half_lights(&at_zoom(
+            &picture,
+            0.125,
+            look(),
+            wgpu::TextureFormat::Rgba16Float,
+        ))
+    };
+    let got = small(&[0.0, 1.0]);
+    for x in [0, 63, 100, 128, 190, 255] {
+        let part = ((x as f32 + 0.5) / 128.0 - 0.5).clamp(0.0, 1.0);
+        let got = stops(got[256 * 30 + x]);
+        assert!((got - part * 2.0).abs() < 5e-3, "{x}: {got} {part}");
+    }
+    // Three of four are none at all, those in the middle of a screen's pixel
+    // among them.
+    let row: Vec<f64> = (0..2048).map(|x| f64::from(u8::from(x % 4 == 1))).collect();
+    for got in small(&row) {
+        assert!((stops(got) - 0.5).abs() < 5e-3, "{}", stops(got));
+    }
+}
+
+/// Where a screen ends at white, a photo with a gain map is the photo that it
+/// would be without, and the map isn't even read.
+#[test]
+fn a_gain_map_changes_nothing_on_a_screen_without_the_room() {
+    let photo = || spread(Named::DisplayP3);
+    let numbers = [0.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0];
+    let how = How::iso(&gain::said(0x40, &numbers)).unwrap();
+    let read = Arc::new(AtomicBool::new(false));
+    let mut gained = photo();
+    let when = Arc::clone(&read);
+    gained.gain = Gain::new(how, None, 0, move |_| {
+        when.store(true, Ordering::Relaxed);
+        let coded = Coded::packed(vec![255], 1, Sample::U8, 1, Alpha::None);
+        Some(([1, 1], coded, 8))
+    });
+    assert_eq!(sent(&gained, 1.0, |_| ()), sent(&photo(), 1.0, |_| ()));
+    let there = |look: &mut Look| look.proof = Some(Arc::new(Proof::named(Named::Srgb)));
+    assert_eq!(sent(&gained, 4.0, there), sent(&photo(), 4.0, there));
+    let ten = |picture| {
+        let look = look(Named::Srgb, Some(1024));
+        at_full_size(picture, 0, look, wgpu::TextureFormat::Rgb10a2Unorm)
+    };
+    assert_eq!(ten(&gained), ten(&photo()));
+    assert!(!read.load(Ordering::Relaxed));
+    assert_ne!(sent(&gained, 4.0, |_| ()), sent(&photo(), 4.0, |_| ()));
+    assert!(read.load(Ordering::Relaxed));
+    // The same if it can't be read.
+    gained.gain = Gain::new(how, None, 0, |_| None);
+    assert_eq!(sent(&gained, 4.0, |_| ()), sent(&photo(), 4.0, |_| ()));
+}
+
+/// A screen that goes to four times white, and pictures on it one after another.
+struct Shown(Painter);
+
+impl Shown {
+    fn new() -> Shown {
+        let look = Look {
+            output: Output::Extended {
+                white: 2.5,
+                room: 4.0,
+            },
+            ..look(Named::Srgb, None)
+        };
+        let (device, queue) = gpu();
+        let format = wgpu::TextureFormat::Rgba16Float;
+        Shown(Painter::new(&device, &queue, format, look))
+    }
+
+    fn whole(&mut self, picture: &Picture, id: u64) -> Vec<[f32; 4]> {
+        half_lights(&into_memory(&mut self.0, &scene_of(picture, id, 0, 1.0).0))
+    }
+
+    /// What there is of it after this long, and whether that is all.
+    fn after(&mut self, picture: &Picture, id: u64, patience: Duration) -> (Vec<[f32; 4]>, bool) {
+        let (scene, _) = scene_of(picture, id, 0, 1.0);
+        let (bytes, done) = in_time(&mut self.0, &scene, patience);
+        (half_lights(&bytes), done)
+    }
+}
+
+/// A gain of so many stops all over, which waits for a word before it is read,
+/// and says whether somebody still waited for it then.
+fn slow(stops: f64) -> (Picture, Sender<()>, Receiver<bool>) {
+    let mut picture = spread(Named::DisplayP3);
+    let how = How::iso(&gain::said(0x40, &[0.0, 2.0, 0.0, stops, 1.0, 0.0, 0.0])).unwrap();
+    let ((go, word), (say, said)) = (channel(), channel());
+    let word = Mutex::new(word);
+    picture.gain = Gain::new(how, None, 0, move |stop: &AtomicBool| {
+        word.lock().unwrap().recv().ok()?;
+        say.send(!stop.load(Ordering::Relaxed)).ok()?;
+        let coded = Coded::packed(vec![255], 1, Sample::U8, 1, Alpha::None);
+        Some(([1, 1], coded, 8))
+    });
+    (picture, go, said)
+}
+
+#[test]
+fn no_picture_gets_the_gain_map_of_another() {
+    let numbers = |stops| [0.0, 2.0, 0.0, stops, 1.0, 0.0, 0.0];
+    let gained = |stops| with_gain(spread(Named::DisplayP3), &numbers(stops), 1, &[1.0], None);
+    let how = How::iso(&gain::said(0x40, &numbers(2.0))).unwrap();
+    let mut broken = spread(Named::DisplayP3);
+    broken.gain = Gain::new(how, None, 0, |_| None);
+    let all = [gained(1.0), gained(2.0), spread(Named::DisplayP3), broken];
+    let alone: Vec<_> = all.iter().map(|p| sent(p, 4.0, |_| ())).collect();
+    assert!(alone[0] != alone[1] && alone[1] != alone[2] && alone[2] == alone[3]);
+    let mut shown = Shown::new();
+    // One that can't be read isn't bright either.
+    assert_eq!(shown.0.reach(&all[3], 3), 4.0);
+    for i in [0, 1, 0, 2, 1, 3, 0, 3, 2] {
+        assert!(shown.whole(&all[i], i as u64) == alone[i], "{i}");
+        assert_eq!(shown.0.reach(&all[i], i as u64), [4.0, 4.0, 1.0, 1.0][i]);
+    }
+}
+
+/// The picture is there without its map until that is read, and one that is no
+/// longer looked at isn't read to its end, or at all.
+#[test]
+fn a_gain_map_that_takes_long_holds_up_nothing() {
+    let short = Duration::from_millis(200);
+    let plain = spread(Named::DisplayP3);
+    let plain = sent(&plain, 4.0, |_| ());
+    let (first, go, said) = slow(1.0);
+    go.send(()).unwrap();
+    let first_alone = sent(&first, 4.0, |_| ());
+    assert!(first_alone != plain && said.recv().unwrap());
+    let mut shown = Shown::new();
+    go.send(()).unwrap();
+    assert!(shown.whole(&first, 1) == first_alone);
+
+    let (second, go_second, said_second) = slow(2.0);
+    let (got, done) = shown.after(&second, 2, short);
+    assert!(!done && got == plain, "not with the map of the first");
+    let (third, go_third, said_third) = slow(1.5);
+    go_third.send(()).unwrap();
+    let third_alone = sent(&third, 4.0, |_| ());
+    assert!(said_third.recv().unwrap());
+    shown.0.keep_only(&[3]);
+    assert!(!shown.after(&third, 3, short).1);
+    // Back at the first, whose map has gone too.
+    shown.0.keep_only(&[1]);
+    go.send(()).unwrap();
+    go_third.send(()).unwrap();
+    go_second.send(()).unwrap();
+    assert!(shown.whole(&first, 1) == first_alone);
+    assert!(!said_second.recv().unwrap(), "stopped where it was");
+    assert!(said_third.try_recv().is_err(), "never begun");
+
+    // Straight from one to the next, whose word is still to come.
+    assert!(!shown.after(&second, 2, short).1);
+    go_second.send(()).unwrap();
+    assert!(shown.whole(&third, 3) == third_alone);
 }
 
 #[test]

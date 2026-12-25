@@ -67,6 +67,10 @@ fn rows(ui: &mut Ui, core: &Core, frame: Room) {
         row("File", State::size(length) + &at.unwrap_or_default());
     }
     row("Colours", colours(picture));
+    if picture.gain.is_some() {
+        let here = if core.past_white { "" } else { "not " };
+        row("HDR", format!("In a gain map, {here}shown here"));
+    }
     if let Some(why) = &shown.only {
         row(
             "Preview",

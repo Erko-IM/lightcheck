@@ -4,6 +4,7 @@
 use super::header::Header;
 use crate::tags::Tags;
 use memchr::memmem::{find, rfind};
+use std::ops::Range;
 
 /// The colour profile, unless some of it is missing.
 pub fn profile(header: &Header) -> Option<Vec<u8>> {
@@ -74,21 +75,42 @@ fn without_name(xmp: &[u8]) -> Option<(&[u8], &[u8])> {
 /// Where the pictures in the file begin. Previews and the maps that brighten
 /// a picture are in its index too, as other types, and aren't pages.
 pub fn pages(file: &[u8], header: &Header) -> Vec<usize> {
+    let others = listed(file, header).into_iter();
+    let others = others.filter(|(kind, _)| is_page(*kind));
+    [0].into_iter()
+        .chain(others.map(|(_, place)| place.start))
+        .collect()
+}
+
+/// Where what goes with the first picture is, such as its gain map.
+pub fn beside(file: &[u8], header: &Header) -> Vec<Range<usize>> {
+    let others = listed(file, header).into_iter();
+    let others = others.filter(|(kind, _)| !is_page(*kind));
+    others.map(|(_, place)| place).collect()
+}
+
+fn is_page(kind: u32) -> bool {
+    matches!(kind, 0x03_0000 | 0x02_0001..=0x02_0003)
+}
+
+/// All in the file's index but the first: what kind each is, and where.
+fn listed(file: &[u8], header: &Header) -> Vec<(u32, Range<usize>)> {
     let list = || {
         let (index, start) = header.index?;
         let (tags, first) = Tags::new(index)?;
         let entries = *tags.directory(first).find(0xb002)?;
         let entry = |i: usize| {
             let part = |n: usize| tags.u32(entries.at + i * 16 + n);
-            Some((part(0)? & 0xff_ffff, start + part(8)? as usize))
+            let at = start + part(8)? as usize;
+            Some((part(0)? & 0xff_ffff, at..at + part(4)? as usize))
         };
-        let of_equal_standing = |&(kind, at): &(u32, usize)| {
-            matches!(kind, 0x03_0000 | 0x02_0001..=0x02_0003)
-                && file.get(at..).is_some_and(|f| f.starts_with(&[0xff, 0xd8]))
+        let there = |(kind, place): (u32, Range<usize>)| {
+            let rest = file.get(place.start..)?;
+            let end = place.end.min(file.len());
+            (rest.starts_with(&[0xff, 0xd8])).then_some((kind, place.start..end))
         };
         let others = (1..entries.count / 16).map_while(entry);
-        Some(others.filter(of_equal_standing).map(|(_, at)| at).collect())
+        Some(others.filter_map(there).collect())
     };
-    let others: Vec<usize> = list().unwrap_or_default();
-    [vec![0], others].concat()
+    list().unwrap_or_default()
 }

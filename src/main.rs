@@ -15,6 +15,7 @@ mod exif;
 mod files;
 mod finder;
 mod folder;
+mod gain;
 mod gpu;
 mod loader;
 #[cfg(target_os = "macos")]

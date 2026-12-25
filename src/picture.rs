@@ -10,6 +10,7 @@
 
 use crate::color::{Source, Table, on_screen};
 use crate::exif::Facts;
+use crate::gain::Gain;
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
@@ -54,6 +55,8 @@ pub struct Picture {
     /// How bright its brightest part is, white being 1, which it is for any
     /// picture that doesn't go past white.
     pub peak: f32,
+    /// How much brighter it is meant to be on a screen that goes past white.
+    pub gain: Option<Arc<Gain>>,
     /// How large the real one is, of which this is a smaller one to look at
     /// until that is there.
     pub real: Option<[usize; 2]>,
@@ -77,6 +80,7 @@ pub struct About {
     pub short: bool,
     pub stays: Duration,
     pub plays: u32,
+    pub gain: Option<Arc<Gain>>,
 }
 
 pub enum Full {
@@ -253,6 +257,7 @@ impl Picture {
             next: Vec::new(),
             cut: false,
             peak: 1.0,
+            gain: about.gain,
             real: None,
             full,
             smaller: OnceLock::new(),
@@ -306,7 +311,8 @@ impl Picture {
         };
         let smaller = self.smaller.get().into_iter().flatten();
         let smaller: usize = smaller.map(|l| size_of_val(&l.light[..])).sum();
-        full + smaller + self.next.iter().map(Picture::weight).sum::<usize>()
+        let gain = self.gain.as_ref().map_or(0, |gain| gain.bytes);
+        full + smaller + gain + self.next.iter().map(Picture::weight).sum::<usize>()
     }
 
     /// Full size counts as level 0, and each one after is half the one before.

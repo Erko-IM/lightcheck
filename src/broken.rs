@@ -96,6 +96,8 @@ pub fn read(bytes: Vec<u8>, end: &str) -> Result<Result<(Picture, Said), Error>,
     catch_unwind(AssertUnwindSafe(|| {
         let said = input.early_here(&ask).and_then(|early| early.real);
         let picture = input.read_here(&ask).map(Picture::ready)?;
+        // Read by the window, once it is needed.
+        picture.gain.as_ref().and_then(|gain| gain.stops(&stop));
         Ok((picture, said))
     }))
     .map_err(|_| ())

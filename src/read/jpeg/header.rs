@@ -101,6 +101,8 @@ pub struct Header<'a> {
     pub icc: Vec<&'a [u8]>,
     /// The index of a file with several pictures, and where it starts.
     pub index: Option<(&'a [u8], usize)>,
+    /// What ISO 21496-1 says of a picture that is a gain map.
+    pub gain: Option<&'a [u8]>,
     tables: Tables,
 }
 
@@ -248,6 +250,7 @@ impl<'a> Header<'a> {
             more_xmp: Vec::new(),
             icc: Vec::new(),
             index: None,
+            gain: None,
             tables: Tables {
                 steps: [None; 4],
                 dc: [const { None }; 4],
@@ -277,6 +280,8 @@ impl<'a> Header<'a> {
                         header
                             .index
                             .get_or_insert((index, markers.at - index.len()));
+                    } else if let Some(gain) = body.strip_prefix(b"urn:iso:std:iso:ts:21496:-1\0") {
+                        header.gain = Some(gain);
                     }
                 }
                 0xee if body.starts_with(b"Adobe") && body.len() >= 12 => {

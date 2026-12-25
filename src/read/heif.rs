@@ -9,8 +9,9 @@ mod moving;
 mod planes;
 
 use super::{Ask, Error, believable, broken, convert, room};
-use crate::color::Source;
+use crate::color::{Named, Source};
 use crate::exif;
+use crate::gain::{self, Gain, How};
 use crate::picture::{About, Alpha, Area, Coded, Picture, Sample, Turn};
 use heifer_av1_dec::{ColorConfig, Decoder, NativePicture, ObuType, SamplePlanes, SequenceHeader};
 use heifer_hevc_dec::decoder::{
@@ -54,7 +55,62 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
         Some(still) => still,
         None => Still::by_heifer(&file, id)?,
     };
-    picture(&file, id, still, pages.len(), ask)
+    let turn = still.turn;
+    let mut picture = picture(&file, id, still, pages.len(), ask)?;
+    picture.gain = gain(&bytes, &file, id, turn, picture.exif.as_deref());
+    Ok(picture)
+}
+
+/// The gain map of a picture, turned as that is.
+fn gain(
+    bytes: &Arc<Vec<u8>>,
+    file: &HeifFile,
+    id: ItemId,
+    turn: Turn,
+    exif: Option<&[u8]>,
+) -> Option<Arc<Gain>> {
+    let bright = file.items.iter().filter(|i| i.item_type.0 == *b"tmap");
+    let mut bright = bright.map(|item| item.id).take(gain::PARTS);
+    let iso = bright.find_map(|bright| {
+        let [normal, map] = file.referenced_items(bright, b"dimg") else {
+            return None;
+        };
+        let said = file.item_data(bright).ok()?;
+        // After the version of how it is kept in this kind of file.
+        let how = How::iso(said.strip_prefix(&[0])?)?;
+        (*normal == id).then(|| (*map, how, source(file, bright)))
+    });
+    let apple = || {
+        file.referencing_items(id, b"auxl")
+            .into_iter()
+            .take(gain::PARTS)
+            .find_map(|map| {
+                let named = file.item_properties(map).ok()?.any(
+                    |p| matches!(p, Property::AuxiliaryType(t) if t == heifer::APPLE_GAIN_MAP),
+                );
+                if !named {
+                    return None;
+                }
+                let how = How::apple(&file.xmp(map).ok()??, exif)?;
+                Some((map, how, None))
+            })
+    };
+    let (map, how, space) = iso.or_else(apple)?;
+    let (w, h) = file.image_size(map).ok()??;
+    if w as usize * h as usize > gain::MOST {
+        return None;
+    }
+    let bytes = Arc::clone(bytes);
+    Gain::new(how, space, bytes.len(), move |stop| {
+        let file = HeifFile::parse(&bytes).ok()?;
+        let ask = Ask {
+            page: 0,
+            untagged: Named::Srgb,
+            stop,
+        };
+        let still = Still::read(&file, map, &ask).ok()??;
+        (still.turn == turn).then_some((still.size, still.coded, still.bits))
+    })
 }
 
 /// The largest of the small pictures that cameras put in beside a large one.
@@ -695,14 +751,22 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
 
-    fn picture(name: &str) -> Picture {
+    fn sample(name: &str) -> Vec<u8> {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+        std::fs::read(folder.join(name)).unwrap()
+    }
+
+    fn picture(name: &str) -> Picture {
+        picture_of(sample(name))
+    }
+
+    fn picture_of(file: Vec<u8>) -> Picture {
         let ask = Ask {
             page: 0,
             untagged: Named::Srgb,
             stop: &AtomicBool::new(false),
         };
-        read(Arc::new(std::fs::read(folder.join(name)).unwrap()), &ask).unwrap()
+        read(Arc::new(file), &ask).unwrap()
     }
 
     /// A row's samples as they are in memory.
@@ -748,6 +812,82 @@ mod tests {
         assert_eq!((photo.format, photo.bits), ("HEIC", 8));
         assert_eq!(photo.source.name, "Display P3");
         assert!(photo.exif.is_some() && photo.xmp.is_some());
+    }
+
+    /// Both made by macOS from quarters that get 1, 2, 4 and 1.5 times as
+    /// bright, or to a value of 0, 128, 255 and 64 of what Apple's own kind has.
+    #[test]
+    fn a_gain_map_is_read_when_it_is_asked_for() {
+        let part = |value: f32| 1.0 + 3.0 * (value / 255.0).powf(2.2);
+        let apple = [part(0.0), part(128.0), 4.0, part(64.0)];
+        for (name, peak, want) in [
+            ("heic-gain-iso.heic", 2.059, [1.0, 2.0, 4.0, 1.5]),
+            ("heic-gain-apple.heic", 4.0, apple),
+        ] {
+            let photo = picture(name);
+            assert_eq!((photo.pages, photo.peak), (1, 1.0));
+            let gain = photo.gain.as_ref().unwrap();
+            assert!((gain.peak() - peak).abs() < 1e-3, "{}", gain.peak());
+            let map = gain.stops(&AtomicBool::new(false)).unwrap();
+            let [w, h] = map.size;
+            assert_eq!((map.channels, w * 2), (1, h * 3));
+            for (i, want) in want.into_iter().enumerate() {
+                let [x, y] = [w * (1 + i % 2 * 2) / 4, h * (1 + i / 2 * 2) / 4];
+                let got = map.values[y * w + x].to_f32().exp2();
+                assert!((got / want - 1.0).abs() < 0.03, "{name}, {i}: {got}");
+            }
+        }
+        assert!(picture("heic-turned.heic").gain.is_none());
+    }
+
+    #[test]
+    fn a_gain_map_that_is_not_right_for_the_picture_is_left_out() {
+        let with = |changes: &[(&[u8], &[u8])]| {
+            let mut file = sample("heic-gain-iso.heic");
+            for (from, to) in changes {
+                let mut found = file.windows(from.len()).enumerate();
+                let (at, _) = found.find(|(_, there)| there == from).unwrap();
+                file[at..at + to.len()].copy_from_slice(to);
+            }
+            picture_of(file).gain
+        };
+        let stops = |gain: Option<Arc<Gain>>| gain.unwrap().stops(&AtomicBool::new(false));
+        assert!(stops(with(&[])).is_some());
+        // What the map, the second item, has of the file's list: its size, two
+        // more, how it is coded, and its turn. The ninth is none.
+        let map = [2, 5, 0x87, 0x8c, 0x83];
+        assert!(stops(with(&[(&map, &[2, 5, 0x87, 0x8c, 0x89])])).is_none());
+        // The size that the bright picture has.
+        let size = |side: u32| {
+            [
+                b"ispe\0\0\0\0",
+                &side.to_be_bytes()[..],
+                &side.to_be_bytes(),
+            ]
+            .concat()
+        };
+        let large = |side| {
+            let old = b"ispe\0\0\0\0\0\0\0\x40\0\0\0\x60";
+            with(&[(old, &size(side)), (&map, &[8])])
+        };
+        assert!(large(8000).is_some() && large(9000).is_none());
+        // Made for the first item, the photo, or for another.
+        let made_for = |item| {
+            with(&[(
+                b"dimg\0\x03\0\x02\0\x01",
+                &[b"dimg\0\x03\0\x02\0", &[item][..]].concat(),
+            )])
+        };
+        assert!(made_for(1).is_some() && made_for(2).is_none());
+        // Not all of its 44 bytes.
+        let there = |bytes| {
+            let (old, new) = (
+                [0, 0, 6, 0x49, 0, 0, 0, 44],
+                [0, 0, 6, 0x49, 0, 0, 0, bytes],
+            );
+            stops(with(&[(&old, &new)])).is_some()
+        };
+        assert!(there(44) && !there(43) && !there(20));
     }
 
     #[test]

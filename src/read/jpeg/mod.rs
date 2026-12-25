@@ -16,6 +16,7 @@ use super::convert::{self, Way};
 use super::{Ask, Error, broken, room};
 use crate::color::{self, Source, Table};
 use crate::exif;
+use crate::gain::{self, Gain, How};
 use crate::picture::{About, Alpha, Coded, Full, Picture, Sample};
 use header::{Color, Header, Kind, Scan};
 use std::sync::Arc;
@@ -36,6 +37,11 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let mut file = &bytes[..];
     let (mut header, mut scan) = Header::read(file)?;
     let pages = said::pages(file, &header);
+    let gain = if ask.page == 0 {
+        gain(file, &header)
+    } else {
+        None
+    };
     if let Some(&at) = pages.get(ask.page)
         && at > 0
     {
@@ -59,6 +65,7 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
         xmp: said::xmp(&header),
         pages: pages.len(),
         short: !whole,
+        gain,
         ..Default::default()
     };
     let ask = &ask.told(header.exif);
@@ -94,6 +101,41 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
         way.run(inks, &from, out)
     })?;
     Ok(Picture::new(size, source, full, about))
+}
+
+/// The gain map of a file's first picture.
+fn gain(file: &[u8], header: &Header) -> Option<Arc<Gain>> {
+    let mut beside = said::beside(file, header).into_iter().take(gain::PARTS);
+    beside.find_map(|place| {
+        let bytes = &file[place];
+        let (map, _) = Header::read(bytes).ok()?;
+        let (inks, xmp) = (map.components.len(), map.xmp.unwrap_or_default());
+        let how = map
+            .gain
+            .and_then(How::iso)
+            .or_else(|| How::adobe(xmp))
+            .or_else(|| How::apple(xmp, header.exif))?;
+        if !matches!(inks, 1 | 3) || map.size[0] * map.size[1] > gain::MOST {
+            return None;
+        }
+        let its = said::profile(&map).and_then(|icc| Source::from_icc(&icc));
+        let bytes = bytes.to_vec();
+        Gain::new(how, its, bytes.len(), move |stop| {
+            let (mut header, scan) = Header::read(&bytes).ok()?;
+            let (samples, whole) = decode(&bytes, &mut header, scan, stop).ok()?;
+            // What is missing would count as half of the light there is.
+            if !whole {
+                return None;
+            }
+            let sample = if header.bits > 8 {
+                Sample::U16
+            } else {
+                Sample::U8
+            };
+            let coded = Coded::packed(samples, header.size[0], sample, inks, Alpha::None);
+            Some((header.size, coded, header.bits))
+        })
+    })
 }
 
 /// A JPEG inside another file: its size, and its samples as they are, or
@@ -343,6 +385,136 @@ mod tests {
         };
         // In the sun in one, and left of it in the other.
         assert!(at(&first)[2] < 150 && at(&second)[2] > 200);
+    }
+
+    /// The first picture with an index that has the second as something else
+    /// than a page, as phones write it.
+    fn beside(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let index = |at: u32| {
+            let mut index =
+                b"MPF\0MM\0\x2a\0\0\0\x08\0\x01\xb0\x02\0\x07\0\0\0\x20\0\0\0\x1a".to_vec();
+            index.extend([0; 4]);
+            index.extend([0x20, 3, 0, 0]);
+            index.extend([0; 12]);
+            index.extend([0; 4]);
+            index.extend((second.len() as u32).to_be_bytes());
+            index.extend(at.to_be_bytes());
+            index.extend([0; 4]);
+            with(first, &[(0xe2, index)])
+        };
+        // Counted from after the index's name.
+        let at = index(0).len() - 10;
+        [index(at as u32), second.to_vec()].concat()
+    }
+
+    #[test]
+    fn a_gain_map_beside_the_first_picture_is_read_when_it_is_asked_for() {
+        let xmp = |space: &str, said: &str| {
+            let xmp = format!("<x:x xmlns:x=\"a\" xmlns:g=\"{space}\" {said}/>");
+            (
+                0xe1,
+                [b"http://ns.adobe.com/xap/1.0/\0", xmp.as_bytes()].concat(),
+            )
+        };
+        let numbers = gain::said(0x40, &[0.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0]);
+        let iso = (
+            0xe2,
+            [b"urn:iso:std:iso:ts:21496:-1\0", &numbers[..]].concat(),
+        );
+        let adobe = xmp(
+            "http://ns.adobe.com/hdr-gain-map/1.0/",
+            "g:GainMapMax=\"2\" g:HDRCapacityMax=\"2\"",
+        );
+        let apple = xmp(
+            "http://ns.apple.com/HDRGainMap/1.0/",
+            "g:HDRGainMapVersion=\"131072\" g:HDRGainMapHeadroom=\"4\"",
+        );
+        let (photo, map) = (sample("jpeg-420.jpg"), sample("jpeg-restarts.jpg"));
+        let values = decoded(&map);
+        for (said, light) in [(iso, false), (adobe, false), (apple, true)] {
+            let file = beside(&photo, &with(&map, &[said]));
+            let picture = page(&file, 0);
+            assert_eq!((picture.pages, picture.peak), (1, 1.0));
+            let gain = picture.gain.as_ref().unwrap();
+            assert_eq!(gain.peak(), 4.0);
+            let stops = gain.stops(&AtomicBool::new(false)).unwrap();
+            assert_eq!((stops.size, stops.channels), (picture.size, 4));
+            for i in [0, 1, 2, 117 * 40 * 3 + 100] {
+                let value = f32::from(values[i]) / 255.0;
+                let want = if light {
+                    (1.0 + 3.0 * value.powf(2.2)).log2()
+                } else {
+                    2.0 * value
+                };
+                let got = stops.values[i / 3 * 4 + i % 3].to_f32();
+                assert!((got - want).abs() < 2e-3, "{got} {want}");
+            }
+            // One that is cut off is left at that, and the photo is there.
+            let cut = page(&file[..file.len() - map.len()], 0);
+            assert!(cut.gain.is_none() && !cut.short);
+            let cut = page(&file[..file.len() - map.len() / 2], 0);
+            assert!(!cut.short && cut.gain.unwrap().stops(&AtomicBool::new(false)).is_none());
+        }
+        assert!(page(&beside(&photo, &map), 0).gain.is_none());
+        assert!(page(&sample("jpeg-two-views.mpo"), 0).gain.is_none());
+    }
+
+    #[test]
+    fn a_gain_map_that_is_not_right_for_the_picture_is_left_out() {
+        let (photo, map) = (sample("jpeg-420.jpg"), sample("jpeg-restarts.jpg"));
+        let iso = |own: u8| {
+            let numbers = gain::said(own, &[0.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0]);
+            let name = b"urn:iso:std:iso:ts:21496:-1\0";
+            (0xe2, [name, &numbers[..]].concat())
+        };
+        let found = |map: &[u8]| page(&beside(&photo, map), 0).gain;
+        let mut large = with(&map, &[iso(0x40)]);
+        assert!(found(&large).is_some());
+        let frame = large.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        for (side, there) in [(8000u16, true), (9000, false)] {
+            large[frame + 5..frame + 7].copy_from_slice(&side.to_be_bytes());
+            large[frame + 7..frame + 9].copy_from_slice(&side.to_be_bytes());
+            assert_eq!(found(&large).is_some(), there, "{side}");
+        }
+
+        // Made for light in the bright picture's space, which its profile says.
+        let icc = Source::named(Named::AdobeRgb).rgb_icc().unwrap();
+        let icc = (0xe2, [b"ICC_PROFILE\0\x01\x01", &icc[..]].concat());
+        let gain = found(&with(&map, &[iso(0), icc.clone()])).unwrap();
+        assert_eq!(gain.space.as_ref().unwrap().name, "Adobe RGB");
+        assert!(found(&with(&map, &[iso(0)])).is_none());
+        assert!(
+            found(&with(&map, &[iso(0x40), icc]))
+                .unwrap()
+                .space
+                .is_none()
+        );
+
+        // Only what one marker holds is looked through for it.
+        let name = "0123456789ABCDEF0123456789ABCDEF";
+        let said = "xmlns:g=\"http://ns.adobe.com/hdr-gain-map/1.0/\" g:GainMapMax=\"2\" \
+            g:HDRCapacityMax=\"2\"";
+        let packet = |inner: &str| {
+            format!("<x xmlns:rdf=\"r\" xmlns:xmpNote=\"n\"><rdf:RDF>{inner}</rdf:RDF></x>")
+        };
+        let first = |inner: &str| {
+            let first = packet(&format!("<a xmpNote:HasExtendedXMP=\"{name}\"/>{inner}"));
+            (
+                0xe1,
+                [b"http://ns.adobe.com/xap/1.0/\0", first.as_bytes()].concat(),
+            )
+        };
+        let second = packet(&format!("<a {said}/>"));
+        let size = (second.len() as u32).to_be_bytes();
+        let head = [
+            b"http://ns.adobe.com/xmp/extension/\0",
+            name.as_bytes(),
+            &size,
+            &[0; 4],
+        ];
+        let second = (0xe1, [&head.concat(), second.as_bytes()].concat());
+        assert!(found(&with(&map, &[first(&format!("<a {said}/>"))])).is_some());
+        assert!(found(&with(&map, &[first(""), second])).is_none());
     }
 
     #[test]

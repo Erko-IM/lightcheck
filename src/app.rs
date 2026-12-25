@@ -235,7 +235,7 @@ pub struct Core {
     /// How much of these spaces the screen shows, 0 to 1, if that is known.
     pub covers: Option<[(Named, f64); 3]>,
     pub system_converts: bool,
-    /// The picture is shown brighter than white, on a Mac's screen that is.
+    /// The picture is shown brighter than white.
     pub past_white: bool,
     pub problem: Option<String>,
     pub ui: ui::State,
@@ -1346,13 +1346,10 @@ impl App {
         if drawn == Drawn::Lost {
             return self.renew(events);
         }
-        #[cfg(target_os = "macos")]
-        {
-            // Known only now, and the info says it.
-            let before = std::mem::replace(&mut self.core.past_white, shown.gpu.past_white());
-            if before != self.core.past_white {
-                shown.window.request_redraw();
-            }
+        // Known only now, and the info says it.
+        if self.core.past_white != shown.gpu.past_white {
+            self.core.past_white = shown.gpu.past_white;
+            shown.window.request_redraw();
         }
         if more || drawn == Drawn::Part {
             shown.window.request_redraw();

@@ -5,8 +5,13 @@ struct Look {
     to_screen: mat3x3f,
     to_proof: mat3x3f,
     proof_to_screen: mat3x3f,
+    to_gain: mat3x3f,
+    from_gain: mat3x3f,
     to_gamut: mat3x3f,
     ui_to_screen: mat3x3f,
+    // Added before a gain map's work, and taken off after it.
+    before: vec4f,
+    after: vec4f,
     // The light behind the picture, and that of the squares seen through it.
     behind: f32,
     squares: f32,
@@ -21,6 +26,12 @@ struct Look {
     // The picture's brightest light, and the screen's, white being 1.
     peak: f32,
     room: f32,
+    // How much of the gain map counts, or 0 for none.
+    weight: f32,
+    // 1: the map has a value for each colour.
+    each: u32,
+    // How often the map is halved.
+    halved: u32,
 }
 
 @group(0) @binding(0) var<uniform> look: Look;
@@ -28,6 +39,8 @@ struct Look {
 @group(0) @binding(2) var cube: texture_3d<f32>;
 @group(0) @binding(3) var proof_cube: texture_3d<f32>;
 @group(1) @binding(0) var pixels: texture_2d<f32>;
+// How many stops brighter each part of the picture gets.
+@group(2) @binding(0) var stops: texture_2d<f32>;
 
 struct Tile {
     // Left, top, right and bottom on the screen, from -1 to 1.
@@ -37,8 +50,11 @@ struct Tile {
     @location(2) offset: vec2f,
     // The first and last pixel there is, for the filter to stop at.
     @location(3) bounds: vec4f,
+    // From one of its pixels to a place in the picture, whose sides are 1: a
+    // factor, then an offset.
+    @location(4) within: vec4f,
     // Picture pixels per screen pixel, or 0 to show them as they are.
-    @location(4) reach: f32,
+    @location(5) reach: f32,
 }
 
 struct Corner {
@@ -46,14 +62,16 @@ struct Corner {
     @location(0) @interpolate(flat) turn: vec4f,
     @location(1) @interpolate(flat) offset: vec2f,
     @location(2) @interpolate(flat) bounds: vec4f,
-    @location(3) @interpolate(flat) reach: f32,
+    @location(3) @interpolate(flat) within: vec4f,
+    @location(4) @interpolate(flat) reach: f32,
 }
 
 @vertex
 fn tile_corner(@builtin(vertex_index) i: u32, tile: Tile) -> Corner {
     let x = select(tile.place.x, tile.place.z, (i & 1u) == 1u);
     let y = select(tile.place.y, tile.place.w, (i & 2u) == 2u);
-    return Corner(vec4f(x, y, 0.0, 1.0), tile.turn, tile.offset, tile.bounds, tile.reach);
+    let at = vec4f(x, y, 0.0, 1.0);
+    return Corner(at, tile.turn, tile.offset, tile.bounds, tile.within, tile.reach);
 }
 
 // Catmull-Rom: sharp, and exact on a pixel's own middle.
@@ -98,6 +116,30 @@ fn filtered(at: vec2f, bounds: vec4f, reach: f32) -> vec4f {
         }
     }
     return clamp(sum / total, low, high);
+}
+
+// The picture's light with its gain map, at a place in it.
+fn gained(pixel: vec4f, place: vec2f) -> vec3f {
+    let last = vec2f(textureDimensions(stops, look.halved)) - 1.0;
+    let at = clamp(place * (last + 1.0) - 0.5, vec2f(0.0), last);
+    let low = vec2i(at);
+    let high = min(low + 1, vec2i(last));
+    let part = fract(at);
+    let level = look.halved;
+    let above = mix(
+        textureLoad(stops, low, level),
+        textureLoad(stops, vec2i(high.x, low.y), level),
+        part.x,
+    );
+    let below = mix(
+        textureLoad(stops, vec2i(low.x, high.y), level),
+        textureLoad(stops, high, level),
+        part.x,
+    );
+    let read = mix(above, below, part.y);
+    let more = exp2(select(read.rrr, read.rgb, look.each == 1u) * look.weight);
+    let light = look.to_gain * pixel.rgb + look.before.rgb * pixel.a;
+    return look.from_gain * (light * more - look.after.rgb * pixel.a);
 }
 
 fn between(grid: texture_3d<f32>, value: vec3f) -> vec4f {
@@ -178,7 +220,10 @@ fn rolled_off(light: vec3f) -> f32 {
 @fragment
 fn tile_pixel(in: Corner) -> @location(0) vec4f {
     let at = in.at.x * in.turn.xy + in.at.y * in.turn.zw + in.offset;
-    let pixel = filtered(at, in.bounds, in.reach);
+    var pixel = filtered(at, in.bounds, in.reach);
+    if look.weight > 0.0 {
+        pixel = vec4f(gained(pixel, at * in.within.xy + in.within.zw), pixel.a);
+    }
     let square = (u32(in.at.x) / 12u + u32(in.at.y) / 12u) & 1u;
     let behind = select(look.behind, look.squares, square == 1u);
     var color = pixel.rgb + behind * (1.0 - clamp(pixel.a, 0.0, 1.0));

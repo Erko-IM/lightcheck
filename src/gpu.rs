@@ -142,6 +142,8 @@ pub struct Gpu {
     /// how bright the screen was then, white being 1.
     #[cfg(target_os = "macos")]
     bright: Option<[f32; 2]>,
+    /// The picture on the screen is brighter than white there.
+    pub past_white: bool,
 }
 
 /// Puts the letters and symbols the panels need next on the GPU, and takes them
@@ -325,6 +327,7 @@ impl Gpu {
             sheet: None,
             #[cfg(target_os = "macos")]
             bright: None,
+            past_white: false,
         };
         gpu.configure();
         Ok(gpu)
@@ -421,8 +424,7 @@ impl Gpu {
     /// Asks for more than white while a picture has it, and takes on how much
     /// of it there is by now. The screen takes a second or so to get there.
     #[cfg(target_os = "macos")]
-    fn brighten(&mut self, picture: Option<&Picture>) {
-        let peak = picture.map_or(1.0, |picture| picture.peak);
+    fn brighten(&mut self, peak: f32) {
         let room = (peak > 1.0 && self.route.system && !self.painter.previews())
             .then(|| crate::display::mac_room(&self.window))
             .flatten();
@@ -444,20 +446,16 @@ impl Gpu {
         })
     }
 
-    /// Whether the picture on the screen is brighter than white there.
-    #[cfg(target_os = "macos")]
-    pub fn past_white(&self) -> bool {
-        self.bright.is_some_and(|[_, room]| room > 1.0)
-    }
-
     fn put(
         &mut self,
         picture: Option<(&Picture, u64, Place)>,
         panels: &mut Panels,
         patience: Duration,
     ) -> Drawn {
+        let peak = picture.map_or(1.0, |(picture, id, _)| self.painter.reach(picture, id));
         #[cfg(target_os = "macos")]
-        self.brighten(picture.map(|(picture, ..)| picture));
+        self.brighten(peak);
+        self.past_white = peak > 1.0 && self.painter.room() > 1.0;
         let new = &mut panels.textures;
         upload(&mut self.panels, &self.device, &self.queue, new);
         let frame = match self.surface.get_current_texture() {
