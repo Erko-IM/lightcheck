@@ -48,7 +48,8 @@ On a Mac, macOS asks the first time you open a picture from Downloads, Desktop, 
 
 - The wheel zooms to where the pointer is, dragging moves the picture, and a double-click goes between the whole picture and 100%. "+" and "-" zoom too, "0" shows all of it, "1" is 100%.
 - "z", or the padlock among the buttons, keeps the zoom and the place for the pictures you go to next, to find the sharp one of a burst. It stays on until you switch it off or close lightcheck.
-- On a Mac's touchpad, pinching zooms, two fingers move a picture that is larger than the window, and a double tap with two fingers does what a double-click does. Two fingers move it under Wayland on Linux as well.
+- On a Mac's touchpad, pinching zooms, two fingers move a picture that is larger than the window, and a double tap with two fingers does what a double-click does. Two fingers move it under Wayland on Linux as well, and going up or down with them zooms there while all of the picture is in sight.
+- On a touch screen, or with a pen, one finger moves a picture that is larger than the window, and a swipe goes on to the next one when it isn't. Two fingers zoom, a double tap does what a double-click does, a tap brings the buttons back, and a finger that rests opens the menu that a right-click does.
 - Down and space go on to the next picture like right does, up and backspace go back like left, and Home and End go to the first and last picture of the folder.
 - In the settings you can have a folder go by date, oldest or newest first, instead of by name. The date is the one Explorer and Finder show as modified, which for a photo straight out of a camera is when it was taken.
 - "f", Enter, F11 or the middle button is full screen. Esc goes back out of that, or out of whatever else is open, and with nothing open it closes lightcheck. In the settings you can have pictures open in full screen right away, which on Windows is what gets all 10 bits to the screen (more on that below).

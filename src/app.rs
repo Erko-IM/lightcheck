@@ -17,6 +17,7 @@ use crate::pattern;
 use crate::picture::Picture;
 use crate::report;
 use crate::settings::{Order, Placed, Settings, Space, Wheel};
+use crate::touch::{Climb, Does, SWIPE, Tilts, Touches, Turned};
 use crate::ui;
 use crate::view::{Frame, Place, View, Zoom};
 use crate::write::sheet::{Samples, Sheet};
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position};
 use winit::event::{
-    ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent,
+    ElementState, MouseButton, MouseScrollDelta, StartCause, Touch, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key as Pressed, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -53,6 +54,9 @@ pub enum Event {
     /// macOS is done with taking the window out of full screen.
     #[cfg(target_os = "macos")]
     Windowed,
+    /// Windows has taken this finger away from the window.
+    #[cfg(windows)]
+    Taken(u64),
 }
 
 /// The pictures among all that was to be opened.
@@ -457,6 +461,12 @@ impl Core {
         }
     }
 
+    fn pan(&mut self, by: [f64; 2], frame: Frame) {
+        if let Some(place) = self.place(frame) {
+            self.view.pan(by, place, frame);
+        }
+    }
+
     /// Zooms by a factor around the pointer. Going down past all of the
     /// picture ends at it.
     pub fn zoom_by(&mut self, factor: f64, at: [f64; 2], frame: Frame) {
@@ -653,8 +663,10 @@ pub struct App {
     /// there, which reaches us as another one's start.
     let_go: Option<Instant>,
     gliding: bool,
-    /// How far a wheel has turned towards the next picture, 1 being there.
-    turned: f32,
+    climb: Climb,
+    tilts: Tilts,
+    turned: Turned,
+    touches: Touches,
     /// Files let go of over the window, which come one at a time.
     dropped: Vec<PathBuf>,
     /// The screen the window is on.
@@ -701,7 +713,10 @@ impl App {
             swipe: (0.0, false),
             let_go: None,
             gliding: false,
-            turned: 0.0,
+            climb: Climb::default(),
+            tilts: Tilts::default(),
+            turned: Turned::default(),
+            touches: Touches::default(),
             dropped: Vec::new(),
             screen: None,
             wake_at: None,
@@ -1339,6 +1354,13 @@ impl App {
         if full {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
+        #[cfg(windows)]
+        if let Some(handle) = crate::display::handle(&window) {
+            let proxy = self.proxy.clone();
+            crate::touch::watch(handle, move |finger| {
+                let _ = proxy.send_event(Event::Taken(finger));
+            });
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
         if full {
             crate::display::begin_full_x11(&window);
@@ -1493,17 +1515,19 @@ impl App {
         let zooms = self.modifiers.control_key() || self.modifiers.super_key();
         match delta {
             MouseScrollDelta::LineDelta(x, y) => {
-                let tilted = x.abs() > y.abs();
-                if tilted || (self.core.settings.wheel == Wheel::Browse && !zooms) {
-                    let by = if tilted { -x } else { -y };
-                    if by * self.turned < 0.0 {
-                        self.turned = 0.0;
-                    }
-                    // A touchpad turns it by a small part at a time.
-                    self.turned += by;
-                    if self.turned.abs() >= 1.0 {
-                        self.act(Act::Go(self.turned as isize), events);
-                        self.turned = 0.0;
+                let (across, by) = if !cfg!(target_os = "macos") {
+                    self.tilts.take([-x, -y], Instant::now())
+                } else if x.abs() > y.abs() {
+                    // A touchpad's come in points there, so this is a wheel.
+                    (true, self.turned.take(-x))
+                } else {
+                    (false, 0)
+                };
+                let browses = self.core.settings.wheel == Wheel::Browse && !zooms;
+                if across || browses {
+                    let by = if across { by } else { self.turned.take(-y) };
+                    if by != 0 {
+                        self.act(Act::Go(by), events);
                     }
                 } else {
                     self.core
@@ -1516,8 +1540,16 @@ impl App {
                 let larger = place.is_some_and(|p| {
                     p.size[0] * p.scale > frame.w + 1.0 || p.size[1] * p.scale > frame.h + 1.0
                 });
-                if zooms {
-                    self.core.zoom_by((by.y / scale / 200.0).exp(), at, frame);
+                // On a Mac, pinching zooms.
+                let climbed = if cfg!(target_os = "macos") {
+                    None
+                } else {
+                    let by = [by.x / scale, by.y / scale];
+                    self.climb.take(by, phase, !larger && !self.swipe.1)
+                };
+                if zooms || climbed.is_some() {
+                    let by = climbed.unwrap_or(by.y / scale);
+                    self.core.zoom_by((by / 200.0).exp(), at, frame);
                 } else if larger {
                     if let Some(place) = place {
                         self.core.view.pan([by.x, by.y], place, frame);
@@ -1532,7 +1564,7 @@ impl App {
                         self.gliding = glides;
                     }
                     self.swipe.0 += by.x / scale;
-                    if !self.swipe.1 && self.swipe.0.abs() > 60.0 {
+                    if !self.swipe.1 && self.swipe.0.abs() > SWIPE {
                         self.swipe.1 = true;
                         let on = if self.swipe.0 < 0.0 { 1 } else { -1 };
                         self.act(Act::Go(on), events);
@@ -1540,11 +1572,68 @@ impl App {
                     if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
                         self.let_go = (!self.gliding).then(Instant::now);
                         self.gliding = false;
+                        // Only on a Mac does it glide on. Under Wayland the
+                        // next one may not say that it starts.
+                        if !cfg!(target_os = "macos") {
+                            self.swipe = (0.0, false);
+                        }
                     }
                 }
             }
         }
         self.redraw();
+    }
+
+    /// A finger on the screen, or a pen on it or just above it.
+    fn touch(&mut self, touch: Touch, events: &ActiveEventLoop) {
+        let (scale, frame) = (self.scale(), self.frame());
+        let at = [touch.location.x, touch.location.y];
+        self.core.pointer = at;
+        let fits = self.core.place(frame).is_none_or(|p| {
+            p.size[0] * p.scale <= frame.w + 1.0 && p.size[1] * p.scale <= frame.h + 1.0
+        });
+        let at = at.map(|v| v / scale);
+        let there = egui::pos2(at[0] as f32, at[1] as f32);
+        let taken = self.shown.as_ref().is_some_and(|shown| {
+            let layer = shown.egui.egui_ctx().layer_id_at(there);
+            layer.is_some_and(|layer| layer.order != egui::Order::Background)
+        });
+        // One that comes down on a button or a panel stays theirs.
+        if touch.phase == TouchPhase::Started && (taken || at[0] * scale > frame.x + frame.w) {
+            return;
+        }
+        let now = Instant::now();
+        match self.touches.take((touch.phase, touch.id, at), fits, now) {
+            Some(does) => self.touched(does, events),
+            // A pen in the air is like a mouse.
+            None if self.touches.fingers() == 0 && touch.phase != TouchPhase::Cancelled => {
+                self.core.ui.moved();
+            }
+            None => {}
+        }
+        self.core.ui.dragging = self.touches.moving();
+        self.redraw();
+    }
+
+    fn touched(&mut self, does: Does, events: &ActiveEventLoop) {
+        let (scale, frame) = (self.scale(), self.frame());
+        let pixels = |at: [f64; 2]| at.map(|v| v * scale);
+        let core = &mut self.core;
+        match does {
+            Does::Move(by) => core.pan(pixels(by), frame),
+            Does::Zoom { by, at, gone } => {
+                core.zoom_by(by, pixels(at), frame);
+                core.pan(pixels(gone), frame);
+            }
+            Does::Go(by) => self.act(Act::Go(by), events),
+            Does::Tap => core.ui.moved(),
+            Does::TapTwice(at) => core.fit_or_full(pixels(at), frame),
+            Does::Hold(at) => {
+                self.core.pointer = pixels(at);
+                self.button(MouseButton::Right, true, events);
+                self.core.ui.rests = true;
+            }
+        }
     }
 
     fn button(&mut self, button: MouseButton, pressed: bool, events: &ActiveEventLoop) {
@@ -1722,6 +1811,20 @@ impl ApplicationHandler<Event> for App {
                 self.found(found);
                 self.redraw();
             }
+            #[cfg(windows)]
+            Event::Taken(finger) => {
+                let Some(shown) = &self.shown else { return };
+                let (window, at) = (shown.window.id(), self.core.pointer);
+                let taken = Touch {
+                    device_id: winit::event::DeviceId::dummy(),
+                    phase: TouchPhase::Cancelled,
+                    location: at.into(),
+                    force: None,
+                    id: finger,
+                };
+                // The way of the others, as the panels follow them too.
+                self.window_event(events, window, WindowEvent::Touch(taken));
+            }
             Event::Listed(path, order, files) => {
                 self.listing = false;
                 let core = &mut self.core;
@@ -1880,6 +1983,11 @@ impl ApplicationHandler<Event> for App {
                 }
                 self.redraw();
             }
+            WindowEvent::Touch(touch) => self.touch(touch, events),
+            WindowEvent::Focused(false) => {
+                self.touches.forget();
+                self.core.ui.dragging = self.dragging.is_some();
+            }
             WindowEvent::CursorLeft { .. } => {
                 self.core.ui.left();
                 self.redraw();
@@ -1932,8 +2040,13 @@ impl ApplicationHandler<Event> for App {
             self.open(dropped);
             self.redraw();
         }
+        if let Some(does) = self.touches.held(Instant::now()) {
+            self.touched(does, events);
+        }
+        let wake_at = self.wake_at.into_iter().chain(self.touches.rests_until());
         events.set_control_flow(
-            self.wake_at
+            wake_at
+                .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
         );
     }

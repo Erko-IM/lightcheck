@@ -33,6 +33,7 @@ mod settings;
 mod shot;
 mod table;
 mod tags;
+mod touch;
 mod ui;
 mod view;
 mod write;

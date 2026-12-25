@@ -152,6 +152,23 @@ pub static ALL: &[(&str, &[Way])] = &[
                 &["Two fingers"],
                 "Move a picture larger than the window, under Wayland",
             ),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            hand(
+                &["Up and down"],
+                "Zoom while all of the picture is in sight, under Wayland",
+            ),
+        ],
+    ),
+    #[cfg(not(target_os = "macos"))]
+    (
+        "Touch screen and pen",
+        &[
+            hand(&["Swipe"], "Previous or next picture"),
+            hand(&["Drag"], "Move a picture larger than the window"),
+            hand(&["Two fingers"], "Zoom"),
+            hand(&["Double tap"], "Whole picture or 100%"),
+            hand(&["Tap"], "Show the buttons"),
+            hand(&["Hold"], "Menu"),
         ],
     ),
 ];

@@ -89,6 +89,8 @@ mod system {
     }
 }
 
+#[cfg(windows)]
+pub use system::handle;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
 #[cfg(target_os = "macos")]
@@ -108,16 +110,22 @@ mod system {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
+    /// What Windows knows a window by.
+    pub fn handle(window: &Window) -> Option<HWND> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
+            _ => None,
+        }
+    }
+
     pub fn of(window: &Window) -> Option<Display> {
-        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
-            return None;
-        };
+        let window = handle(window)?;
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         // SAFETY: the window is alive, and `info` is a MONITORINFOEXW and says
         // so by its size.
         let (monitor, found) = unsafe {
-            let monitor = MonitorFromWindow(HWND(handle.hwnd.get() as _), MONITOR_DEFAULTTONEAREST);
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
             (monitor, GetMonitorInfoW(monitor, (&raw mut info).cast()))
         };
         if !found.as_bool() {

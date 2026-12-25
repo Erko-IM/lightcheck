@@ -54,6 +54,8 @@ pub struct State {
     /// The apps to choose from, which are then in the menu instead.
     #[cfg(target_os = "macos")]
     pub apps: Option<Vec<(String, PathBuf)>>,
+    /// The finger that opened the menu by resting is still down.
+    pub rests: bool,
     moved: Instant,
     message: Option<(String, Instant)>,
 }
@@ -67,6 +69,7 @@ impl Default for State {
             menu: None,
             #[cfg(target_os = "macos")]
             apps: None,
+            rests: false,
             moved: Instant::now(),
             message: None,
         }
@@ -339,10 +342,13 @@ fn menu(context: &Context, core: &mut Core, acts: &mut Vec<Act>) {
             });
         });
     });
-    // The click that opens it may be over before it is there: a tap is.
+    // The click that opens it may be over before it is there: a tap is. And
+    // lifting the finger that opened it is a click for egui.
     let layer = menu.response.layer_id;
     let there = context.memory(|memory| memory.areas().visible_last_frame(&layer));
-    if there && menu.response.clicked_elsewhere() {
+    let rests = core.ui.rests;
+    core.ui.rests &= context.input(|i| i.pointer.any_down());
+    if there && !rests && menu.response.clicked_elsewhere() {
         core.ui.menu = None;
     }
 }
@@ -551,7 +557,9 @@ fn nothing(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
     let area = egui::Area::new(Id::unique("nothing"))
         .pivot(Align2::CENTER_CENTER)
         .constrain_to(room)
-        .fixed_pos(room.center());
+        .fixed_pos(room.center())
+        // What is said of a picture that can't be read lets a swipe through.
+        .interactable(core.asked.is_none());
     area.show(context, |ui| {
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
             ui.set_width(room.width().min(420.0));
@@ -754,6 +762,78 @@ mod tests {
         core.since -= long;
         core.ui.say("Copied".into());
         assert!(seen(&mut core, "2.jpg") && seen(&mut core, "Copied"));
+    }
+
+    #[test]
+    fn a_swipe_gets_through_what_is_said_of_a_picture_that_cannot_be_read() {
+        let mut core = Core::new(Settings::default(), || {});
+        let context = Context::default();
+        style(&context);
+        let frame = core.frame([900, 700], 1.0);
+        let whole = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let over = |core: &mut Core, text: &str| {
+            let pass = |_| {
+                let input = RawInput {
+                    screen_rect: Some(whole),
+                    ..Default::default()
+                };
+                let mut output = context.run_ui(input, |ui| show(ui, core, frame, &mut Vec::new()));
+                output.textures_delta.clear();
+                let mut shapes = output.shapes.iter();
+                shapes.find_map(|clipped| find(&clipped.shape, text))
+            };
+            let there = (0..4).filter_map(pass).last().expect(text);
+            let layer = context.layer_id_at(there.center());
+            layer.is_some_and(|layer| layer.order != egui::Order::Background)
+        };
+        assert!(over(&mut core, "Open…"));
+        core.files = vec!["1.jpg".into()];
+        core.go_to(0, 0);
+        core.failed = core.asked.clone().map(|key| (key, "Not a picture".into()));
+        assert!(!over(&mut core, "Not a picture"));
+    }
+
+    #[test]
+    fn a_menu_stays_when_the_finger_that_opened_it_is_lifted() {
+        let mut core = Core::new(Settings::default(), || {});
+        let context = Context::default();
+        style(&context);
+        let size = [900, 700];
+        let frame = core.frame(size, 1.0);
+        let pass = |core: &mut Core, events: Vec<Event>| {
+            let whole = vec2(size[0] as f32, size[1] as f32);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, whole)),
+                events,
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, |ui| show(ui, core, frame, &mut Vec::new()));
+            output.textures_delta.clear();
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for at in [[100.0, 90.0], [601.3, 400.7], [899.0, 3.0], [2.0, 698.6]] {
+            let at = Pos2::from(at);
+            pass(&mut core, vec![Event::PointerMoved(at), button(at, true)]);
+            (core.ui.menu, core.ui.rests) = (Some(at), true);
+            pass(&mut core, Vec::new());
+            pass(&mut core, vec![button(at, false), Event::PointerGone]);
+            pass(&mut core, Vec::new());
+            assert_eq!(core.ui.menu, Some(at));
+            // A tap elsewhere closes it.
+            let away = Pos2::new(450.0, 350.0);
+            pass(
+                &mut core,
+                vec![Event::PointerMoved(away), button(away, true)],
+            );
+            pass(&mut core, vec![button(away, false), Event::PointerGone]);
+            pass(&mut core, Vec::new());
+            assert_eq!(core.ui.menu, None, "opened at {at}");
+        }
     }
 
     #[test]
