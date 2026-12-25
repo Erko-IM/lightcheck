@@ -53,6 +53,14 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     let _ =
         unsafe { windows::Win32::System::LibraryLoader::SetDllDirectoryW(windows::core::w!("")) };
+    // Of a memory card that was pulled out Windows says "There is no disk in the
+    // drive", in a box that holds the thread that asked until it is answered.
+    // SAFETY: a call with nothing but a number.
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
+        SetErrorMode(SEM_FAILCRITICALERRORS)
+    };
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     let first = arguments
         .first()
