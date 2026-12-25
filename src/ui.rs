@@ -2,8 +2,8 @@
 //! rests, and a side with the settings, converting a photo, or the list of
 //! all keys.
 //!
-//! All of it is grey. A coloured button next to a photo changes how the
-//! photo's colours look.
+//! All of it is grey, but for a thin line around the picture. A coloured
+//! button next to a photo changes how the photo's colours look.
 
 mod convert;
 mod facts;
@@ -37,6 +37,8 @@ const FLOATING: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 235);
 const EDGE: Color32 = Color32::from_rgb(58, 58, 58);
 const TEXT: Color32 = Color32::from_rgb(225, 225, 225);
 const QUIET: Color32 = Color32::from_rgb(150, 150, 150);
+/// Pale yellow, which neither a dark picture nor what is behind it has.
+const LINE: Color32 = Color32::from_rgb(240, 228, 160);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
@@ -249,7 +251,10 @@ pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
     if core.pattern.is_some() {
         return pattern(&context, core, room, acts);
     }
-    if core.shown.is_none() {
+    if let Some(place) = core.place(frame) {
+        // Not over what is open at the side.
+        outline(&ui.painter_at(room), place.edges(), scale);
+    } else {
         nothing(&context, core, room, acts);
     }
     if core.settings.info && core.shown.is_some() {
@@ -275,6 +280,26 @@ pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
     }
     menu(&context, core, acts);
     message(&context, core, frame, room);
+}
+
+/// A line that shows where the picture ends, right beside it and on none of its
+/// pixels. `edges` are in the screen's.
+fn outline(painter: &egui::Painter, edges: [f64; 4], scale: f32) {
+    let [left, top, right, bottom] = edges.map(|v| v.round() as f32);
+    // One of a single pixel gets lost on a screen with small ones.
+    let wide = scale.round().max(2.0);
+    // Not as rectangles, whose sides egui softens into what is next to them.
+    let mut line = egui::Mesh::default();
+    for [x, y, to_x, to_y] in [
+        [left - wide, top - wide, right + wide, top],
+        [left - wide, bottom, right + wide, bottom + wide],
+        [left - wide, top, left, bottom],
+        [right, top, right + wide, bottom],
+    ] {
+        let [from, to] = [[x, y], [to_x, to_y]].map(|at| egui::Pos2::from(at) / scale);
+        line.add_colored_rect(egui::Rect::from_min_max(from, to), LINE);
+    }
+    painter.add(line);
 }
 
 /// What there is to do with the file, where the picture was clicked.
@@ -882,6 +907,49 @@ mod tests {
         let whole = [900, 1400];
         let (_, acts) = click(&mut core, whole, "Report a problem…");
         assert_eq!(acts, [Act::Report]);
+    }
+
+    #[test]
+    fn the_line_around_a_picture_is_beside_it_and_on_whole_pixels() {
+        for (scale, wide) in [(1.0, 2.0), (1.5, 2.0), (2.0, 2.0), (3.0, 3.0)] {
+            // A picture's sides end anywhere, and it fills pixels by halves.
+            let edges = [215.0, 10.0, 424.6, 300.4];
+            let context = Context::default();
+            let mut output = context.run_ui(RawInput::default(), |ui| {
+                outline(ui.painter(), edges, scale);
+            });
+            output.textures_delta.clear();
+            let line = output.shapes.into_iter().find_map(|clipped| {
+                let Shape::Mesh(mesh) = clipped.shape else {
+                    return None;
+                };
+                Some(mesh)
+            });
+            let line = line.expect("a line");
+            let sides = line.vertices.chunks(4).map(|corners| {
+                let mut side = Rect::NOTHING;
+                for corner in corners {
+                    side.extend_with(corner.pos * scale);
+                }
+                side
+            });
+            let [left, top, right, bottom] = [215.0, 10.0, 425.0, 300.0];
+            let at = |x, y, to_x, to_y| Rect::from_min_max(Pos2::new(x, y), Pos2::new(to_x, to_y));
+            let want = [
+                at(left - wide, top - wide, right + wide, top),
+                at(left - wide, bottom, right + wide, bottom + wide),
+                at(left - wide, top, left, bottom),
+                at(right, top, right + wide, bottom),
+            ];
+            assert_eq!(sides.len(), want.len());
+            for (side, want) in sides.zip(want) {
+                let near = |a: Pos2, b: Pos2| a.distance(b) < 0.01;
+                assert!(
+                    near(side.min, want.min) && near(side.max, want.max),
+                    "{scale}: {side} {want}"
+                );
+            }
+        }
     }
 
     #[test]
