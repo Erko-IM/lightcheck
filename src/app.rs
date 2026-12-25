@@ -96,6 +96,8 @@ pub enum Act {
     Preview,
     Warn,
     Pattern,
+    /// Whether Windows is to manage colour on this screen.
+    Manage(bool),
     Settings,
     Info,
     Convert,
@@ -1038,6 +1040,14 @@ impl App {
                     (false, true) => "Colours that don't fit are marked".into(),
                     (false, false) => "Nothing is marked".into(),
                 });
+                self.adapt();
+            }
+            Act::Manage(on) => {
+                if let Some(shown) = &self.shown
+                    && let Err(why) = Display::manage(&shown.window, on)
+                {
+                    core.ui.say(why);
+                }
                 self.adapt();
             }
             Act::Pattern => {

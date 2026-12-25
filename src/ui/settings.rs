@@ -3,6 +3,7 @@
 use super::{QUIET, facts, keys};
 use crate::app::{Act, Core};
 use crate::color::Named;
+use crate::display::Managed;
 use crate::settings::{Background, Converter, Depth, Order, Settings, Space, Wheel};
 use egui::{ComboBox, OpenUrl, RichText, ScrollArea, Ui};
 
@@ -64,6 +65,7 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
                 ui.label(format!("The graphics card sends this screen {bits} bits a colour. If the screen takes 10, that is set in the card's own control panel."));
             }
         }
+        manage(ui, core, acts);
         if choice {
             pick(
                 ui,
@@ -144,7 +146,7 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         );
         ui.checkbox(&mut new.fade, "Hide the buttons when the pointer rests");
         ui.checkbox(&mut new.full_screen, "Open pictures in full screen");
-        if cfg!(windows) && ours {
+        if cfg!(windows) && ours && !core.display.manageable {
             ui.label(RichText::new("That gets all 10 bits a colour to the screen, which Windows doesn't let through from a window.").color(QUIET));
         }
         ui.add_space(12.0);
@@ -180,6 +182,19 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
     if new != core.settings {
         acts.push(Act::Apply(Box::new(new)));
     }
+}
+
+/// Windows' own switch that lets 10 bits through from windows, where there is
+/// one and HDR doesn't do so already.
+pub fn manage(ui: &mut Ui, core: &Core, acts: &mut Vec<Act>) {
+    if !core.display.manageable || matches!(core.display.managed, Managed::Hdr { .. }) {
+        return;
+    }
+    let mut on = core.display.managed == Managed::Yes;
+    if ui.checkbox(&mut on, "10 bits in windows too").changed() {
+        acts.push(Act::Manage(on));
+    }
+    ui.label(RichText::new("Windows lets only 8 bits through from a window, even a maximized one. This turns on its \u{201c}Automatically manage colour for apps\u{201d} for this screen, which goes for every app. Programs that match colours themselves may then show no more than sRGB.").color(QUIET));
 }
 
 /// The way to Windows' own settings, as only there an app is made the one that

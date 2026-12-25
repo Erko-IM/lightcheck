@@ -22,6 +22,8 @@ pub struct Display {
     /// Per channel, on the way to the screen.
     pub bits: Option<u32>,
     pub managed: Managed,
+    /// An app may have Windows manage colour on it, or leave that be.
+    pub manageable: bool,
 }
 
 #[cfg_attr(
@@ -45,6 +47,18 @@ impl Display {
         let mut display = system::of(window).unwrap_or_default();
         display.title = display.profile.as_ref().and_then(|icc| color::title(icc));
         display
+    }
+
+    /// Has Windows manage colour on the screen a window is on, for every app,
+    /// or leave that be.
+    pub fn manage(window: &Window, on: bool) -> Result<(), String> {
+        #[cfg(windows)]
+        return system::manage(window, on);
+        #[cfg(not(windows))]
+        {
+            let _ = (window, on);
+            Err("Only Windows has a switch for that".into())
+        }
     }
 
     /// Whether nobody has said what colours it shows: Windows gives a screen
@@ -193,8 +207,58 @@ mod system {
         }
     }
 
-    pub fn of(window: &Window) -> Option<Display> {
-        let window = handle(window)?;
+    /// What Windows knows of a screen's colours since version 24H2, and how it
+    /// is told to manage them. The bindings have neither yet.
+    const GET_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+    const SET_WCG_STATE: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(17);
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ColorInfo2 {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        flags: u32,
+        encoding: u32,
+        bits: u32,
+        /// 0 is with 8 bits and nothing managed, 1 is managed, 2 is HDR.
+        mode: u32,
+    }
+
+    #[repr(C)]
+    struct SetWcgState {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        on: u32,
+    }
+
+    impl ColorInfo2 {
+        /// Windows can manage colour there, and no policy is against it.
+        fn manageable(&self) -> bool {
+            const LIMITED_BY_POLICY: u32 = 1 << 3;
+            const WIDE_COLOR_SUPPORTED: u32 = 1 << 6;
+            self.flags & (LIMITED_BY_POLICY | WIDE_COLOR_SUPPORTED) == WIDE_COLOR_SUPPORTED
+        }
+    }
+
+    pub fn manage(window: &Window, on: bool) -> Result<(), String> {
+        let found = handle(window).and_then(screen);
+        let (_, info) = found.ok_or("Windows doesn't say which screen this is")?;
+        let path = path(&info.szDevice).ok_or("Windows doesn't say what the screen is on")?;
+        let state = SetWcgState {
+            header: header::<SetWcgState>(
+                SET_WCG_STATE,
+                path.targetInfo.adapterId,
+                path.targetInfo.id,
+            ),
+            on: on.into(),
+        };
+        // SAFETY: the packet starts with its header, which has its size.
+        match unsafe { DisplayConfigSetDeviceInfo((&raw const state).cast()) } {
+            0 => Ok(()),
+            error => Err(format!("Windows can't, with error {error:#x}")),
+        }
+    }
+
+    /// The screen a window is on, or most of it.
+    fn screen(window: HWND) -> Option<(HMONITOR, MONITORINFOEXW)> {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         // SAFETY: the window is alive, and `info` is a MONITORINFOEXW and says
@@ -203,9 +267,11 @@ mod system {
             let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
             (monitor, GetMonitorInfoW(monitor, (&raw mut info).cast()))
         };
-        if !found.as_bool() {
-            return None;
-        }
+        found.as_bool().then_some((monitor, info))
+    }
+
+    pub fn of(window: &Window) -> Option<Display> {
+        let (monitor, info) = screen(handle(window)?)?;
         let mut display = Display {
             profile: profile(&info.szDevice),
             ..Display::default()
@@ -349,9 +415,13 @@ mod system {
             ),
             ..Default::default()
         };
+        let mut newer = ColorInfo2 {
+            header: header::<ColorInfo2>(GET_COLOR_INFO_2, adapter, id),
+            ..Default::default()
+        };
         // SAFETY: each packet starts with its header, which has its size, and
         // the union's bits are read as the number they are.
-        let bits = unsafe {
+        let (bits, newer) = unsafe {
             if DisplayConfigGetDeviceInfo((&raw mut target).cast()) == 0 {
                 let name = &target.monitorFriendlyDeviceName;
                 let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
@@ -364,15 +434,21 @@ mod system {
             if DisplayConfigGetDeviceInfo((&raw mut white).cast()) != 0 {
                 white.SDRWhiteLevel = 1000;
             }
-            color.Anonymous.value
+            let known = DisplayConfigGetDeviceInfo((&raw mut newer).cast()) == 0;
+            (color.Anonymous.value, known.then_some(newer))
         };
+        display.manageable = newer.as_ref().is_some_and(ColorInfo2::manageable);
         display.bits = Some(color.bitsPerColorChannel).filter(|&bits| bits > 0);
         // Bit 1 is on while Windows composes in light, and bit 2 while it
         // manages colour on a screen in SDR. What that one says with HDR on as
-        // well isn't known.
-        let (composed, managed) = (bits & 2 != 0, bits & 4 != 0);
+        // well isn't known, where Windows doesn't name the mode itself.
+        let composed = newer.as_ref().map_or(bits & 2 != 0, |info| info.mode != 0);
         let peak = composed.then(|| hdr(monitor)).flatten();
-        display.managed = match (composed, managed && peak.is_none()) {
+        let managed = match &newer {
+            Some(info) => info.mode == 1,
+            None => bits & 4 != 0 && peak.is_none(),
+        };
+        display.managed = match (composed, managed) {
             (false, _) => Managed::No,
             (true, true) => Managed::Yes,
             // In thousandths of 80 nits.

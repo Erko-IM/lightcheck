@@ -537,7 +537,9 @@ fn pattern(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
             ui.label("Each colour has two ramps. The upper one has the steps 8 bits give, the lower one those of 10.");
             ui.label("Steps in the upper and none in the lower: 10 bits reach your eyes. The same steps in both: something on the way cuts them to 8.");
             ui.label(RichText::new(facts::screen(core)).color(QUIET));
-            if cfg!(windows) && !core.full_screen {
+            if core.display.manageable {
+                settings::manage(ui, core, acts);
+            } else if cfg!(windows) && !core.full_screen {
                 ui.label(RichText::new("Windows only lets 10 bits through in full screen, or with HDR or automatic colour management on.").color(QUIET));
             }
             ui.horizontal(|ui| {
