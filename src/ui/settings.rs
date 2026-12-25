@@ -262,7 +262,7 @@ pub fn title(ui: &mut Ui, text: &str) {
 
 pub fn pick<T: PartialEq + Copy>(ui: &mut Ui, name: &str, value: &mut T, all: &[(T, &str)]) {
     ui.label(name);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (one, text) in all {
             ui.selectable_value(value, *one, *text);
         }

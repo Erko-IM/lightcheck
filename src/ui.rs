@@ -884,6 +884,41 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_cut_off_at_the_side_of_the_settings() {
+        let mut core = Core::new(Settings::default(), || {});
+        core.display.bits = Some(8);
+        core.narrow = Some("Only 8 bits get through from a window here.".into());
+        core.ui.standing = Some(Standing {
+            all: 113,
+            left: vec![".jpg".into(), ".png".into()],
+            taken: true,
+        });
+        let frame = core.frame([900, 700], 1.0);
+        for side in [Side::Settings, Side::Convert, Side::Keys] {
+            let context = Context::default();
+            style(&context);
+            core.ui.side = Some(side);
+            let pass = |_| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                    ..Default::default()
+                };
+                let mut output = context.run_ui(input, |ui| {
+                    show(ui, &mut core, frame, &mut Vec::new());
+                });
+                output.textures_delta.clear();
+                output.shapes
+            };
+            for clipped in (0..4).map(pass).last().unwrap() {
+                if let Shape::Text(text) = clipped.shape {
+                    let right = text.visual_bounding_rect().right();
+                    assert!(right <= 900.0, "{side:?}: {}", text.galley.text());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_right_click_that_is_over_at_once_opens_the_menu() {
         let mut core = Core::new(Settings::default(), || {});
         let context = Context::default();
