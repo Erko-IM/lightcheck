@@ -3,10 +3,11 @@
 
 use crate::read;
 use std::cmp::Ordering;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Every picture next to `path`, itself among them.
-pub fn around(path: &Path) -> Vec<PathBuf> {
+pub fn around(path: &Path) -> io::Result<Vec<PathBuf>> {
     let Some(folder) = path.parent().map(|p| {
         if p.as_os_str().is_empty() {
             Path::new(".")
@@ -14,14 +15,14 @@ pub fn around(path: &Path) -> Vec<PathBuf> {
             p
         }
     }) else {
-        return vec![path.into()];
+        return Ok(vec![path.into()]);
     };
-    let mut all = inside(folder);
+    let mut all = inside(folder)?;
     if !all.iter().any(|p| p.file_name() == path.file_name()) {
         all.push(path.into());
         sort(&mut all);
     }
-    all
+    Ok(all)
 }
 
 /// A path with the name its file has on the disk. Finder gives the two parts of
@@ -37,12 +38,10 @@ pub fn as_stored(path: &Path) -> PathBuf {
     }
 }
 
-/// Every picture in a folder.
-pub fn inside(folder: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut all: Vec<PathBuf> = entries
+/// Every picture in a folder. One that can't be looked into isn't an empty
+/// one.
+pub fn inside(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(folder)?
         .flatten()
         .filter(|e| {
             // macOS leaves files that start so beside each on other disks.
@@ -53,7 +52,24 @@ pub fn inside(folder: &Path) -> Vec<PathBuf> {
         .filter(|p| read::known(p) || p.extension().is_none() && read::looks_known(p))
         .collect();
     sort(&mut all);
-    all
+    Ok(all)
+}
+
+/// Why nothing in a folder can be listed, and where to change that.
+pub fn closed(folder: &Path, why: &io::Error) -> String {
+    /// EPERM, which is what an app gets that macOS keeps out of a folder.
+    const KEPT_OUT: i32 = 1;
+    let name = folder.file_name().unwrap_or(folder.as_os_str());
+    let name = name.to_string_lossy();
+    if cfg!(target_os = "macos") && why.raw_os_error() == Some(KEPT_OUT) {
+        format!(
+            "macOS doesn't let lightcheck see which pictures are in {name}. You can allow it in System Settings, Privacy & Security, Files & Folders"
+        )
+    } else if why.kind() == io::ErrorKind::PermissionDenied {
+        format!("The permissions of {name} don't let you see which pictures are in it")
+    } else {
+        format!("The pictures in {name} can't be listed: {why}")
+    }
 }
 
 fn sort(all: &mut [PathBuf]) {
@@ -163,11 +179,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            names(around(&folder.join("2.png"))),
+            names(around(&folder.join("2.png")).unwrap()),
             ["1.jpg", "2.png", "10.TIF"]
         );
         assert_eq!(
-            names(around(&folder.join("odd"))),
+            names(around(&folder.join("odd")).unwrap()),
             ["1.jpg", "2.png", "10.TIF", "odd"]
         );
         std::fs::remove_dir_all(&folder).unwrap();
@@ -189,9 +205,25 @@ mod tests {
         ] {
             std::fs::write(folder.join(name), bytes).unwrap();
         }
-        let found = inside(&folder);
+        let found = inside(&folder).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         let names: Vec<_> = found.iter().filter_map(|p| p.file_name()).collect();
         assert_eq!(names, ["b.jpg", "IM000001", "IM000002"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_shut_says_so_and_where_to_open_it() {
+        let nowhere = std::env::temp_dir().join("lightcheck-nowhere");
+        let why = around(&nowhere.join("one.jpg")).unwrap_err();
+        assert_eq!(why.kind(), io::ErrorKind::NotFound);
+        assert!(closed(&nowhere, &why).contains("lightcheck-nowhere can't be listed"));
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(closed(&nowhere, &denied).contains("permissions of lightcheck-nowhere"));
+        let kept_out = closed(Path::new("/a/Downloads"), &io::Error::from_raw_os_error(1));
+        assert!(kept_out.contains("Downloads"));
+        assert_eq!(
+            kept_out.contains("Files & Folders"),
+            cfg!(target_os = "macos")
+        );
     }
 }

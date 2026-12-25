@@ -20,6 +20,7 @@ use crate::view::{Frame, Place, View, Zoom};
 use crate::write::sheet::{Samples, Sheet};
 use crate::write::{self, Depth, Plan};
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -38,13 +39,20 @@ use winit::window::{Fullscreen, Theme, Window, WindowId};
 pub enum Event {
     Loaded,
     Open(Vec<PathBuf>),
-    /// The pictures among all that was to be opened, and whether that was one
-    /// folder.
-    Found(Vec<PathBuf>, bool),
+    Found(Found),
     /// The pictures in a folder, listed for this one of them.
-    Listed(PathBuf, Vec<PathBuf>),
+    Listed(PathBuf, io::Result<Vec<PathBuf>>),
     /// One more picture is converted, or none will be any more.
     Converted,
+}
+
+/// The pictures among all that was to be opened.
+pub struct Found {
+    files: Vec<PathBuf>,
+    /// They are all there is in a folder.
+    whole: bool,
+    /// Why there are none of a folder's.
+    closed: Option<String>,
 }
 
 /// What a key, a button or a menu asks for.
@@ -163,6 +171,8 @@ pub struct Core {
     pub index: usize,
     /// The list is all there is in a folder, rather than what was picked.
     pub whole: bool,
+    /// The last folder that couldn't be listed, and why.
+    closed: Option<(PathBuf, String)>,
     /// Asked for, and there once it has loaded.
     pub asked: Option<Key>,
     pub shown: Option<OnScreen>,
@@ -199,6 +209,7 @@ impl Core {
             files: Vec::new(),
             index: 0,
             whole: false,
+            closed: None,
             asked: None,
             shown: None,
             pattern: None,
@@ -252,6 +263,33 @@ impl Core {
             (look.levels, look.proof, look.warn) = (None, None, false);
         }
         look
+    }
+
+    /// Says why a picture's folder can't be listed. The folder is listed again
+    /// and again, and it is said only the first time.
+    pub fn shut(&mut self, picture: &Path, why: &io::Error) {
+        let Some(folder) = picture.parent() else {
+            return;
+        };
+        let text = folder::closed(folder, why);
+        let before = self.closed.replace((folder.into(), text.clone()));
+        if before.is_none_or(|(before, _)| before != folder) {
+            self.ui.say(text);
+        }
+    }
+
+    /// Goes on through the list, and from its end to its start.
+    pub fn go(&mut self, by: isize) {
+        let count = self.files.len() as isize;
+        if count == 0 {
+            return;
+        }
+        if let ([one], Some((folder, why))) = (&self.files[..], &self.closed)
+            && one.parent() == Some(folder)
+        {
+            self.ui.say(why.clone());
+        }
+        self.go_to((self.index as isize + by).rem_euclid(count) as usize, 0);
     }
 
     /// Asks for picture `index` of the list, and its neighbours after it.
@@ -586,7 +624,11 @@ impl App {
         if whole && !paths[0].is_dir() {
             let path = std::path::absolute(&paths[0]).unwrap_or_else(|_| paths[0].clone());
             let path = folder::as_stored(&path);
-            self.found(vec![path.clone()], true);
+            self.found(Found {
+                files: vec![path.clone()],
+                whole,
+                closed: None,
+            });
             self.list(path);
             return;
         }
@@ -595,28 +637,43 @@ impl App {
         let proxy = self.proxy.clone();
         let (send, found) = std::sync::mpsc::sync_channel(0);
         std::thread::spawn(move || {
-            let inside = |path: PathBuf| match path.is_dir() {
-                true => folder::inside(&path),
-                false => vec![path],
+            let mut found = Found {
+                files: Vec::new(),
+                whole,
+                closed: None,
             };
-            let files = paths.into_iter().flat_map(inside).collect();
-            if let Err(late) = send.send(files) {
-                let _ = proxy.send_event(Event::Found(late.0, whole));
+            for path in paths {
+                if !path.is_dir() {
+                    found.files.push(path);
+                    continue;
+                }
+                match folder::inside(&path) {
+                    Ok(files) => found.files.extend(files),
+                    Err(why) => found.closed = Some(folder::closed(&path, &why)),
+                }
+            }
+            if let Err(late) = send.send(found) {
+                let _ = proxy.send_event(Event::Found(late.0));
             }
         });
-        if let Ok(files) = found.recv_timeout(Duration::from_millis(50)) {
-            self.found(files, whole);
+        if let Ok(found) = found.recv_timeout(Duration::from_millis(50)) {
+            self.found(found);
         }
     }
 
-    fn found(&mut self, files: Vec<PathBuf>, whole: bool) {
-        if files.is_empty() {
+    fn found(&mut self, found: Found) {
+        let none = found.files.is_empty();
+        if let Some(why) = found.closed {
+            self.core.ui.say(why);
+        } else if none {
             self.core.ui.say("There are no pictures in there".into());
+        }
+        if none {
             return;
         }
-        self.core.files = files;
+        self.core.files = found.files;
         self.core.index = 0;
-        self.core.whole = whole;
+        self.core.whole = found.whole;
         self.core.go_to(0, 0);
         self.title();
     }
@@ -688,12 +745,10 @@ impl App {
                     self.open(files);
                 }
             }
-            Act::Go(by) if !core.files.is_empty() => {
-                let count = core.files.len() as isize;
-                core.go_to((core.index as isize + by).rem_euclid(count) as usize, 0);
+            Act::Go(by) => {
+                core.go(by);
                 self.title();
             }
-            Act::Go(_) => {}
             Act::First | Act::Last if !core.files.is_empty() => {
                 core.go_to(
                     if act == Act::First {
@@ -1323,8 +1378,8 @@ impl ApplicationHandler<Event> for App {
                 }
                 self.redraw();
             }
-            Event::Found(files, whole) => {
-                self.found(files, whole);
+            Event::Found(found) => {
+                self.found(found);
                 self.redraw();
             }
             Event::Listed(path, files) => {
@@ -1338,7 +1393,17 @@ impl ApplicationHandler<Event> for App {
                     {
                         self.list(current);
                     }
-                } else if let Some(index) = files.iter().position(|p| same(p, &path)) {
+                    return;
+                }
+                let files = match files {
+                    Ok(files) => files,
+                    Err(why) => {
+                        core.shut(&path, &why);
+                        return self.redraw();
+                    }
+                };
+                core.closed = None;
+                if let Some(index) = files.iter().position(|p| same(p, &path)) {
                     let page = core.asked.as_ref().map_or(0, |key| key.page);
                     core.files = files;
                     core.files[index] = path;

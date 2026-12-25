@@ -42,6 +42,8 @@ On Windows, start lightcheck without a picture and click "Open pictures with lig
 
 Open a picture and the rest of its folder comes along: left and right go through it, and so do the wheel tilted, a two-finger swipe and the side buttons of a mouse. Drop files or a folder on the window to look at those (on Linux that only works under X11, Wayland doesn't pass them on yet).
 
+On a Mac, macOS asks the first time you open a picture from Downloads, Desktop, Documents, a memory card or a network disk whether lightcheck may see that folder. It needs that to go on to the pictures next to yours. If you said no and changed your mind, turn it on in System Settings, Privacy & Security, Files & Folders. Folders macOS never asks about, like the inside of the Photos library, only open with Full Disk Access in the same place.
+
 - The wheel zooms to where the pointer is, dragging moves the picture, and a double-click goes between the whole picture and 100%. "0" shows all of it, "1" is 100%.
 - "f", Enter, F11 or the middle button is full screen. Esc goes back out of that, or out of whatever else is open, and with nothing open it closes lightcheck.
 - "r" turns the picture, "shift+r" the other way. That goes for looking at it and for converting, the file itself stays as it is.

@@ -154,9 +154,8 @@ fn parse(arguments: &[OsString]) -> Result<Work, String> {
     let mut all = Vec::new();
     for path in files {
         if path.is_dir() {
-            // One that can't be looked into isn't an empty one.
-            std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            all.extend(folder::inside(&path));
+            let inside = folder::inside(&path);
+            all.extend(inside.map_err(|e| format!("{}: {e}", path.display()))?);
         } else {
             all.push(path);
         }

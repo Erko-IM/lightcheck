@@ -563,16 +563,17 @@ fn nothing(context: &Context, core: &Core, room: egui::Rect, acts: &mut Vec<Act>
 }
 
 fn message(context: &Context, core: &mut Core, room: egui::Rect) {
-    const SHOWN: Duration = Duration::from_secs(4);
     let Some((text, since)) = &core.ui.message else {
         return;
     };
-    if since.elapsed() > SHOWN {
+    // A long one takes longer to read.
+    let shown = Duration::from_millis((text.len() as u64 * 60).max(4000));
+    if since.elapsed() > shown {
         core.ui.message = None;
         return;
     }
     context
-        .request_repaint_after(SHOWN.saturating_sub(since.elapsed()) + Duration::from_millis(10));
+        .request_repaint_after(shown.saturating_sub(since.elapsed()) + Duration::from_millis(10));
     egui::Area::new(Id::unique("message"))
         .pivot(Align2::CENTER_TOP)
         .constrain_to(room)
@@ -636,6 +637,26 @@ mod tests {
         pass(vec![button(true)]);
         pass(vec![button(false)]);
         acts
+    }
+
+    #[test]
+    fn a_folder_that_is_shut_is_said_once_and_to_the_arrow_keys() {
+        let mut core = Core::new(Settings::default(), || {});
+        let mut said = |act: &dyn Fn(&mut Core)| {
+            act(&mut core);
+            core.ui.message.take().map(|(text, _)| text)
+        };
+        let picture = |name: &str| std::path::Path::new("/a/shut").join(name);
+        let why = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = crate::folder::closed("/a/shut".as_ref(), &why);
+        said(&|core| core.files = vec![picture("1.jpg")]);
+        assert_eq!(said(&|core| core.go(1)), None);
+        let list = |core: &mut Core| core.shut(&picture("1.jpg"), &why);
+        assert_eq!(said(&list), Some(text.clone()));
+        assert_eq!(said(&list), None);
+        assert_eq!(said(&|core| core.go(1)), Some(text));
+        said(&|core| core.files.push(picture("2.jpg")));
+        assert_eq!(said(&|core| core.go(1)), None);
     }
 
     #[test]

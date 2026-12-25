@@ -3,7 +3,8 @@
 <!-- Merged into the app's Info.plist. The Alternate rank lists lightcheck
      under Open With without ever making it the default app for pictures or
      for folders. The endings are for formats macOS has no name for; a test in
-     src/read/mod.rs holds them to those lightcheck reads. -->
+     src/read/mod.rs holds them to those lightcheck reads. The descriptions are
+     what macOS says when it asks whether lightcheck may see a folder. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleDocumentTypes</key>
@@ -182,5 +183,17 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>To go through the other pictures in the same folder.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>To go through the other pictures in the same folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>To go through the other pictures in the same folder.</string>
+	<key>NSFileProviderDomainUsageDescription</key>
+	<string>To go through the other pictures in the same folder.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>To go through the other pictures in the same folder.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>To go through the other pictures in the same folder.</string>
 </dict>
 </plist>
