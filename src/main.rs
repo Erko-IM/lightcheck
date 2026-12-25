@@ -12,6 +12,8 @@ mod draw;
 #[cfg(test)]
 mod drawtest;
 mod exif;
+#[cfg(windows)]
+mod explorer;
 mod files;
 mod finder;
 mod folder;

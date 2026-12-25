@@ -21,7 +21,9 @@ pub struct Settings {
     pub preview: Space,
     /// What a picture that doesn't say is taken to be in.
     pub untagged: Named,
-    /// Of the pictures in a folder.
+    /// Of the pictures in a folder. Not under its own name, as version 0.2.0
+    /// wrote that down with every other setting, whether it was picked or not.
+    #[serde(rename = "folder-order")]
     pub order: Order,
     pub background: Background,
     pub wheel: Wheel,
@@ -97,11 +99,14 @@ pub enum Wheel {
     Browse,
 }
 
-/// By their names, or by when their files were last written to.
+/// As the window they were opened from shows them, by their names, or by when
+/// their files were last written to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Order {
-    #[default]
+    #[cfg_attr(windows, default)]
+    Shown,
+    #[cfg_attr(not(windows), default)]
     Name,
     Oldest,
     Newest,
@@ -127,7 +132,7 @@ impl Default for Settings {
             dither: true,
             preview: Space::Named(Named::Srgb),
             untagged: Named::Srgb,
-            order: Order::Name,
+            order: Order::default(),
             background: Background::Dark,
             wheel: Wheel::Zoom,
             fade: true,

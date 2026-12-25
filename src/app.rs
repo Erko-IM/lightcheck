@@ -2202,6 +2202,7 @@ mod tests {
         let mut core = Core::new(Settings::default(), || {});
         let one = PathBuf::from("1.jpg");
         (core.files, core.whole) = (vec![one.clone()], true);
+        core.settings.order = Order::Name;
         assert_eq!(core.out_of_order(Order::Name), None);
         core.settings.order = Order::Newest;
         assert_eq!(core.out_of_order(Order::Name), Some(one));
@@ -2324,6 +2325,7 @@ mod tests {
         let (one, two) = (PathBuf::from("1.jpg"), PathBuf::from("2.jpg"));
         let mut core = Core::new(Settings::default(), || {});
         (core.files, core.whole) = (vec![two.clone()], true);
+        core.settings.order = Order::Name;
         let up = paths(["1.jpg", "2.jpg", "3.jpg"]);
         let listed = core.listed(two.clone(), Order::Name, Ok(up.clone()));
         assert_eq!((listed, &core.files, core.index), (None, &up, 1));

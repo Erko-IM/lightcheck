@@ -1,9 +1,11 @@
-//! The other pictures in a picture's folder, in the order Explorer and
-//! Finder show them by name, or by when they were last written to.
+//! The other pictures in a picture's folder, in the order Explorer shows them,
+//! by name as Explorer and Finder do, or by when they were last written to.
 
 use crate::read;
 use crate::settings::Order;
 use std::cmp::{Ordering, Reverse};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirEntry};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -58,7 +60,7 @@ fn listed(folder: &Path, also: Option<&Path>, order: Order) -> io::Result<Vec<Pa
         })
         .collect();
     let mut all: Vec<(PathBuf, Option<SystemTime>)> = match order {
-        Order::Name => found.iter().map(|e| (e.path(), None)).collect(),
+        Order::Shown | Order::Name => found.iter().map(|e| (e.path(), None)).collect(),
         Order::Oldest | Order::Newest => with_times(&found),
     };
     if let Some(also) = also
@@ -70,11 +72,34 @@ fn listed(folder: &Path, also: Option<&Path>, order: Order) -> io::Result<Vec<Pa
     all.sort_by_cached_key(|(p, _)| name(p));
     // Those of one time stay in the order of their names.
     match order {
+        Order::Shown => as_shown(&mut all, shown(folder, also)),
         Order::Name => {}
         Order::Oldest => all.sort_by_key(|(_, written)| *written),
         Order::Newest => all.sort_by_key(|(_, written)| Reverse(*written)),
     }
     Ok(all.into_iter().map(|(p, _)| p).collect())
+}
+
+/// The names in a folder as its window shows them, which only Explorer tells.
+fn shown(folder: &Path, picture: Option<&Path>) -> Option<Vec<OsString>> {
+    #[cfg(windows)]
+    return crate::explorer::shown(folder, picture.and_then(Path::file_name));
+    #[cfg(not(windows))]
+    {
+        let _ = (folder, picture);
+        None
+    }
+}
+
+/// Puts files in the order of these names. Those that aren't among them come
+/// last, as they are.
+fn as_shown<T>(all: &mut [(PathBuf, T)], names: Option<Vec<OsString>>) {
+    let names = names.unwrap_or_default();
+    let place: HashMap<&OsStr, usize> = names.iter().map(|n| n.as_os_str()).zip(0..).collect();
+    all.sort_by_key(|(path, _)| {
+        let place = path.file_name().and_then(|name| place.get(name));
+        place.copied().unwrap_or(usize::MAX)
+    });
 }
 
 /// When each was last written to. Only Windows says so while it lists a
@@ -212,6 +237,22 @@ mod tests {
                 "IMG_10.jpg"
             ]
         );
+    }
+
+    #[test]
+    fn pictures_come_as_a_window_shows_them_and_new_ones_last() {
+        let files = |names: &[&str]| -> Vec<(PathBuf, ())> {
+            let path = |name: &&str| (Path::new("a").join(name), ());
+            names.iter().map(path).collect()
+        };
+        let names = |names: &[&str]| Some(names.iter().map(OsString::from).collect());
+        let by_name = files(&["1.jpg", "2.jpg", "3.jpg", "10.jpg"]);
+        let mut all = by_name.clone();
+        as_shown(&mut all, names(&["sub", "10.jpg", "notes.txt", "2.jpg"]));
+        assert_eq!(all, files(&["10.jpg", "2.jpg", "1.jpg", "3.jpg"]));
+        let mut all = by_name.clone();
+        as_shown(&mut all, None);
+        assert_eq!(all, by_name);
     }
 
     #[test]

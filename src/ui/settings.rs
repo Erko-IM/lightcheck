@@ -117,6 +117,8 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
             "Order in a folder",
             &mut new.order,
             &[
+                #[cfg(windows)]
+                (Order::Shown, "As in Explorer"),
                 (Order::Name, "By name"),
                 (Order::Oldest, "Oldest first"),
                 (Order::Newest, "Newest first"),
