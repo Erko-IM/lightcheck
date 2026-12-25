@@ -6,7 +6,7 @@
 
 use crate::color::{Kind, Named, Source};
 use crate::convert::{Batch, Job, Work};
-use crate::display::{Display, Managed};
+use crate::display::Display;
 use crate::draw::{self, Look};
 use crate::files;
 use crate::folder;
@@ -1185,7 +1185,7 @@ impl App {
         let Some(shown) = &mut self.shown else { return };
         self.screen = shown.window.current_monitor();
         let mut display = Display::of(&shown.window);
-        if display.managed != Managed::No && display.profile.is_none() {
+        if display.unknown() {
             display.primaries = shown.gpu.primaries();
         }
         self.core.display = display;

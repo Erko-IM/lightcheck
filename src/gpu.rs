@@ -621,7 +621,9 @@ pub fn look(wish: &Wish, route: &Route, preview: bool, warn: bool) -> (Look, Opt
     let display = wish.display;
     let of_system = || match (&display.profile, display.primaries) {
         (Some(icc), _) => Screen::from_icc(icc),
-        (None, primaries) => primaries.and_then(Screen::of),
+        // Colours that nobody else matches aren't matched to what the screen
+        // says either, as it may be switched to show others.
+        (None, primaries) => primaries.filter(|_| route.system).and_then(Screen::of),
     };
     let own = match &settings.screen {
         // The system matches them to what it knows of the screen, whatever is
@@ -724,6 +726,23 @@ mod tests {
         assert!(known(&display).is_some_and(|part| part > 0.999));
         display.primaries = Some(Named::Srgb.primaries());
         assert!(known(&display).is_some_and(|part| (0.7..0.8).contains(&part)));
+    }
+
+    #[test]
+    fn a_screen_is_not_taken_at_its_word_where_the_colours_are_matched_here() {
+        let settings = Settings::default();
+        let display = Display {
+            primaries: Some(Named::AdobeRgb.primaries()),
+            ..Display::default()
+        };
+        let wish = Wish {
+            settings: &settings,
+            display: &display,
+            full_screen: false,
+        };
+        let (look, _) = look(&wish, &route(&wish, plain), false, false);
+        let covers = look.gamut.map(|gamut| gamut.covers(Named::AdobeRgb));
+        assert!(covers.is_some_and(|part| part < 0.8));
     }
 
     #[test]

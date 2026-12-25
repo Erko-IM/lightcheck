@@ -5,7 +5,7 @@
 //! management on, and otherwise passes values on untouched, each app being
 //! left to use the profile. X11 only ever passes them on.
 
-use crate::color;
+use crate::color::{self, Named};
 use std::sync::Arc;
 use winit::window::Window;
 
@@ -16,8 +16,8 @@ pub struct Display {
     pub profile: Option<Arc<Vec<u8>>>,
     /// What that profile calls itself.
     pub title: Option<String>,
-    /// Its red, green, blue and white as xy, where the system matches colours
-    /// to it and has no profile to give.
+    /// Its red, green, blue and white as xy by its own account, where the
+    /// system has no profile to give.
     pub primaries: Option<[[f64; 2]; 4]>,
     /// Per channel, on the way to the screen.
     pub bits: Option<u32>,
@@ -51,6 +51,22 @@ impl Display {
     /// without a profile of its own the one of sRGB.
     pub fn unknown(&self) -> bool {
         self.profile.is_none() || self.title.as_ref().is_some_and(|t| t.starts_with("sRGB"))
+    }
+
+    /// The space nearest to what the screen says it shows.
+    pub fn nearest(&self) -> Option<Named> {
+        let own = self.primaries?;
+        let far = |space: &Named| -> f64 {
+            // Without the white, which only tells DCI-P3 from Display P3, the
+            // one of the two that screens are set to and that comes first.
+            let pairs = own.iter().zip(space.primaries()).take(3);
+            pairs
+                .map(|(a, b)| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2))
+                .sum()
+        };
+        Named::ALL
+            .into_iter()
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
     }
 }
 
@@ -456,5 +472,42 @@ mod system {
             .reply()
             .ok()?;
         Some(reply.value).filter(|v| v.len() > 128)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_screen_is_named_after_the_space_it_is_nearest_to() {
+        let white = [0.3127, 0.3290];
+        // As screens say of themselves: a plain office one, a laptop with fewer
+        // colours than that, a gaming one, and one made for photographers.
+        for (own, want) in [
+            (
+                [[0.64, 0.33], [0.31, 0.61], [0.15, 0.06], white],
+                Named::Srgb,
+            ),
+            (
+                [[0.58, 0.35], [0.33, 0.56], [0.15, 0.12], white],
+                Named::Srgb,
+            ),
+            (
+                [[0.68, 0.31], [0.27, 0.66], [0.15, 0.06], white],
+                Named::DisplayP3,
+            ),
+            (
+                [[0.67, 0.32], [0.21, 0.70], [0.15, 0.05], white],
+                Named::AdobeRgb,
+            ),
+        ] {
+            let display = Display {
+                primaries: Some(own),
+                ..Display::default()
+            };
+            assert_eq!(display.nearest(), Some(want));
+        }
+        assert_eq!(Display::default().nearest(), None);
     }
 }
