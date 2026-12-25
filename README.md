@@ -42,7 +42,7 @@ On Windows, start lightcheck without a picture and click "Open pictures with lig
 
 ### Looking at pictures
 
-Open a picture and the rest of its folder comes along: left and right go through it, and so do the wheel tilted, a two-finger swipe and the side buttons of a mouse. Drop files or a folder on the window to look at those (on Linux that only works under X11, Wayland doesn't pass them on yet).
+Open a picture and the rest of its folder comes along: left and right go through it, and so do the wheel tilted, a two-finger swipe and the side buttons of a mouse. Drop files or a folder on the window to look at those (on Linux that only works under X11, Wayland doesn't pass them on yet). Pick several pictures and open them, and you get those in one window, without the rest of the folder. Explorer on Windows opens up to 100 at once.
 
 On a Mac, macOS asks the first time you open a picture from Downloads, Desktop, Documents, a memory card or a network disk whether lightcheck may see that folder. It needs that to go on to the pictures next to yours. If you said no and changed your mind, turn it on in System Settings, Privacy & Security, Files & Folders. Folders macOS never asks about, like the inside of the Photos library, only open with Full Disk Access in the same place.
 

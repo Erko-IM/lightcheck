@@ -17,6 +17,8 @@ use crate::pattern;
 use crate::picture::Picture;
 use crate::report;
 use crate::settings::{Order, Placed, Settings, Space, Wheel};
+#[cfg(windows)]
+use crate::together::{Brought, Pipe};
 use crate::touch::{Climb, Does, SWIPE, Tilts, Touches, Turned};
 use crate::ui;
 use crate::view::{Frame, Place, View, Zoom};
@@ -54,6 +56,9 @@ pub enum Event {
     /// macOS is done with taking the window out of full screen.
     #[cfg(target_os = "macos")]
     Windowed,
+    /// Others started together with this one have brought their files.
+    #[cfg(windows)]
+    Brought,
     /// Windows has taken this finger away from the window.
     #[cfg(windows)]
     Taken(u64),
@@ -198,6 +203,9 @@ pub struct Core {
     pub index: usize,
     /// The list is all there is in a folder, rather than what was picked.
     pub whole: bool,
+    /// What was picked, as far as is known, while more of it may come.
+    #[cfg(any(windows, test))]
+    picked: Vec<PathBuf>,
     /// The last folder that couldn't be listed, and why.
     closed: Option<(PathBuf, String)>,
     /// Asked for, and there once it has loaded.
@@ -242,6 +250,8 @@ impl Core {
             files: Vec::new(),
             index: 0,
             whole: false,
+            #[cfg(any(windows, test))]
+            picked: Vec::new(),
             closed: None,
             asked: None,
             shown: None,
@@ -317,6 +327,62 @@ impl Core {
         if before.is_none_or(|(before, _)| before != folder) {
             self.ui.say(text);
         }
+    }
+
+    /// Has the list be all that was picked, now that more of it is there, and
+    /// no longer the folder. The picture shown stays on.
+    #[cfg(any(windows, test))]
+    fn join(&mut self, more: Vec<PathBuf>) {
+        let before = self.picked.len();
+        for file in more {
+            // The same one twice is a double-click too many.
+            if !self.picked.contains(&file) {
+                self.picked.push(file);
+            }
+        }
+        if self.picked.len() == before {
+            return;
+        }
+        let current = self.files.get(self.index);
+        let mut files = self.picked.clone();
+        folder::sort(&mut files);
+        let index = files.iter().position(|file| Some(file) == current);
+        let page = self.asked.as_ref().filter(|_| index.is_some());
+        let page = page.map_or(0, |key| key.page);
+        (self.files, self.whole) = (files, false);
+        self.index = index.unwrap_or(0);
+        self.go_to(self.index, page);
+    }
+
+    /// Has the list be the whole folder, with the picture shown staying on. Gives
+    /// the one to list it for once more, where one has gone on since, thrown one
+    /// away or asked for another order.
+    fn listed(
+        &mut self,
+        path: PathBuf,
+        order: Order,
+        files: io::Result<Vec<PathBuf>>,
+    ) -> Option<PathBuf> {
+        let current = self.files.get(self.index).filter(|_| self.whole)?;
+        if *current != path || order != self.settings.order {
+            return Some(current.clone());
+        }
+        let files = match files {
+            Ok(files) => files,
+            Err(why) => {
+                self.shut(&path, &why);
+                return None;
+            }
+        };
+        self.closed = None;
+        if let Some(index) = files.iter().position(|p| same(p, &path)) {
+            let page = self.asked.as_ref().map_or(0, |key| key.page);
+            self.files = files;
+            self.files[index] = path;
+            self.index = index;
+            self.go_to(index, page);
+        }
+        None
     }
 
     /// Goes on through the list, and from its end to its start.
@@ -669,6 +735,9 @@ pub struct App {
     touches: Touches,
     /// Files let go of over the window, which come one at a time.
     dropped: Vec<PathBuf>,
+    /// Those of others that were started together with this one.
+    #[cfg(windows)]
+    brought: Arc<Brought>,
     /// The screen the window is on.
     screen: Option<MonitorHandle>,
     wake_at: Option<Instant>,
@@ -718,6 +787,8 @@ impl App {
             turned: Turned::default(),
             touches: Touches::default(),
             dropped: Vec::new(),
+            #[cfg(windows)]
+            brought: Arc::default(),
             screen: None,
             wake_at: None,
             placed: None,
@@ -745,8 +816,7 @@ impl App {
         }
         let whole = paths.len() == 1;
         if whole && !paths[0].is_dir() {
-            let path = std::path::absolute(&paths[0]).unwrap_or_else(|_| paths[0].clone());
-            let path = folder::as_stored(&path);
+            let path = folder::as_stored(&paths[0]);
             self.found(Found {
                 files: vec![path.clone()],
                 whole,
@@ -783,6 +853,21 @@ impl App {
             Ok(found) => self.found(found),
             Err(_) => self.core.looking = true,
         }
+    }
+
+    /// Takes the files of others that Explorer starts together with this one,
+    /// for as long as they keep coming.
+    #[cfg(windows)]
+    pub fn listen(&mut self, pipe: Pipe) {
+        self.core.picked = self.core.files.clone();
+        let (take, proxy) = (self.brought.taker(), self.proxy.clone());
+        std::thread::spawn(move || {
+            pipe.listen(|file| {
+                let taken = take(file);
+                let _ = proxy.send_event(Event::Brought);
+                taken
+            });
+        });
     }
 
     fn found(&mut self, found: Found) {
@@ -1812,6 +1897,12 @@ impl ApplicationHandler<Event> for App {
                 self.redraw();
             }
             #[cfg(windows)]
+            Event::Brought => {
+                self.core.join(self.brought.take());
+                self.title();
+                self.redraw();
+            }
+            #[cfg(windows)]
             Event::Taken(finger) => {
                 let Some(shown) = &self.shown else { return };
                 let (window, at) = (shown.window.id(), self.core.pointer);
@@ -1827,34 +1918,10 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Listed(path, order, files) => {
                 self.listing = false;
-                let core = &mut self.core;
-                let current = core.files.get(core.index).cloned();
-                if current.as_ref() != Some(&path) || order != core.settings.order {
-                    // One has gone on since, thrown one away or asked for
-                    // another order: once more.
-                    if core.whole
-                        && let Some(current) = current
-                    {
-                        self.list(current);
-                    }
-                    return;
+                if let Some(current) = self.core.listed(path, order, files) {
+                    self.list(current);
                 }
-                let files = match files {
-                    Ok(files) => files,
-                    Err(why) => {
-                        core.shut(&path, &why);
-                        return self.redraw();
-                    }
-                };
-                core.closed = None;
-                if let Some(index) = files.iter().position(|p| same(p, &path)) {
-                    let page = core.asked.as_ref().map_or(0, |key| key.page);
-                    core.files = files;
-                    core.files[index] = path;
-                    core.index = index;
-                    core.go_to(index, page);
-                    self.redraw();
-                }
+                self.redraw();
             }
             #[cfg(target_os = "macos")]
             Event::Windowed => self.put_back(),
@@ -2023,6 +2090,14 @@ impl ApplicationHandler<Event> for App {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        // Brought just as this one was leaving, they get a window of their own.
+        #[cfg(windows)]
+        if let late @ [_, ..] = &self.brought.close()[..]
+            && self.trouble.is_none()
+            && let Ok(app) = std::env::current_exe()
+        {
+            let _ = std::process::Command::new(app).args(late).spawn();
+        }
         let settings = &mut self.core.settings;
         if let Some(placed) = self.placed {
             settings.window = Some(placed);
@@ -2187,6 +2262,59 @@ mod tests {
         // On its own, as in a folder of new files, it is as good as any other.
         core.files.remove(0);
         assert_eq!(jobs(&core), ["1.jpg", "2.cr2"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn what_is_picked_together_is_one_list_without_the_folder() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut core = Core::new(Settings::default(), || {});
+        core.picked = paths(&["p/9.jpg"]);
+        core.files = paths(&["p/1.jpg", "p/9.jpg", "p/10.jpg", "p/x.jpg"]);
+        (core.index, core.whole) = (1, true);
+        // Double-clicked twice, it is still one picture and its folder.
+        core.join(paths(&["p/9.jpg"]));
+        assert_eq!((core.files.len(), core.index, core.whole), (4, 1, true));
+        core.join(paths(&["p/10.jpg", "q/1.jpg", "p/9.jpg"]));
+        assert_eq!(core.files, paths(&["q/1.jpg", "p/9.jpg", "p/10.jpg"]));
+        assert_eq!((core.index, core.whole), (1, false));
+        core.go(1);
+        core.join(paths(&["p/2.jpg"]));
+        assert_eq!(core.files.len(), 4);
+        assert_eq!(core.files[core.index], PathBuf::from("p/10.jpg"));
+        // One has gone on to a neighbour before the others came.
+        core.picked = paths(&["p/9.jpg"]);
+        core.files = paths(&["p/9.jpg", "p/x.jpg"]);
+        core.index = 1;
+        core.join(paths(&["p/10.jpg"]));
+        assert_eq!(core.files, paths(&["p/9.jpg", "p/10.jpg"]));
+        assert_eq!(core.index, 0);
+    }
+
+    #[test]
+    fn a_folder_that_was_listed_too_early_is_listed_once_more() {
+        let paths = |names: [&str; 3]| names.map(PathBuf::from).to_vec();
+        let (one, two) = (PathBuf::from("1.jpg"), PathBuf::from("2.jpg"));
+        let mut core = Core::new(Settings::default(), || {});
+        (core.files, core.whole) = (vec![two.clone()], true);
+        let up = paths(["1.jpg", "2.jpg", "3.jpg"]);
+        let listed = core.listed(two.clone(), Order::Name, Ok(up.clone()));
+        assert_eq!((listed, &core.files, core.index), (None, &up, 1));
+
+        // Asked for another order before the folder is there.
+        core.settings.order = Order::Newest;
+        let listed = core.listed(two.clone(), Order::Name, Ok(up.clone()));
+        assert_eq!((listed, &core.files), (Some(two.clone()), &up));
+        let down = paths(["3.jpg", "2.jpg", "1.jpg"]);
+        let listed = core.listed(two.clone(), Order::Newest, Ok(down.clone()));
+        assert_eq!((listed, &core.files, core.index), (None, &down, 1));
+
+        core.go(1);
+        let listed = core.listed(two.clone(), Order::Newest, Ok(up.clone()));
+        assert_eq!((listed, &core.files), (Some(one), &down));
+        // What was picked by hand stays as it is.
+        core.whole = false;
+        let listed = core.listed(two, Order::Newest, Ok(up));
+        assert_eq!((listed, &core.files), (None, &down));
     }
 
     #[test]

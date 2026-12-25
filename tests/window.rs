@@ -158,6 +158,12 @@ fn press(window: HWND, key: usize, place: isize) {
     unsafe { PostMessageW(Some(window), WM_KEYDOWN, WPARAM(key), place) }.unwrap();
 }
 
+/// The one an installer put there, if told where, or else the one just built.
+fn lightcheck() -> Command {
+    let program = std::env::var_os("LIGHTCHECK_EXE");
+    Command::new(program.unwrap_or(env!("CARGO_BIN_EXE_lightcheck").into()))
+}
+
 /// Gone with the test, however that ends.
 struct App(Child);
 
@@ -184,9 +190,7 @@ fn a_picture_gets_to_the_screen() {
     picture.extend(pixels);
     fs::write(folder.join("four.ppm"), picture).unwrap();
 
-    // The one an installer put there, if told where, or else the one just built.
-    let program = std::env::var_os("LIGHTCHECK_EXE");
-    let start = Command::new(program.unwrap_or(env!("CARGO_BIN_EXE_lightcheck").into()))
+    let start = lightcheck()
         .arg(folder.join("four.ppm"))
         // Where it keeps its settings, as nobody's own are to matter.
         .env("APPDATA", &folder)
@@ -301,4 +305,83 @@ fn a_crash_says_where_its_log_is() {
     assert!(log.contains("asked for by a key"), "{log}");
     assert!(log.contains("Graphics: "), "{log}");
     assert!(!log.contains("secret"), "{log}");
+}
+
+/// Explorer starts lightcheck once for each picture that is picked.
+#[test]
+fn pictures_opened_at_once_share_a_window() {
+    let _screen = SCREEN.lock();
+    if nobody_sees() {
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("lightcheck-many-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let picked: Vec<String> = (1..=5).map(|i| format!("{i}.ppm")).collect();
+    for name in picked.iter().map(String::as_str).chain(["3b.ppm"]) {
+        fs::write(folder.join(name), "P6\n1 1\n255\nabc").unwrap();
+    }
+    let start = |name: &String| {
+        let start = lightcheck()
+            .arg(folder.join(name))
+            .env("APPDATA", &folder)
+            .spawn();
+        App(start.unwrap())
+    };
+    // From the middle on, as one of the others may well be the first there.
+    // Only those started within a second of each other belong together, which
+    // may take a busy computer more than one try.
+    let (before, after) = picked.split_at(3);
+    let at_once = || {
+        let mut times = vec![Instant::now()];
+        let all: Vec<App> = after
+            .iter()
+            .chain(before)
+            .map(|name| {
+                let app = start(name);
+                times.push(Instant::now());
+                app
+            })
+            .collect();
+        let quick = |three: &[Instant]| three[2] - three[0] < Duration::from_secs(1);
+        times.windows(3).all(quick).then_some(all)
+    };
+    let mut all = wait(120, at_once).expect("a computer that starts them fast enough");
+    let ended = wait(120, || {
+        let ends = all.iter_mut().filter_map(|app| app.0.try_wait().unwrap());
+        let ends: Vec<_> = ends.collect();
+        (ends.len() == picked.len() - 1).then_some(ends)
+    });
+    let ended = ended.expect("all but one end");
+    assert!(ended.iter().all(|end| end.success()), "{ended:?}");
+
+    let shows = |name: &String| find(&format!("{name} - lightcheck"));
+    let window = wait(60, || picked.iter().find_map(shows)).expect("a window");
+    // Home, and then on through what was picked, and nothing else.
+    press(window, 0x24, 0x147);
+    for name in picked.iter().chain(&picked[..1]) {
+        assert!(wait(10, || shows(name)).is_some(), "{name} isn't next");
+        press(window, 0x27, 0x14d);
+    }
+
+    // A wheel tilted by a step goes on by one, and so does all of a swipe on a
+    // touchpad, which is a wheel turned by parts of a step.
+    let tilt = |parts: usize| {
+        // SAFETY: a message with no more than a number in it.
+        unsafe { PostMessageW(Some(window), WM_MOUSEHWHEEL, WPARAM(parts << 16), LPARAM(0)) }
+            .unwrap();
+    };
+    tilt(120);
+    assert!(wait(10, || shows(&picked[2])).is_some(), "tilted");
+    sleep(Duration::from_millis(500));
+    (0..9).for_each(|_| tilt(40));
+    assert!(wait(10, || shows(&picked[3])).is_some(), "swiped");
+    sleep(Duration::from_millis(500));
+
+    // One opened later has a window of its own.
+    sleep(Duration::from_secs(1));
+    let later = start(&picked[0]);
+    assert!(wait(60, || shows(&picked[0])).is_some());
+    assert!(shows(&picked[3]).is_some(), "swiped further");
+    drop((all, later));
+    let _ = fs::remove_dir_all(&folder);
 }

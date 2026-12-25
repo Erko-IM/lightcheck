@@ -23,16 +23,17 @@ pub fn around(path: &Path, order: Order) -> io::Result<Vec<PathBuf>> {
     listed(folder, Some(path), order)
 }
 
-/// A path with the name its file has on the disk. Finder gives the two parts of
-/// an "õ" one by one, whichever way it is stored.
+/// The whole path, with the name its file has on the disk. Finder gives the two
+/// parts of an "õ" one by one, whichever way it is stored.
 pub fn as_stored(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
     if path.is_symlink() {
-        return path.into();
+        return path;
     }
     let stored = path.canonicalize().ok();
     match stored.as_deref().and_then(Path::file_name) {
         Some(name) => path.with_file_name(name),
-        None => path.into(),
+        None => path,
     }
 }
 
@@ -66,9 +67,7 @@ fn listed(folder: &Path, also: Option<&Path>, order: Order) -> io::Result<Vec<Pa
         let written = fs::metadata(also).and_then(|about| about.modified());
         all.push((also.into(), written.ok()));
     }
-    all.sort_by_cached_key(|(p, _)| {
-        Name::new(&p.file_name().unwrap_or_default().to_string_lossy())
-    });
+    all.sort_by_cached_key(|(p, _)| name(p));
     // Those of one time stay in the order of their names.
     match order {
         Order::Name => {}
@@ -120,6 +119,16 @@ pub fn closed(folder: &Path, why: &io::Error) -> String {
     } else {
         format!("The pictures in {name} can't be listed: {why}")
     }
+}
+
+fn name(path: &Path) -> Name {
+    Name::new(&path.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// By name, whatever the order in a folder is.
+#[cfg(any(windows, test))]
+pub fn sort(all: &mut [PathBuf]) {
+    all.sort_by_cached_key(|p| name(p));
 }
 
 /// A name in the parts it is compared by, so that IMG_10 comes after IMG_9.

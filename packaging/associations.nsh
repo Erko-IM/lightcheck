@@ -169,8 +169,12 @@ Section "-OpenWith"
   ; Windows then names each by its ending, as in "TIF File".
   DeleteRegKey SHCTX "${CLASSES}\${PICTURE}"
   WriteRegStr SHCTX "${CLASSES}\${PICTURE}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
+  ; Up to a hundred at once rather than 15. Explorer starts lightcheck for each,
+  ; and src/together.rs has them share a window.
+  WriteRegStr SHCTX "${CLASSES}\${PICTURE}\shell\open" "MultiSelectModel" "Player"
   WriteRegStr SHCTX "${CLASSES}\${PICTURE}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   WriteRegStr SHCTX "${CLASSES}\Applications\${MAINBINARYNAME}.exe" "FriendlyAppName" "${PRODUCTNAME}"
+  WriteRegStr SHCTX "${CLASSES}\Applications\${MAINBINARYNAME}.exe\shell\open" "MultiSelectModel" "Player"
   WriteRegStr SHCTX "${CLASSES}\Applications\${MAINBINARYNAME}.exe\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   WriteRegStr SHCTX "${OWN}\Capabilities" "ApplicationName" "${PRODUCTNAME}"
   WriteRegStr SHCTX "${OWN}\Capabilities" "ApplicationDescription" "Fast photo viewer and converter with true colours"

@@ -33,6 +33,8 @@ mod settings;
 mod shot;
 mod table;
 mod tags;
+#[cfg(windows)]
+mod together;
 mod touch;
 mod ui;
 mod view;
@@ -123,6 +125,15 @@ fn window(files: Vec<PathBuf>) -> ExitCode {
 }
 
 fn run(files: Vec<PathBuf>) -> Result<(), String> {
+    #[cfg(windows)]
+    let first = match &files[..] {
+        [file] if !file.is_dir() => match together::start(file) {
+            together::Start::First(pipe) => Some(pipe),
+            together::Start::Shown => return Ok(()),
+            together::Start::Alone => None,
+        },
+        _ => None,
+    };
     let events = EventLoop::<Event>::with_user_event()
         .build()
         .map_err(|e| format!("It can't open a window: {e}"))?;
@@ -141,6 +152,10 @@ fn run(files: Vec<PathBuf>) -> Result<(), String> {
     // Reading starts now, so that the picture and the window are ready about
     // the same time.
     app.open(files);
+    #[cfg(windows)]
+    if let Some(pipe) = first {
+        app.listen(pipe);
+    }
     events.run_app(&mut app).map_err(|e| e.to_string())?;
     app.trouble().map_or(Ok(()), |why| Err(why.into()))
 }
