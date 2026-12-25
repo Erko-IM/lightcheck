@@ -141,6 +141,7 @@ fn inside(bytes: &[u8], ask: &Ask, early: bool) -> Result<Picture, Error> {
         })
         .unwrap_or_default();
     let exif = exif.map(|exif| exif.strip_prefix(b"Exif\0\0").unwrap_or(exif).to_vec());
+    let ask = &ask.told(exif.as_deref());
     let (facts, turn) = exif.as_deref().map(exif::read).unwrap_or_default();
     let about = About {
         format: if coding.is_some_and(|c| c.block_style.ht()) {

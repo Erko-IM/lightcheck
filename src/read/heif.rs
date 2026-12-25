@@ -96,6 +96,7 @@ fn picture(
     ask: &Ask,
 ) -> Result<Picture, Error> {
     let exif = file.exif(id).ok().flatten();
+    let ask = &ask.told(exif.as_deref());
     let about = About {
         format: format(file, id),
         bits: still.bits,

@@ -2,6 +2,7 @@
 //! picture's own tags: the facts to show about a photo, and the few changes
 //! made to it on the way into another file.
 
+use crate::color::Named;
 use crate::picture::Turn;
 use crate::tags::{Directory, Entry, Tags};
 
@@ -89,21 +90,18 @@ pub fn read(exif: &[u8]) -> (Facts, Turn) {
     (facts, turn)
 }
 
-/// Whether a photo that has no profile is in Adobe RGB. Cameras say so by the
-/// name of a rule for their files, and some by a number of their own.
-pub fn is_adobe_rgb(exif: &[u8]) -> bool {
-    let inner = || {
-        let (tags, first) = Tags::new(exif)?;
-        tags.directory(first).inner(EXIF)
-    };
-    inner().is_some_and(|inner| {
-        let rule = || inner.inner(INTEROP).and_then(|rule| rule.text(1));
-        match inner.whole(0xa001) {
-            Some(1) => false,
-            Some(2) => true,
-            _ => rule().is_some_and(|name| name == "R03"),
-        }
-    })
+/// The space a photo that has no profile says it is in. The standard has a
+/// number for sRGB only. Cameras tell of Adobe RGB by the name of a rule for
+/// their files, and some by a number of their own.
+pub fn space(exif: &[u8]) -> Option<Named> {
+    let (tags, first) = Tags::new(exif)?;
+    let inner = tags.directory(first).inner(EXIF)?;
+    let rule = || inner.inner(INTEROP).and_then(|rule| rule.text(1));
+    match inner.whole(0xa001) {
+        Some(1) => Some(Named::Srgb),
+        Some(2) => Some(Named::AdobeRgb),
+        _ => rule().filter(|name| name == "R03").map(|_| Named::AdobeRgb),
+    }
 }
 
 fn exposure(seconds: f64) -> String {
@@ -465,21 +463,22 @@ mod tests {
     }
 
     #[test]
-    fn adobe_rgb_is_told_by_the_name_of_its_rule() {
-        let exif = |space: u16, rule: &[u8; 4]| {
+    fn a_space_is_told_by_its_number_or_the_name_of_its_rule() {
+        let exif = |number: u16, rule: &[u8; 4]| {
             let plain = |kind, bytes: &[u8]| Value::Plain {
                 kind,
                 count: bytes.len() / if kind == 3 { 2 } else { 1 },
                 bytes: bytes.to_vec(),
             };
             let rule = Value::Block(Block(vec![(1, plain(2, rule))]));
-            let inner = vec![(0xa001, plain(3, &space.to_le_bytes())), (INTEROP, rule)];
+            let inner = vec![(0xa001, plain(3, &number.to_le_bytes())), (INTEROP, rule)];
             Block(vec![(EXIF, Value::Block(Block(inner)))]).file()
         };
-        assert!(is_adobe_rgb(&exif(0xffff, b"R03\0")));
-        assert!(!is_adobe_rgb(&exif(0xffff, b"R98\0")));
-        assert!(!is_adobe_rgb(&exif(1, b"R03\0")));
-        assert!(!is_adobe_rgb(&sample()));
+        assert_eq!(space(&exif(0xffff, b"R03\0")), Some(Named::AdobeRgb));
+        assert_eq!(space(&exif(2, b"R98\0")), Some(Named::AdobeRgb));
+        assert_eq!(space(&exif(1, b"R03\0")), Some(Named::Srgb));
+        assert_eq!(space(&exif(0xffff, b"R98\0")), None);
+        assert_eq!(space(&sample()), None);
     }
 
     #[test]
@@ -487,7 +486,7 @@ mod tests {
         let full = sample();
         for cut in 0..full.len() {
             read(&full[..cut]);
-            is_adobe_rgb(&full[..cut]);
+            space(&full[..cut]);
             for_upright(&full[..cut], false, [30, 20]);
         }
         for i in 0..full.len() {

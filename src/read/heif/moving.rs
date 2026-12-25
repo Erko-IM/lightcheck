@@ -102,6 +102,7 @@ fn frames(bytes: &[u8], file: Option<&HeifFile>, most: usize, ask: &Ask) -> Resu
         hevc.or_else(|| av1_space(main.av1_config.as_ref()?, &[]))
     });
     let mut exif = id.and_then(|(file, id)| file.exif(id).ok()?);
+    let ask = &ask.told(exif.as_deref());
     let mut xmp = id.and_then(|(file, id)| file.xmp(id).ok()?);
     let name = match (id, &main.coding.0) {
         (Some((file, id)), _) => format(file, id),

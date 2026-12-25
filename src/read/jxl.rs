@@ -45,7 +45,8 @@ fn pictures(mut file: File, bytes: &[u8], most: usize) -> Result<Picture, Error>
     let mut picture: Option<Picture> = None;
     let mut weight = 0;
     let mut frames = 0;
-    let shape = Shape::new(&file.info, &file.profile, file.ask)?;
+    let ask = file.ask.told(exif.as_deref());
+    let shape = Shape::new(&file.info, &file.profile, &ask)?;
     file.decoder
         .set_pixel_format(shape.format(&file.info))
         .map_err(broken)?;

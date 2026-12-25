@@ -40,6 +40,7 @@ pub fn knows(bytes: &[u8], _: &str) -> bool {
 
 pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let (tags, first) = Tags::new(&bytes).ok_or(Error::Unknown)?;
+    let ask = &ask.told(Some(&bytes));
     let directory = tags.directory(first);
     let stream = |start, size| {
         let rest = bytes.get(directory.whole(start)? as usize..)?;

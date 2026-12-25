@@ -14,7 +14,7 @@ mod scans;
 
 use super::convert::{self, Way};
 use super::{Ask, Error, broken, room};
-use crate::color::{self, Named, Source, Table};
+use crate::color::{self, Source, Table};
 use crate::exif;
 use crate::picture::{About, Alpha, Coded, Full, Picture, Sample};
 use header::{Color, Header, Kind, Scan};
@@ -61,12 +61,8 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
         short: !whole,
         ..Default::default()
     };
-    let source = said::profile(&header)
-        .and_then(|icc| Source::from_icc(&icc))
-        .or_else(|| {
-            let adobe = inks == 3 && header.exif.is_some_and(exif::is_adobe_rgb);
-            adobe.then(|| Source::named(Named::AdobeRgb))
-        });
+    let ask = &ask.told(header.exif);
+    let source = said::profile(&header).and_then(|icc| Source::from_icc(&icc));
     let sample = if bits > 8 { Sample::U16 } else { Sample::U8 };
     let coded = Coded::packed(samples, size[0], sample, inks.min(3), Alpha::None);
     let curves = |s: &Source| matches!(s.kind, color::Kind::Curves(_));
@@ -164,6 +160,7 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::Named;
     use crate::picture::Turn;
 
     fn sample(name: &str) -> Vec<u8> {

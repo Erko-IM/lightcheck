@@ -41,6 +41,9 @@ fn pictures(bytes: &[u8], most: usize, ask: &Ask) -> Result<Picture, Error> {
         let found = chunks(bytes).find(|(name, _)| *name == wanted);
         found.map(|(_, data)| data)
     };
+    // Some programs put in front of the Exif what JPEG has there.
+    let exif = chunk(b"EXIF").map(|e| e.strip_prefix(b"Exif\0\0").unwrap_or(e).to_vec());
+    let ask = &ask.told(exif.as_deref());
     let own = chunk(b"ICCP").and_then(|icc| profile(icc, 3));
     let space = Space::new(own, 3, 8, ask.untagged)?;
     let make = |coded: Coded, about: About| {
@@ -50,8 +53,6 @@ fn pictures(bytes: &[u8], most: usize, ask: &Ask) -> Result<Picture, Error> {
         };
         space.picture(size, coded, about, ask)
     };
-    // Some programs put in front of the Exif what JPEG has there.
-    let exif = chunk(b"EXIF").map(|e| e.strip_prefix(b"Exif\0\0").unwrap_or(e).to_vec());
     let (facts, turn) = exif.as_deref().map(exif::read).unwrap_or_default();
     let about = About {
         turn,

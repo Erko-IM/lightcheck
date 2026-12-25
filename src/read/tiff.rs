@@ -46,6 +46,7 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let rows = frame.down() * frame.chunk[1];
     believable([row.div_ceil(16), rows], bytes.len())
         .map_err(|_| broken("its tiles are larger than it can fill"))?;
+    let ask = &ask.told(Some(&bytes));
     let (facts, _) = exif::read(&bytes);
     let source = page.raw(34675).and_then(Source::from_icc);
     let about = About {

@@ -39,6 +39,7 @@ pub fn knows(bytes: &[u8], _: &str) -> bool {
 
 pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let file = File::new(&bytes).ok_or_else(|| broken("it ends early"))?;
+    let ask = &ask.told(file.resource(EXIF));
     match file.merged(&bytes, ask) {
         Err(Error::Stopped) => Err(Error::Stopped),
         Ok(picture) if !(file.unmerged() && blank(&picture)) => Ok(picture),

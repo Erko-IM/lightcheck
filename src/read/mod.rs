@@ -42,6 +42,7 @@ mod xcf;
 mod zipped;
 
 use crate::color::Named;
+use crate::exif;
 use crate::picture::Picture;
 use rayon::prelude::*;
 use std::fmt;
@@ -97,6 +98,15 @@ impl Ask<'_> {
             Err(Error::Stopped)
         } else {
             Ok(())
+        }
+    }
+
+    /// The same for a photo with this Exif, whose word on its colour space goes
+    /// before what is set for pictures that don't say.
+    pub fn told(&self, exif: Option<&[u8]>) -> Ask<'_> {
+        Ask {
+            untagged: exif.and_then(exif::space).unwrap_or(self.untagged),
+            ..*self
         }
     }
 }
@@ -532,7 +542,47 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exif::{Block, Value};
+    use crate::write;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn what_exif_says_of_the_colours_goes_before_what_is_set() {
+        let stop = &AtomicBool::new(false);
+        let told = |number| {
+            let photo = Block(vec![(0xa001, Value::short(number))]);
+            Block(vec![(0x8769, Value::Block(photo))]).file()
+        };
+        for kind in write::KINDS.iter().filter(|kind| kind.details) {
+            let plan = write::Plan::new(kind.id);
+            let space = |exif, untagged| {
+                let mut sheet = write::trial::sheet([16, 16], 3, 8, |i| i * 7);
+                sheet.exif = exif;
+                let mut bytes = (kind.encode)(&sheet, &plan, stop).unwrap();
+                // Without what a HEIC, AVIF or JPEG 2000 says of them itself.
+                while let Some(at) = bytes.windows(4).position(|name| name == b"colr") {
+                    bytes[at..at + 4].copy_from_slice(b"free");
+                }
+                let input = Input {
+                    bytes: Arc::new(bytes),
+                    end: kind.end.into(),
+                };
+                let ask = Ask {
+                    page: 0,
+                    untagged,
+                    stop,
+                };
+                input.read_here(&ask).unwrap().source.name
+            };
+            let name = kind.name;
+            assert_eq!(space(Some(told(1)), Named::AdobeRgb), "sRGB", "{name}");
+            // Some always say themselves what they are in.
+            if space(None, Named::ProPhoto) == "ProPhoto RGB" {
+                assert_eq!(space(Some(told(2)), Named::Srgb), "Adobe RGB", "{name}");
+                assert_eq!(space(Some(told(0xffff)), Named::ProPhoto), "ProPhoto RGB");
+            }
+        }
+    }
 
     /// Finder and Explorer offer lightcheck for the files these lists name,
     /// which are not made from the readers.

@@ -94,7 +94,7 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         }
 
         title(ui, "Pictures");
-        ui.label("Without a profile, take them as");
+        ui.label("Without a colour space, take them as");
         ComboBox::from_id_salt("untagged")
             .selected_text(new.untagged.name())
             .show_ui(ui, |ui| {

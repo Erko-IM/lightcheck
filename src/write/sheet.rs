@@ -119,7 +119,7 @@ impl Sheet {
         // Floating point without a profile is light to everyone, and Exif that
         // tells of Adobe RGB goes along.
         let plain = depth != Depth::Float
-            && !picture.exif.as_deref().is_some_and(exif::is_adobe_rgb)
+            && picture.exif.as_deref().and_then(exif::space) != Some(Named::AdobeRgb)
             && matches!(
                 source.said,
                 Said::Nothing(Named::Srgb) | Said::Cicp([1, 13])
