@@ -218,9 +218,19 @@ fn a_picture_gets_to_the_screen() {
     press_s();
     fills([0; 2], "window-again.png");
 
+    // What another window saves in the meantime stays, as nothing was changed
+    // in this one.
+    let settings = folder.join("lightcheck").join("settings.toml");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, "dither = false\n").unwrap();
     // SAFETY: a message without anything in it.
     unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
     let end = wait(20, || app.0.try_wait().unwrap());
     assert!(end.expect("a closed window ends it").success());
+    let kept = fs::read_to_string(&settings).unwrap();
+    assert!(
+        kept.contains("dither = false") && kept.contains("[window]"),
+        "{kept}"
+    );
     let _ = fs::remove_dir_all(&folder);
 }

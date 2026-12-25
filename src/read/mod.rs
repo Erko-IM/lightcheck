@@ -542,6 +542,7 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::Source;
     use crate::exif::{Block, Value};
     use crate::write;
     use std::collections::BTreeSet;
@@ -558,6 +559,11 @@ mod tests {
             let space = |exif, untagged| {
                 let mut sheet = write::trial::sheet([16, 16], 3, 8, |i| i * 7);
                 sheet.exif = exif;
+                // With a profile a HEIC or AVIF says it only there, and without
+                // one once more within the picture.
+                if ["heic", "avif"].contains(&kind.id) {
+                    sheet.icc = Source::named(Named::AdobeRgb).rgb_icc();
+                }
                 let mut bytes = (kind.encode)(&sheet, &plan, stop).unwrap();
                 // Without what a HEIC, AVIF or JPEG 2000 says of them itself.
                 while let Some(at) = bytes.windows(4).position(|name| name == b"colr") {
