@@ -1463,8 +1463,8 @@ impl App {
     fn button(&mut self, button: MouseButton, pressed: bool, events: &ActiveEventLoop) {
         const TWICE: Duration = Duration::from_millis(400);
         let at = self.core.pointer;
-        match (button, pressed) {
-            (MouseButton::Left, true) => {
+        match asked_by(button, pressed, self.modifiers) {
+            Some(Press::Hold) => {
                 let near = |a: [f64; 2]| (a[0] - at[0]).hypot(a[1] - at[1]) < 6.0;
                 if self
                     .click
@@ -1477,15 +1477,13 @@ impl App {
                     self.dragging = Some(at);
                 }
             }
-            (MouseButton::Left, false) => self.dragging = None,
-            (MouseButton::Right, true) if self.core.pattern.is_none() => {
+            Some(Press::LetGo) => self.dragging = None,
+            Some(Press::Menu) if self.core.pattern.is_none() => {
                 let scale = self.scale();
                 let at = at.map(|v| (v / scale) as f32);
                 self.core.ui.open_menu(at.into());
             }
-            (MouseButton::Back, true) => self.act(Act::Go(-1), events),
-            (MouseButton::Forward, true) => self.act(Act::Go(1), events),
-            (MouseButton::Middle, true) => self.act(Act::FullScreen, events),
+            Some(Press::Does(act)) => self.act(act, events),
             _ => {}
         }
         self.core.ui.dragging = self.dragging.is_some();
@@ -1499,6 +1497,31 @@ fn says(proxy: &EventLoopProxy<Event>) -> impl Fn(String) + Send + 'static {
     move |text| {
         let _ = proxy.send_event(Event::Say(text));
     }
+}
+
+/// What a button of the mouse asks for.
+#[derive(PartialEq, Debug)]
+enum Press {
+    /// To take hold of the picture, or its second click to zoom.
+    Hold,
+    LetGo,
+    Menu,
+    Does(Act),
+}
+
+fn asked_by(button: MouseButton, pressed: bool, modifiers: ModifiersState) -> Option<Press> {
+    // The touchpads and mice of a Mac may have but one button. What it has
+    // hold of it lets go of, whichever keys are down by then.
+    let right = cfg!(target_os = "macos") && modifiers.control_key();
+    Some(match (button, pressed) {
+        (MouseButton::Left, false) => Press::LetGo,
+        (MouseButton::Left, true) if !right => Press::Hold,
+        (MouseButton::Left | MouseButton::Right, true) => Press::Menu,
+        (MouseButton::Back, true) => Press::Does(Act::Go(-1)),
+        (MouseButton::Forward, true) => Press::Does(Act::Go(1)),
+        (MouseButton::Middle, true) => Press::Does(Act::FullScreen),
+        _ => return None,
+    })
 }
 
 /// Whether enough of a window's top would be in sight to take hold of.
@@ -2047,6 +2070,29 @@ mod tests {
         let real = Arc::new(blank([240, 160], 1, None));
         core.put(key, Loaded::Picture(real, 2));
         assert_eq!(core.awaited(frame), None);
+    }
+
+    #[test]
+    fn control_and_a_click_is_a_right_click_on_a_mac() {
+        use MouseButton::{Left, Middle, Right};
+        let control = ModifiersState::CONTROL;
+        let left = if cfg!(target_os = "macos") {
+            Press::Menu
+        } else {
+            Press::Hold
+        };
+        let full = Press::Does(Act::FullScreen);
+        for (button, pressed, modifiers, want) in [
+            (Left, true, control, Some(left)),
+            (Left, true, ModifiersState::SHIFT, Some(Press::Hold)),
+            (Right, true, control, Some(Press::Menu)),
+            (Middle, true, control, Some(full)),
+            // Pressed only while the picture is being dragged.
+            (Left, false, control, Some(Press::LetGo)),
+            (Right, false, control, None),
+        ] {
+            assert_eq!(asked_by(button, pressed, modifiers), want, "{button:?}");
+        }
     }
 
     /// The keys, as they are called in the list of them.

@@ -126,6 +126,9 @@ pub static ALL: &[(&str, &[Way])] = &[
         &[
             hand(&["Drag"], "Move the picture"),
             hand(&["Double-click"], "Whole picture or 100%"),
+            #[cfg(target_os = "macos")]
+            hand(&["Right-click", "Ctrl+click"], "Menu"),
+            #[cfg(not(target_os = "macos"))]
             hand(&["Right-click"], "Menu"),
             hand(&["Middle button"], "Full screen"),
             hand(
