@@ -2032,6 +2032,9 @@ impl ApplicationHandler<Event> for App {
                 return;
             }
         }
+        // Its file may be ready before the window is, and is then in it from the
+        // first frame on.
+        self.core.arrived();
         self.title();
         self.draw(events);
         if let Some(shown) = &self.shown {
