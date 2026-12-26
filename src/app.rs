@@ -21,7 +21,7 @@ use crate::settings::{Order, Placed, Settings, Space, Wheel};
 #[cfg(windows)]
 use crate::together::{Brought, Pipe};
 use crate::touch::{Climb, Does, SWIPE, Tilts, Touches, Turned};
-use crate::ui;
+use crate::ui::{self, Which};
 use crate::view::{Frame, Place, View, Zoom};
 use crate::write::sheet::{Samples, Sheet};
 use crate::write::{self, Depth, Plan};
@@ -105,6 +105,8 @@ pub enum Act {
     OpenPictures(bool),
     Info,
     Convert,
+    /// Has the picture shown be one of those to convert, or not any more.
+    Choose,
     StartConverting,
     StopConverting,
     Copy,
@@ -710,33 +712,30 @@ impl Core {
         }
     }
 
-    /// What there is to convert: the picture shown, or all in the list but
-    /// those made here from others in it.
+    /// What there is to convert: the picture shown, those chosen, or all in the
+    /// list but those made here from others in it.
     pub fn jobs(&self) -> Vec<Job> {
         let job = |path: &PathBuf, page: usize| Job {
             from: path.clone(),
             page,
             quarters: self.quarters.get(path).copied().unwrap_or(0),
         };
-        if self.ui.all {
-            let here: HashSet<&PathBuf> = if self.made.is_empty() {
-                HashSet::new()
-            } else {
-                self.files.iter().collect()
-            };
-            let own =
-                |path: &&PathBuf| !self.made.get(*path).is_some_and(|from| here.contains(from));
-            return self
-                .files
-                .iter()
-                .filter(own)
-                .map(|path| job(path, 0))
-                .collect();
+        let all = |some: &dyn Fn(&PathBuf) -> bool| {
+            let files = self.files.iter().filter(|file| some(file));
+            files.map(|file| job(file, 0)).collect()
+        };
+        match self.ui.which {
+            Which::Shown => {
+                let shown = self.shown.iter().map(|shown| &shown.key);
+                shown.map(|key| job(&key.path, key.page)).collect()
+            }
+            Which::Chosen => all(&|file| self.ui.list.has(file)),
+            Which::All if self.made.is_empty() => all(&|_| true),
+            Which::All => {
+                let here: HashSet<&PathBuf> = self.files.iter().collect();
+                all(&|file| !self.made.get(file).is_some_and(|from| here.contains(from)))
+            }
         }
-        self.shown
-            .iter()
-            .map(|shown| job(&shown.key.path, shown.key.page))
-            .collect()
     }
 
     /// The picture for the clipboard, where everyone takes it for sRGB.
@@ -1172,6 +1171,11 @@ impl App {
                 self.unsaved = true;
             }
             Act::Convert => core.ui.toggle(ui::Side::Convert),
+            Act::Choose => {
+                if let Some(file) = core.files.get(core.index) {
+                    core.ui.list.tick(file);
+                }
+            }
             Act::StartConverting => {
                 core.remember();
                 let settings = &core.settings;
@@ -1180,7 +1184,7 @@ impl App {
                     plan: settings.convert.clone(),
                     folder: settings.convert_to.clone(),
                     untagged: settings.untagged,
-                    spares: core.ui.all,
+                    spares: core.ui.which == Which::All,
                 };
                 let proxy = self.proxy.clone();
                 self.leaving = false;
@@ -1268,7 +1272,7 @@ impl App {
                     return self.act(Act::Pattern, events);
                 }
                 if core.ui.side.is_some() {
-                    core.ui.side = None;
+                    core.ui.close();
                 } else if core.full_screen {
                     self.act(Act::FullScreen, events);
                 } else {
@@ -1693,6 +1697,8 @@ impl App {
         };
         let act = match key {
             Pressed::Named(named) => match named {
+                NamedKey::Space if core.ui.chooses() && repeat => return None,
+                NamedKey::Space if core.ui.chooses() => Act::Choose,
                 NamedKey::ArrowRight
                 | NamedKey::ArrowDown
                 | NamedKey::Space
@@ -2446,7 +2452,7 @@ mod tests {
     #[test]
     fn a_folder_is_converted_without_what_was_made_from_it() {
         let mut core = Core::new(Settings::default(), || {});
-        core.ui.all = true;
+        core.ui.which = Which::All;
         core.files = ["1.cr2", "1.jpg", "2.cr2"].map(PathBuf::from).to_vec();
         core.made.insert("1.jpg".into(), "1.cr2".into());
         let jobs =
@@ -2455,6 +2461,38 @@ mod tests {
         // On its own, as in a folder of new files, it is as good as any other.
         core.files.remove(0);
         assert_eq!(jobs(&core), ["1.jpg", "2.cr2"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn those_chosen_are_converted_in_the_order_of_the_list() {
+        let mut core = Core::new(Settings::default(), || {});
+        core.files = ["1.tif", "2.tif", "3.tif"].map(PathBuf::from).to_vec();
+        core.ui.which = Which::Chosen;
+        // One of another folder doesn't count.
+        for file in ["3.tif", "1.tif", "9.tif"] {
+            core.ui.list.tick(file.as_ref());
+        }
+        // Chosen by hand, one that was made here is as good as any other.
+        core.made.insert("3.tif".into(), "1.tif".into());
+        let jobs: Vec<PathBuf> = core.jobs().into_iter().map(|job| job.from).collect();
+        assert_eq!(jobs, ["1.tif", "3.tif"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn space_chooses_a_picture_while_there_is_a_list_to_choose_from() {
+        let mut core = Core::new(Settings::default(), || {});
+        let space = Pressed::Named(NamedKey::Space);
+        let meant = |core: &Core, repeat| App::meant(core, ModifiersState::empty(), &space, repeat);
+        core.ui.toggle(ui::Side::Convert);
+        assert_eq!(meant(&core, true), Some(Act::Go(1)));
+        core.ui.list.open = true;
+        assert_eq!(meant(&core, false), Some(Act::Choose));
+        assert_eq!(meant(&core, true), None, "it would come and go");
+        core.ui.close();
+        assert_eq!(core.ui.side, Some(ui::Side::Convert), "only the list");
+        assert_eq!(meant(&core, false), Some(Act::Go(1)));
+        core.ui.close();
+        assert_eq!(core.ui.side, None);
     }
 
     #[test]
@@ -2521,7 +2559,7 @@ mod tests {
         let png = encode(&sheet, &Plan::new("png"), &AtomicBool::new(false));
         std::fs::write(&files[0], png.unwrap()).unwrap();
         let mut core = Core::new(Settings::default(), || {});
-        core.ui.all = true;
+        core.ui.which = Which::All;
         for (from, format) in [(&files[0], "bmp"), (&files[1], "png")] {
             core.files = vec![from.clone()];
             let work = Work {

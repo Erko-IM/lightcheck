@@ -15,6 +15,8 @@ use crate::default_app::Standing;
 use crate::files;
 use crate::settings::Space;
 use crate::view::{Frame as Room, Zoom};
+use convert::List;
+pub use convert::Which;
 use egui::epaint::text::{FallbackRequest, FontInsert, FontProvider};
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin,
@@ -50,8 +52,8 @@ pub enum Side {
 pub struct State {
     pub side: Option<Side>,
     pub dragging: bool,
-    /// Converts the whole folder, not only the picture shown.
-    pub all: bool,
+    pub which: Which,
+    pub list: List,
     /// Where the menu is, while there is one, in points.
     pub menu: Option<egui::Pos2>,
     /// The apps to choose from, which are then in the menu instead.
@@ -70,7 +72,8 @@ impl Default for State {
         State {
             side: None,
             dragging: false,
-            all: false,
+            which: Which::default(),
+            list: List::default(),
             menu: None,
             #[cfg(target_os = "macos")]
             apps: None,
@@ -93,7 +96,20 @@ impl State {
             .take_if(|(message, _)| these.contains(&message.as_str()));
     }
 
+    /// The list first, and then what is at the side.
+    pub fn close(&mut self) {
+        if !std::mem::take(&mut self.list.open) {
+            self.side = None;
+        }
+    }
+
+    /// Space ticks the picture shown, and doesn't go on to the next one.
+    pub fn chooses(&self) -> bool {
+        self.side == Some(Side::Convert) && self.list.open
+    }
+
     pub fn toggle(&mut self, side: Side) {
+        self.list.open = false;
         self.side = if self.side == Some(side) {
             None
         } else {
@@ -238,7 +254,7 @@ pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
                 false,
                 &keys::with("Close", &Act::Close),
             ) {
-                core.ui.side = None;
+                core.ui.close();
             }
         });
     }
@@ -910,6 +926,74 @@ mod tests {
     }
 
     #[test]
+    fn images_to_convert_are_chosen_from_a_list() {
+        const SIZE: [u32; 2] = [900, 700];
+        let mut core = Core::new(Settings::default(), || {});
+        let files = ["one.tif", "two.TIF", "three.jpg", "four.tif"];
+        core.files = files.map(PathBuf::from).to_vec();
+        core.index = 1;
+        core.ui.side = Some(Side::Convert);
+        let jobs = |core: &Core| -> Vec<PathBuf> {
+            let jobs = core.jobs().into_iter();
+            jobs.map(|job| job.from).collect()
+        };
+        click(&mut core, SIZE, "JPEG (.jpg)");
+        click(&mut core, SIZE, "Select…");
+        assert!(core.ui.list.open && core.ui.which == Which::Chosen);
+        // One that is clicked is shown as well.
+        for (name, by) in [("three", 1), ("one", -1), ("three", 1)] {
+            assert_eq!(click(&mut core, SIZE, name).1, [Act::Go(by)]);
+        }
+        for _ in 0..2 {
+            assert_eq!(click(&mut core, SIZE, "two").1, []);
+        }
+        assert_eq!(jobs(&core), [PathBuf::from("one.tif")]);
+        // Those of a kind get a tick, all of them, and then none.
+        click(&mut core, SIZE, ".tif (3)");
+        assert_eq!(
+            jobs(&core),
+            ["one.tif", "two.TIF", "four.tif"].map(PathBuf::from)
+        );
+        click(&mut core, SIZE, "Done, 3 selected");
+        assert!(!core.ui.list.open);
+        click(&mut core, SIZE, "Convert 3 images");
+        click(&mut core, SIZE, "3 selected…");
+        click(&mut core, SIZE, ".tif (3)");
+        assert!(jobs(&core).is_empty());
+        click(&mut core, SIZE, "All");
+        assert_eq!(jobs(&core).len(), 4);
+        click(&mut core, SIZE, "None");
+        // Without any, it is the one shown again.
+        click(&mut core, SIZE, "Done");
+        click(&mut core, SIZE, "Select…");
+        core.ui.close();
+        click(&mut core, SIZE, "Convert");
+        assert_eq!(core.ui.which, Which::Shown);
+    }
+
+    #[test]
+    fn the_list_of_images_has_the_one_shown_in_sight() {
+        let mut core = Core::new(Settings::default(), || {});
+        core.files = (0..3000).map(|i| format!("{i}.tif").into()).collect();
+        core.ui.side = Some(Side::Convert);
+        core.ui.list.open = true;
+        for shown in [0, 2999, 1500, 1501, 7] {
+            core.index = shown;
+            let (row, _) = click(&mut core, [900, 700], &shown.to_string());
+            let (done, _) = {
+                core.ui.list.tick(core.files[shown].clone().as_ref());
+                let there = click(&mut core, [900, 700], "Done");
+                core.ui.list.open = true;
+                there
+            };
+            assert!(
+                row.top() > 80.0 && row.bottom() < done.top(),
+                "{shown}: {row}"
+            );
+        }
+    }
+
+    #[test]
     fn the_line_around_a_picture_is_beside_it_and_on_whole_pixels() {
         for (scale, wide) in [(1.0, 2.0), (1.5, 2.0), (2.0, 2.0), (3.0, 3.0)] {
             // A picture's sides end anywhere, and it fills pixels by halves.
@@ -962,11 +1046,25 @@ mod tests {
             left: vec![".jpg".into(), ".png".into()],
             taken: true,
         });
+        let long = "The one with the scratch, scanned again, and once more ".repeat(3);
+        let file = |i| PathBuf::from(format!("{long}{i}.tiff"));
+        core.files = (0..1234).map(file).collect();
+        core.files.push("four.jpg".into());
+        for file in &core.files {
+            core.ui.list.tick(file);
+        }
+        core.ui.which = Which::Chosen;
         let frame = core.frame([900, 700], 1.0);
-        for side in [Side::Settings, Side::Convert, Side::Keys] {
+        for (side, list) in [
+            (Side::Settings, false),
+            (Side::Convert, false),
+            (Side::Convert, true),
+            (Side::Keys, false),
+        ] {
             let context = Context::default();
             style(&context);
             core.ui.side = Some(side);
+            core.ui.list.open = list;
             let pass = |_| {
                 let input = RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),

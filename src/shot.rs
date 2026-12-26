@@ -45,7 +45,8 @@ pub fn command(words: &[OsString]) -> ExitCode {
 }
 
 /// `size` in pixels, `scale` of them to a point. `keys` says what to open:
-/// s, i and e as the keys do, k for the list of them, m for the menu, M for one
+/// s, i and e as the keys do, k for the list of them, c for the images to choose
+/// from to convert, with every other one chosen, m for the menu, M for one
 /// opened near the lower right corner, o for the apps a Mac has for the file, h
 /// to leave the buttons out, 1 to stop at what a file has to show first, w for
 /// the last of the files to be waited for, p for a screen that says it shows
@@ -87,10 +88,16 @@ fn take(
     }
     core.ui.side = match keys {
         k if k.contains('s') => Some(ui::Side::Settings),
-        k if k.contains('e') => Some(ui::Side::Convert),
+        k if k.contains(['e', 'c']) => Some(ui::Side::Convert),
         k if k.contains('k') => Some(ui::Side::Keys),
         _ => None,
     };
+    if keys.contains('c') {
+        (core.ui.which, core.ui.list.open) = (ui::Which::Chosen, !keys.contains('e'));
+        for file in core.files.iter().step_by(2) {
+            core.ui.list.tick(file);
+        }
+    }
     core.display.primaries = keys.contains('p').then(|| Named::DisplayP3.primaries());
     core.display.manageable = keys.contains('a');
     core.ui.standing = keys.contains(['d', 'D']).then(|| Standing {

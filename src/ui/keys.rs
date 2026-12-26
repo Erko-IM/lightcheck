@@ -67,6 +67,7 @@ pub static ALL: &[(&str, &[Way])] = &[
             key(&["O"], "Open other pictures", Act::Open),
             key(&[command!("C")], "Copy the picture", Act::Copy),
             key(&["E"], "Convert to another format", Act::Convert),
+            hand(&["Space"], "Select it, with the list of images open"),
             #[cfg(target_os = "macos")]
             key(&["Cmd+Delete", "Fn+Delete"], files::TO_TRASH, Act::Trash),
             #[cfg(not(target_os = "macos"))]
