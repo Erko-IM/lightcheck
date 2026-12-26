@@ -99,7 +99,9 @@ x11rb = "0.14.0"
 # For OpenGL on Windows wgpu keeps a hidden window, which in version 30 leaves
 # all it is asked unanswered: the app hangs once the keyboard changes its
 # language. This is 30.0.2 with what wgpu 31 does about that
-# (gfx-rs/wgpu#10505), and goes when egui-wgpu takes 31.
+# (gfx-rs/wgpu#10505), for when egui-wgpu takes 31. It also draws to float
+# textures with every desktop OpenGL, as all of them can, where wgpu asks for an
+# extension that not all list. Pictures come up far more slowly without.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }
 

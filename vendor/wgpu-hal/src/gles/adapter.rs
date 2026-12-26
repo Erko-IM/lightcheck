@@ -665,7 +665,10 @@ impl super::Adapter {
             super::PrivateCapabilities::GET_BUFFER_SUB_DATA,
             cfg!(any(webgl, Emscripten)) || full_ver.is_some(),
         );
-        let color_buffer_float = extensions.contains("GL_EXT_color_buffer_float")
+        // Every desktop GL that is new enough can, whether it lists an extension
+        // for it or not (GL 3.3 core, "Required Texture Formats").
+        let color_buffer_float = full_ver.is_some()
+            || extensions.contains("GL_EXT_color_buffer_float")
             || extensions.contains("GL_ARB_color_buffer_float")
             || extensions.contains("EXT_color_buffer_float");
         let color_buffer_half_float = extensions.contains("GL_EXT_color_buffer_half_float")
