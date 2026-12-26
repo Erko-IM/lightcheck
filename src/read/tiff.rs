@@ -512,13 +512,10 @@ impl<'a> Frame<'a> {
                 let n = from.len().min(out.len());
                 out[..n].copy_from_slice(&from[..n]);
             }
-            // The old order, bits lowest first, that files from before 1993 have.
-            5 if from.starts_with(&[0, 1]) => {
-                weezl::decode::Decoder::new(weezl::BitOrder::Lsb, 8)
-                    .decode_bytes(from, out)
-                    .status
-                    .map_err(broken)?;
-            }
+            // The old order, bits lowest first, that files from before 1993
+            // have. Each of theirs begins with 256 in 9 bits, and in the new
+            // order nothing begins with a zero.
+            5 if matches!(from, [0, b, ..] if b & 1 == 1) => there = old_lzw(from, out)?,
             5 => {
                 there = lzw::decode(from, out).ok_or_else(|| broken("its LZW data is wrong"))?;
             }
@@ -883,6 +880,24 @@ fn add<const B: usize>(
     }
 }
 
+/// Says how much there is, as `lzw::decode` does.
+fn old_lzw(mut from: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    let mut decoder = weezl::decode::Decoder::new(weezl::BitOrder::Lsb, 8);
+    let mut there = 0;
+    // It pauses at will, as after a code that starts the table anew.
+    while there < out.len() {
+        let done = decoder.decode_bytes(from, &mut out[there..]);
+        from = &from[done.consumed_in..];
+        there += done.consumed_out;
+        match done.status {
+            Ok(weezl::LzwStatus::Ok) => {}
+            Err(why) if there == 0 => return Err(broken(why)),
+            _ => break,
+        }
+    }
+    Ok(there)
+}
+
 fn fill(from: &mut impl std::io::Read, mut out: &mut [u8]) -> Result<(), Error> {
     while !out.is_empty() {
         match from.read(out).map_err(broken)? {
@@ -1203,6 +1218,24 @@ mod tests {
             all[8 + 2 + 3 * 12 + 8] = 7;
             let picture = trial::picture(all, "tif", 0);
             assert!(trial::numbers(&picture) == want.map(|part| &part[..]).concat());
+        }
+    }
+
+    #[test]
+    fn lzw_in_the_order_of_old_files_is_read() {
+        for first in [0, 1, 200] {
+            // More than a table holds.
+            let greys = (0..200 * 150u32).map(|i| ((i * i) >> 6) as u8 ^ i as u8);
+            let greys: Vec<u8> = [first].into_iter().chain(greys.skip(1)).collect();
+            let packed = weezl::encode::Encoder::new(weezl::BitOrder::Lsb, 8)
+                .encode(&greys)
+                .unwrap();
+            let file = one([200, 150], &packed, vec![(259, long(5))]);
+            let want: Vec<u16> = greys.iter().map(|&v| v.into()).collect();
+            assert!(
+                trial::numbers(&trial::picture(file, "tif", 0)) == want,
+                "{first}"
+            );
         }
     }
 
