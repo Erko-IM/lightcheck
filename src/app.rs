@@ -715,11 +715,12 @@ impl Core {
     /// Keeps in mind what came of a batch, once it is over.
     pub fn remember(&mut self) {
         if let Some(batch) = self.batch.as_ref().filter(|batch| batch.over()) {
-            for (from, to) in batch.done().made {
-                // Whatever others were made of under this name is gone.
-                self.made.retain(|_, source| *source != to);
-                self.made.insert(to, from);
-            }
+            let made = batch.done().made;
+            // Whatever others were made of under these names is gone.
+            let new: HashSet<&PathBuf> = made.iter().map(|(_, to)| to).collect();
+            self.made.retain(|_, source| !new.contains(source));
+            self.made
+                .extend(made.into_iter().map(|(from, to)| (to, from)));
         }
     }
 
