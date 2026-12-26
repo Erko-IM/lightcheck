@@ -19,7 +19,7 @@ use crate::picture::{Full, Level, Light, to_half};
 use flashraw::lens::{LensCorrectionOptions, LensCrop, LensSource};
 use flashraw::{
     ColorSpace, CorruptReason, DecodeOptions, FlashRaw, FrameInfo, Highlights, OutputFormat,
-    RawFormat, RawFrame, RawPixelData, Rect,
+    RawFormat, RawFrame, RawPixelData, Rect, SampleFormat,
 };
 use half::f16;
 use rayon::prelude::*;
@@ -40,8 +40,13 @@ pub fn develop(
     if !info.cfa.is_some_and(|cfa| cfa.is_bayer()) {
         return finished(raw, ask);
     }
-    // A DNG can ask for its counts to be put right before anything else.
-    let output = if raw.opcodes().iter().any(|op| op.list < 3) {
+    // A DNG can ask for its counts to be put right before anything else, have
+    // them finer than whole numbers, and have a black for each row or column.
+    let black = &info.black_level;
+    let asks = raw.opcodes().iter().any(|op| op.list < 3)
+        || info.sample_format == SampleFormat::F32
+        || !(black.row_deltas.is_empty() && black.col_deltas.is_empty());
+    let output = if asks {
         OutputFormat::NormalizedF32
     } else {
         OutputFormat::RawU16
@@ -363,6 +368,72 @@ mod tests {
                 assert!([first, last].iter().all(|part| part.windows(2).all(rises)));
             }
         }
+    }
+
+    #[test]
+    fn a_dng_keeps_what_whole_counts_have_no_room_for() {
+        let [w, h] = SIZE.map(usize::from);
+        // Twice as much every 16 pixels.
+        let uneven = |y: usize| (y % 8) as i32 * 40;
+        let floats = (0..w * h).flat_map(|i| 2f32.powf((i % w) as f32 / 16.0 - 20.0).to_le_bytes());
+        let counts = (0..w * h).flat_map(|i| {
+            let count = 100 * (i % w) as i32 + uneven(i / w);
+            (count as u16).to_le_bytes()
+        });
+        let levels: Vec<u8> = (0..h)
+            .flat_map(|y| [uneven(y), 1])
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let plain = |kind: u16, count: usize, bytes: &[u8]| Value::Plain {
+            kind,
+            count,
+            bytes: bytes.to_vec(),
+        };
+        let long = |value: usize| plain(4, 1, &(value as u32).to_le_bytes());
+        let file = |bits: u16, data: Vec<u8>, own: &dyn Fn() -> (u16, Value)| {
+            let whole = |start: usize| {
+                let mut tags = vec![
+                    (256, Value::short(SIZE[0])),
+                    (257, Value::short(SIZE[1])),
+                    (258, Value::short(bits)),
+                    (259, Value::short(1)),
+                    (262, Value::short(32803)),
+                    (273, long(start)),
+                    (277, Value::short(1)),
+                    (278, Value::short(SIZE[1])),
+                    (279, long(data.len())),
+                    (33421, plain(3, 2, &[2, 0, 2, 0])),
+                    (33422, plain(1, 4, &[0, 1, 1, 2])),
+                    (50706, plain(1, 4, &[1, 4, 0, 0])),
+                    own(),
+                ];
+                tags.sort_by_key(|(tag, _)| *tag);
+                Block(tags).file()
+            };
+            [whole(whole(0).len()), data].concat()
+        };
+        let ask = Ask {
+            page: 0,
+            untagged: Named::Srgb,
+            stop: &AtomicBool::new(false),
+        };
+        let greens = |bytes: Vec<u8>| -> Vec<f32> {
+            let raw = FlashRaw::open(&bytes).unwrap();
+            let ((_, full), _) = develop(&raw, &bytes, &ask).unwrap();
+            let Full::Light(level) = full else { panic!() };
+            level.light.iter().map(|p| p[1].to_f32()).collect()
+        };
+        // Floating point.
+        let light = greens(file(32, floats.collect(), &|| (339, Value::short(3))));
+        // A few times what the last of 14 bits stands for.
+        let dark = &light[h / 2 * w..][128..192];
+        assert!(dark.windows(3).all(|v| v[0] < v[2]), "{dark:?}");
+        // A black for each row.
+        let light = greens(file(16, counts.collect(), &|| {
+            (50716, plain(10, h, &levels))
+        }));
+        let across = |y: usize| light[(h / 2 + y) * w + w / 2];
+        assert!((1..8).all(|y| (across(y) / across(0) - 1.0).abs() < 0.01));
     }
 
     #[test]
