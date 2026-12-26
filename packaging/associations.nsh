@@ -170,6 +170,32 @@
   System::Call "shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)"
 !macroend
 
+; Windows lets nobody write to a program's file until the program is wholly gone,
+; which with large pictures in its memory can take longer than the half second
+; cargo-packager's installer gives it. A silent one has nobody to ask, and would
+; leave the old program there and end as if all had gone well. So that one waits
+; here for the file, half a minute at most, and otherwise ends with an error.
+Section "-Closed"
+  IfSilent 0 done
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 done
+  nsis_tauri_utils::KillProcess "${MAINBINARYNAME}.exe"
+  Pop $0
+  StrCpy $1 0
+  again:
+    ClearErrors
+    FileOpen $0 "$INSTDIR\${MAINBINARYNAME}.exe" a
+    IfErrors 0 free
+    IntOp $1 $1 + 1
+    IntCmp $1 120 held 0 held
+    Sleep 250
+    Goto again
+  held:
+    Abort
+  free:
+    FileClose $0
+  done:
+SectionEnd
+
 Section "-OpenWith"
   DeleteRegKey SHCTX "${CLASSES}\Applications\${MAINBINARYNAME}.exe"
   DeleteRegKey SHCTX "${OWN}\Capabilities"

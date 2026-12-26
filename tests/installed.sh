@@ -44,6 +44,8 @@ there() {
 all=9
 gone() { [ -z "$(there)" ]; }
 closed() { ! kill -0 "$open" 2>/dev/null; }
+free() { { echo old >"$app/lightcheck.exe"; } 2>/dev/null; }
+held() { ! free; }
 
 gone || die "lightcheck is installed here, and this would remove it"
 
@@ -55,6 +57,13 @@ sleep 5
 closed && die "it doesn't stay open"
 "$setup" /S /NS
 soon closed || die "the installer leaves it open"
+
+echo "over a program whose file Windows still holds"
+soon free || die "its file stays held"
+powershell -NoProfile -Command "\$held = [IO.File]::Open('$app/lightcheck.exe', 'Open', 'Read', 'Read'); Start-Sleep 8; \$held.Close()" &
+soon held || die "nothing holds it"
+"$setup" /S /NS
+[ "$(stat -c %s "$app/lightcheck.exe")" -gt 1000000 ] || die "it leaves the old program there"
 [ "$(there | wc -l)" -eq $all ] || die "of $all things there is only: $(there)"
 [ -s "$app/LICENSE.txt" ] && [ -s "$app/licences.txt" ] || die "it comes without its licences"
 # It would stand in Explorer as what every picture is.
