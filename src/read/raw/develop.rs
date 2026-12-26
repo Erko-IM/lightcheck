@@ -24,10 +24,20 @@ use flashraw::{
 use half::f16;
 use rayon::prelude::*;
 
-/// Whether some of the counts weren't there and are 0 instead.
-fn is_short(frame: &RawFrame) -> bool {
+/// Whether some of the counts weren't there and are 0 instead. Where all of
+/// them are, the camera's own picture has more to show than ours.
+fn is_short(frame: &RawFrame) -> Result<bool, Error> {
     let mut all = frame.warnings().iter();
-    all.any(|why| matches!(why.reason, CorruptReason::Truncated(_)))
+    let short = all.any(|why| matches!(why.reason, CorruptReason::Truncated(_)));
+    let empty = match &frame.data {
+        RawPixelData::U16(counts) => short && counts.iter().all(|v| *v == 0),
+        RawPixelData::F32(counts) => short && counts.iter().all(|v| *v <= 0.0),
+        _ => false,
+    };
+    if empty {
+        return Err(broken("none of its picture is there, as it ends early"));
+    }
+    Ok(short)
 }
 
 /// The picture, and whether the file ends before all of it.
@@ -56,7 +66,7 @@ pub fn develop(
         || preview::afar(raw, ask),
     );
     let mut frame = frame.map_err(broken)?;
-    let short = is_short(&frame);
+    let short = is_short(&frame)?;
     ask.go_on()?;
     let stops = match raw.format() {
         RawFormat::Ari => arri::light(bytes, &mut info, &mut frame),
@@ -165,7 +175,7 @@ fn finished(raw: &FlashRaw, ask: &Ask) -> Result<(([usize; 2], Full), bool), Err
     }
     let (frame, theirs) = rayon::join(|| raw.decode(options), || preview::afar(raw, ask));
     let frame = frame.map_err(broken)?;
-    let short = is_short(&frame);
+    let short = is_short(&frame)?;
     ask.go_on()?;
     let RawPixelData::F32(light) = &frame.data else {
         return Err(broken("it came out as something else"));
@@ -346,6 +356,26 @@ mod tests {
         };
         let start = file(0).len();
         [file(start), light].concat()
+    }
+
+    #[test]
+    fn one_that_ends_before_its_picture_gives_none() {
+        let ask = Ask {
+            page: 0,
+            untagged: Named::Srgb,
+            stop: &AtomicBool::new(false),
+        };
+        for (mosaic, colors) in [(true, 1), (false, 3)] {
+            let whole = bent(mosaic);
+            let counts = usize::from(SIZE[0]) * usize::from(SIZE[1]) * colors * 2;
+            let cut = |left: usize| {
+                let bytes = &whole[..whole.len() - counts + left];
+                develop(&FlashRaw::open(bytes).unwrap(), bytes, &ask)
+            };
+            assert!(cut(0).is_err());
+            assert!(cut(counts / 2).unwrap().1);
+            assert!(!cut(counts).unwrap().1);
+        }
     }
 
     #[test]
