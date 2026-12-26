@@ -286,8 +286,9 @@ pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
     if there > 0.0 && !core.files.is_empty() {
         buttons(&context, core, frame, room, there, acts);
     }
-    if wanted && core.settings.fade && !over {
-        context.request_repaint_after(REST.saturating_sub(rested) + Duration::from_millis(10));
+    // With nothing to see they stay, and there is nothing to wait for.
+    if wanted && core.settings.fade && !over && rested < REST {
+        context.request_repaint_after(REST - rested + Duration::from_millis(10));
     }
     if core.ui.dragging {
         context.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -991,6 +992,40 @@ mod tests {
                 "{shown}: {row}"
             );
         }
+    }
+
+    /// With nothing to see, as at the start or where a picture can't be read,
+    /// the buttons stay. Drawing them again and again would keep the processor
+    /// and the graphics card busy for as long as the window is open.
+    #[test]
+    fn a_window_that_nothing_happens_in_comes_to_rest() {
+        let mut core = Core::new(Settings::default(), || {});
+        let rests = |core: &mut Core| {
+            let context = Context::default();
+            style(&context);
+            let frame = core.frame([900, 700], 1.0);
+            core.ui.moved = Instant::now().checked_sub(REST * 2).unwrap();
+            let pass = |_| {
+                let mut output = context.run_ui(RawInput::default(), |ui| {
+                    show(ui, core, frame, &mut Vec::new());
+                });
+                output.textures_delta.clear();
+                // For what fades in to be there.
+                std::thread::sleep(Duration::from_millis(20));
+                let all = output.viewport_output.values();
+                all.map(|view| view.repaint_delay).min().unwrap()
+            };
+            (0..20).map(pass).last().unwrap()
+        };
+        assert_eq!(rests(&mut core), Duration::MAX, "without a file");
+        core.files = vec!["1.jpg".into()];
+        core.go_to(0, 0);
+        core.failed = core.asked.clone().map(|key| (key, "Not a picture".into()));
+        assert_eq!(
+            rests(&mut core),
+            Duration::MAX,
+            "with one that can't be read"
+        );
     }
 
     #[test]
