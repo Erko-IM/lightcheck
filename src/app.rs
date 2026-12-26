@@ -555,6 +555,16 @@ impl Core {
         loaded.is_some_and(|loaded| self.put(key, loaded))
     }
 
+    /// Has the first picture be there before the window is seen, unless it takes
+    /// so long that an empty one is better than none.
+    fn wait_for_first(&mut self) {
+        const MOST: Duration = Duration::from_millis(400);
+        let began = Instant::now();
+        while self.asked.is_some() && !self.arrived() && began.elapsed() < MOST {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn put(&mut self, key: Key, loaded: Loaded) -> bool {
         let on = self.shown.as_ref().filter(|on| on.key == key);
         let next = match loaded {
@@ -832,6 +842,9 @@ pub struct App {
     /// Those of others that were started together with this one.
     #[cfg(windows)]
     brought: Arc<Brought>,
+    /// Since when the window waits, out of sight, for a frame to be seen with.
+    #[cfg(windows)]
+    covered: Option<Instant>,
     /// The screen the window is on.
     screen: Option<MonitorHandle>,
     wake_at: Option<Instant>,
@@ -897,6 +910,8 @@ impl App {
             dropped: Vec::new(),
             #[cfg(windows)]
             brought: Arc::default(),
+            #[cfg(windows)]
+            covered: None,
             screen: None,
             wake_at: None,
             placed: None,
@@ -1504,6 +1519,17 @@ impl App {
         }
     }
 
+    /// Lets the window be seen, once it has a frame in it.
+    #[cfg(windows)]
+    fn uncover(&mut self) {
+        if self.covered.take().is_some()
+            && let Some(shown) = &self.shown
+        {
+            shown.gpu.finish();
+            crate::display::cover(&shown.window, false);
+        }
+    }
+
     /// Notes a frame for `--start`, and closes once all of the picture was seen.
     fn time(&mut self, all: bool, events: &ActiveEventLoop) {
         let Some(shown) = &self.shown else { return };
@@ -1567,8 +1593,8 @@ impl App {
             wanted = wanted.with_inner_size(size).with_position(at);
             self.after = full.then_some((size, at, maximized));
         }
-        // Windows gives one that is both the size of neither.
-        wanted = wanted.with_maximized(maximized && !full);
+        // On Windows, making it so shows it.
+        wanted = wanted.with_maximized(maximized && !full && !cfg!(windows));
         if full && !cfg!(windows) {
             // Where it isn't told, a Mac takes the screen that is being worked
             // on, and others the one that the window is on.
@@ -1605,8 +1631,15 @@ impl App {
             window.set_outer_position(position([placed.x, placed.y]));
         }
         #[cfg(windows)]
-        if full {
-            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        {
+            crate::display::cover(&window, true);
+            window.set_visible(true);
+            // One that is both has the size of neither.
+            if full {
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else if maximized {
+                window.set_maximized(true);
+            }
         }
         #[cfg(windows)]
         if let Some(handle) = crate::display::handle(&window) {
@@ -2057,14 +2090,24 @@ impl ApplicationHandler<Event> for App {
                 return;
             }
         }
-        // Its file may be ready before the window is, and is then in it from the
-        // first frame on.
-        self.core.arrived();
+        if cfg!(target_os = "macos") {
+            self.core.arrived();
+        } else {
+            self.core.wait_for_first();
+        }
         self.title();
         self.draw(events);
+        #[cfg(not(windows))]
         if let Some(shown) = &self.shown {
             // Shown only now that it has something in it.
             shown.window.set_visible(true);
+        }
+        #[cfg(windows)]
+        {
+            // Seen from the next frame on, after all that Windows still has to
+            // say about its size.
+            self.covered = Some(Instant::now());
+            self.redraw();
         }
     }
 
@@ -2168,7 +2211,10 @@ impl ApplicationHandler<Event> for App {
         }
         let Some(shown) = &mut self.shown else { return };
         if event == WindowEvent::RedrawRequested {
-            return self.draw(events);
+            self.draw(events);
+            #[cfg(windows)]
+            self.uncover();
+            return;
         }
         let response = shown.egui.on_window_event(&shown.window, &event);
         if response.repaint {
@@ -2328,6 +2374,17 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        // Whatever becomes of that frame, the window is seen.
+        #[cfg(windows)]
+        if let Some(since) = self.covered {
+            const MOST: Duration = Duration::from_millis(200);
+            if since.elapsed() > MOST {
+                self.uncover();
+            } else {
+                let then = since + MOST;
+                self.wake_at = Some(self.wake_at.map_or(then, |at| at.min(then)));
+            }
+        }
         if !self.dropped.is_empty() {
             let dropped = std::mem::take(&mut self.dropped);
             self.open(dropped);

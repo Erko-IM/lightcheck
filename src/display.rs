@@ -195,7 +195,7 @@ pub use system::{
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
 #[cfg(windows)]
-pub use system::{handle, most_bits};
+pub use system::{cover, handle, most_bits};
 
 #[cfg(windows)]
 mod system {
@@ -203,13 +203,16 @@ mod system {
     use std::sync::Arc;
     use windows::Win32::Devices::Display::*;
     use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+    };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6,
     };
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::ColorSystem::GetICMProfileW;
-    use windows::core::{Interface, PCWSTR, PWSTR};
+    use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
@@ -218,6 +221,28 @@ mod system {
         match window.window_handle().ok()?.as_raw() {
             RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
             _ => None,
+        }
+    }
+
+    /// Has a window that is shown stay out of sight, for as long as there is
+    /// nothing in it to see. Windows takes in what is drawn on such a one, but
+    /// not on one that isn't shown.
+    pub fn cover(window: &Window, covered: bool) {
+        let Some(window) = handle(window) else { return };
+        // How it opens is nothing to see either.
+        let whats = [DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_CLOAK];
+        let value = BOOL::from(covered);
+        let size = size_of::<BOOL>() as u32;
+        // SAFETY: a window, and a value of the size and the kind both take.
+        unsafe {
+            if !covered {
+                // The frame drawn last is in it from the next one of the
+                // screen's on.
+                let _ = DwmFlush();
+            }
+            for what in whats {
+                let _ = DwmSetWindowAttribute(window, what, (&raw const value).cast(), size);
+            }
         }
     }
 

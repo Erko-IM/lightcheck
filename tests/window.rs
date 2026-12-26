@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR};
@@ -33,6 +34,16 @@ fn find(title: &str) -> Option<HWND> {
 
 /// The picture: a quarter each of red, green, blue and white.
 const FOUR: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
+
+/// A file of it, larger than any window, so that it always fills one from top to
+/// bottom.
+fn four() -> Vec<u8> {
+    let side = 2400;
+    let quarter = |i: usize| i % side / (side / 2) + i / side / (side / 2) * 2;
+    let mut picture = format!("P6\n{side} {side}\n255\n").into_bytes();
+    picture.extend((0..side * side).flat_map(|i| FOUR[quarter(i)]));
+    picture
+}
 
 /// What the screen shows of the inside of a window.
 struct Shot {
@@ -138,36 +149,64 @@ impl Shot {
     }
 }
 
-/// How many windows of a program, the ones nobody sees included, leave Windows
-/// without an answer. One is enough for the program to hang when the keyboard
-/// changes its language, and for others to wait on it.
-fn deaf(program: u32) -> usize {
+/// The windows of a program, the ones nobody sees included.
+fn windows_of(program: u32) -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, to: LPARAM) -> BOOL {
-        let (mut of, mut said) = (0, 0);
+        let mut of = 0;
         // SAFETY: `to` is what `EnumWindows` was given below, and the rest is
         // numbers.
         unsafe {
-            let (program, deaf) = &mut *(to.0 as *mut (u32, usize));
+            let (program, all) = &mut *(to.0 as *mut (u32, Vec<HWND>));
             GetWindowThreadProcessId(window, Some(&raw mut of));
             if of == *program {
-                let answer = SendMessageTimeoutW(
-                    window,
-                    WM_NULL,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_NORMAL,
-                    5000,
-                    Some(&raw mut said),
-                );
-                *deaf += usize::from(answer.0 == 0);
+                all.push(window);
             }
         }
         true.into()
     }
-    let mut all = (program, 0);
+    let mut all = (program, Vec::new());
     // SAFETY: `all` is there until the call is over.
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
     all.1
+}
+
+/// How many of them leave Windows without an answer. One is enough for the
+/// program to hang when the keyboard changes its language, and for others to
+/// wait on it.
+fn deaf(program: u32) -> usize {
+    let answers = |window: &HWND| {
+        let mut said = 0;
+        let to = Some(&raw mut said);
+        // SAFETY: numbers, and room for one more.
+        let answer = unsafe {
+            SendMessageTimeoutW(
+                *window,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_NORMAL,
+                5000,
+                to,
+            )
+        };
+        answer.0 != 0
+    };
+    let all = windows_of(program);
+    all.iter().filter(|window| !answers(window)).count()
+}
+
+/// Whether there is anything of a window on the screen. One may be shown and
+/// be kept out of sight all the same.
+fn seen(window: HWND) -> bool {
+    let (mut place, mut cloaked) = (RECT::default(), 0u32);
+    // SAFETY: a window, and as much room as is said.
+    unsafe {
+        let _ = GetWindowRect(window, &raw mut place);
+        let size = size_of::<u32>() as u32;
+        let to = (&raw mut cloaked).cast();
+        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, to, size);
+        IsWindowVisible(window).as_bool() && cloaked == 0 && place.right - place.left > 200
+    }
 }
 
 /// One test at a time has the screen.
@@ -228,13 +267,7 @@ fn gets_to_the_screen(depth: &str, name: &str) {
     let settings_file = folder.join("lightcheck").join("settings.toml");
     fs::create_dir_all(settings_file.parent().unwrap()).unwrap();
     fs::write(&settings_file, format!("depth = \"{depth}\"\n")).unwrap();
-    // Larger than any window, so that it always fills one from top to bottom.
-    let side = 2400;
-    let quarter = |i: usize| i % side / (side / 2) + i / side / (side / 2) * 2;
-    let pixels = (0..side * side).flat_map(|i| FOUR[quarter(i)]);
-    let mut picture = format!("P6\n{side} {side}\n255\n").into_bytes();
-    picture.extend(pixels);
-    fs::write(folder.join("four.ppm"), picture).unwrap();
+    fs::write(folder.join("four.ppm"), four()).unwrap();
 
     let start = lightcheck()
         .arg(folder.join("four.ppm"))
@@ -317,6 +350,58 @@ fn gets_to_the_screen(depth: &str, name: &str) {
         kept.contains("dither = false") && kept.contains("[window]"),
         "{kept}"
     );
+    let _ = fs::remove_dir_all(&folder);
+}
+
+/// Nothing empty comes up before the picture does, and the window doesn't go
+/// again once it is there.
+#[test]
+fn a_window_is_first_seen_with_its_picture_in_it() {
+    let _screen = SCREEN.lock();
+    if nobody_sees() {
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("lightcheck-first-{}", std::process::id()));
+    fs::create_dir_all(folder.join("lightcheck")).unwrap();
+    fs::write(folder.join("four.ppm"), four()).unwrap();
+    let all = ["automatic", "ten"].map(|depth| [(depth, false), (depth, true)]);
+    for (depth, maximized) in all.into_iter().flatten() {
+        let window =
+            format!("[window]\nx = 40\ny = 40\nw = 600\nh = 400\nmaximized = {maximized}\n");
+        let left = format!("depth = \"{depth}\"\n\n{window}");
+        fs::write(folder.join("lightcheck").join("settings.toml"), left).unwrap();
+        let start = lightcheck()
+            .arg(folder.join("four.ppm"))
+            .env("APPDATA", &folder)
+            .spawn();
+        let app = App(start.unwrap());
+        let began = Instant::now();
+        let window = loop {
+            let all = windows_of(app.0.id());
+            if let Some(window) = all.into_iter().find(|&window| seen(window)) {
+                break window;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "no window");
+            sleep(Duration::from_millis(1));
+        };
+        let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: a window and numbers. The screen has what is new on it from
+        // its next frame on.
+        unsafe {
+            SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, still).unwrap();
+            let _ = (DwmFlush(), DwmFlush());
+        }
+        let shot = Shot::of(window);
+        shot.save(&format!("window-first-{depth}-{maximized}.png"));
+        assert_eq!(shot.wrong(), [], "{depth}, maximized: {maximized}");
+        // SAFETY: a window.
+        assert_eq!(unsafe { IsZoomed(window) }.as_bool(), maximized);
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(1) {
+            assert!(seen(window), "gone after {:?}", began.elapsed());
+            sleep(Duration::from_millis(1));
+        }
+    }
     let _ = fs::remove_dir_all(&folder);
 }
 
