@@ -171,8 +171,9 @@ ci.rust: ci.lint ci.test.mac ci.test.linux ci.test.windows
 # version is committed and pushed on its own, as the release tags the commit
 # it's built from. One that isn't out yet, set by hand or left by a release
 # that stopped partway, goes out as it is. Only from a clean branch that's
-# pushed. The notes open with packaging/release-notes.md, ahead of GitHub's
-# list of changes. Needs the GitHub CLI, gh, logged in.
+# pushed and that stays as it is until the packages are done, as they are built
+# from the files here. The notes open with packaging/release-notes.md, ahead of
+# GitHub's list of changes. Needs the GitHub CLI, gh, logged in.
 BUMP ?= minor
 release: rust
 	@$(CARGO_BIN)cargo metadata --format-version 1 >/dev/null
@@ -201,10 +202,14 @@ release: rust
 		&& $(CARGO_BIN)cargo metadata --format-version 1 >/dev/null \
 		&& git commit --quiet -m "v$$next" Cargo.toml Cargo.lock \
 		&& git push --quiet
+	@mkdir -p target && git rev-parse HEAD >target/release-commit
 	$(MAKE) packages
-	@version=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' Cargo.toml | head -n 1); \
+	@commit=$$(cat target/release-commit); \
+	test "$$(git rev-parse HEAD)" = "$$commit" && test -z "$$(git status --porcelain)" \
+		|| { echo "something changed here while the packages were being built, so they may not be what is tagged: run make release again" >&2; exit 1; }; \
+	version=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' Cargo.toml | head -n 1); \
 	gh release create "v$$version" lightcheck.dmg lightcheck-setup.exe lightcheck.deb lightcheck.AppImage \
-		--target "$$(git rev-parse HEAD)" --title "v$$version" --notes-file packaging/release-notes.md --generate-notes
+		--target "$$commit" --title "v$$version" --notes-file packaging/release-notes.md --generate-notes
 endif
 
 ifeq ($(SYSTEM),Windows)
