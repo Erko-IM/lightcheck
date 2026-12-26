@@ -2,7 +2,7 @@
 //! colour is no colour at all, and what comes before any damage is shown.
 
 use super::film::{After, Film, Place};
-use super::{Ask, Error, broken};
+use super::{Ask, Error, broken, convert};
 use crate::color::Source;
 use crate::picture::{About, Picture, Sample};
 use rayon::prelude::*;
@@ -43,7 +43,8 @@ fn pictures(bytes: &[u8], most: usize, ask: &Ask) -> Result<Picture, Error> {
             size[0], size[1]
         )));
     }
-    let source = file.icc.as_deref().and_then(Source::from_icc);
+    let source = file.icc.as_deref();
+    let source = source.and_then(|icc| convert::profile(icc, 3));
     let source = source.unwrap_or_else(|| Source::assumed(ask.untagged));
     let mut film = Film::new(size, source, Sample::U8, 3, ask)?;
     let mut about = About {
@@ -414,6 +415,21 @@ mod tests {
             let want: Vec<u8> = (0..h).map(|y| 10 + y % 4).collect();
             assert_eq!(greens(&open(&file.concat()).unwrap()), [want]);
         }
+    }
+
+    #[test]
+    fn a_profile_for_ink_says_nothing_about_its_colours() {
+        let ink = include_bytes!("../../testdata/tables/ink-16.icc");
+        let mut said = b"!\xff\x0bICCRGBG1012".to_vec();
+        for block in ink.chunks(255) {
+            said.push(block.len() as u8);
+            said.extend(block);
+        }
+        said.push(0);
+        let file = [head([1, 1]), said, frame([0; 4], [0, 0, 1, 1], false, &[2])];
+        let picture = open(&file.concat()).unwrap();
+        assert_eq!(picture.source.name, "sRGB");
+        assert_eq!(greens(&picture), [[12]]);
     }
 
     #[test]

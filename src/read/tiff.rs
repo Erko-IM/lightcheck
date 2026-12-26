@@ -56,7 +56,13 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     }
     let ask = &ask.told(Some(&bytes));
     let (facts, _) = exif::read(&bytes);
-    let source = page.raw(34675).and_then(Source::from_icc);
+    let inks = match frame.photometric {
+        CMYK => 4,
+        RGB | PALETTE | YCBCR | CIE_LAB | ICC_LAB | ITU_LAB => 3,
+        _ => 1,
+    };
+    let source = page.raw(34675);
+    let source = source.and_then(|icc| convert::profile(icc, inks));
     let mut about = About {
         format: "TIFF",
         bits: frame.bits,
@@ -74,11 +80,6 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     if frame.photometric == PALETTE {
         return palette(page, &frame, &samples, source, about, ask);
     }
-    let inks = match frame.photometric {
-        CMYK => 4,
-        RGB | YCBCR | CIE_LAB | ICC_LAB | ITU_LAB => 3,
-        _ => 1,
-    };
     if frame.channels < inks {
         return Err(broken("it has too few channels for its colours"));
     }
@@ -112,15 +113,17 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
         return Ok(Picture::new(size, source, Full::Coded(coded, table), about));
     }
 
+    // A table takes greys as RGB.
+    let colors = if curves { inks } else { inks.max(3) };
     let (way, source) = if lab {
         (Way::Lab, Source::linear(crate::color::Named::ProPhoto))
     } else {
-        Way::new(source, inks, ask.untagged)?
+        Way::new(source, colors, ask.untagged)?
     };
     let numbers = frame.numbers(&samples);
     let full = convert::rows(size, ask, |y, out| {
         let raw = samples.raw(0, y, size[0]);
-        let mut from = Vec::with_capacity(size[0] * inks);
+        let mut from = Vec::with_capacity(size[0] * colors);
         for (out, pixel) in out
             .iter_mut()
             .zip(raw.chunks_exact(frame.channels * frame.bytes))
@@ -140,13 +143,13 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
             if lab {
                 from.extend(frame.lab([value(0), value(1), value(2)]));
             } else {
-                from.extend((0..inks).map(|c| value(c) * by));
+                from.extend((0..colors).map(|c| value(c.min(inks - 1)) * by));
             }
         }
         if frame.photometric == WHITE_IS_ZERO {
             from.iter_mut().for_each(|v| *v = 1.0 - *v);
         }
-        way.run(inks, &from, out)?;
+        way.run(colors, &from, out)?;
         for p in out.iter_mut().filter(|p| p[3] < 1.0) {
             for c in 0..3 {
                 p[c] *= p[3];
@@ -1318,6 +1321,49 @@ mod tests {
             panic!()
         };
         assert_eq!(coded.raw(0, 0, 1024)[510..514], [9, 9, 0, 0]);
+    }
+
+    #[test]
+    fn a_profile_for_other_colours_than_it_has_keeps_no_picture_from_showing() {
+        let table = include_bytes!("../../testdata/tables/lab-16.icc").as_slice();
+        let ink = include_bytes!("../../testdata/tables/ink-16.icc").as_slice();
+        let open = |inks: usize, photometric: u64, icc: &[u8]| {
+            let plain = |kind: u16, count: usize, bytes: &[u8]| Value::Plain {
+                kind,
+                count,
+                bytes: bytes.to_vec(),
+            };
+            let long = |value: usize| plain(4, 1, &(value as u32).to_le_bytes());
+            let file = |start: usize| {
+                let tags = vec![
+                    (256, Value::short(2)),
+                    (257, Value::short(2)),
+                    (258, plain(3, inks, &[8, 0, 8, 0, 8, 0, 8, 0][..inks * 2])),
+                    (259, Value::short(1)),
+                    (262, Value::short(photometric as u16)),
+                    (273, long(start)),
+                    (277, Value::short(inks as u16)),
+                    (278, Value::short(2)),
+                    (279, long(4 * inks)),
+                    (34675, plain(7, icc.len(), icc)),
+                ];
+                Block(tags).file()
+            };
+            let pixels = vec![100; 4 * inks];
+            trial::picture([file(file(0).len()), pixels].concat(), "tif", 0)
+        };
+        assert_eq!(open(3, RGB, ink).source.name, "sRGB");
+        assert_eq!(open(1, 1, ink).source.name, "sRGB");
+        assert_eq!(open(4, CMYK, table).source.name, "CMYK without a profile");
+        // A scanner's table goes for its greys as well.
+        let first = |picture: &Picture| {
+            let mut pixel = [[0f32; 4]];
+            picture.row(0, 0, &mut pixel);
+            pixel
+        };
+        let (gray, colored) = (open(1, 1, table), open(3, RGB, table));
+        assert_eq!(gray.source.name, colored.source.name);
+        assert_eq!(first(&gray), first(&colored));
     }
 
     #[test]

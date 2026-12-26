@@ -138,7 +138,10 @@ impl<'a> File<'a> {
                 b"PLTE" => file.palette = Some(body),
                 b"tRNS" => file.clear = Some(body),
                 b"cICP" => file.cicp = code_points(body),
-                b"iCCP" => file.icc = profile(body).and_then(|icc| Source::from_icc(&icc)),
+                b"iCCP" => {
+                    let icc = profile(body);
+                    file.icc = icc.and_then(|icc| convert::profile(&icc, file.colors()));
+                }
                 b"sRGB" => file.srgb = true,
                 b"gAMA" => file.gamma = number(body, 0).map(|g| 100_000.0 / g as f32),
                 b"cHRM" => file.primaries = primaries(body),
@@ -755,6 +758,11 @@ mod tests {
         assert_eq!(named(&[&icc, &srgb]).name, "Adobe RGB");
         let source = named(&[&icc, &cicp, &srgb]);
         assert!(matches!(source.said, Said::Cicp([9, 16])));
+        // One for ink says nothing about red, green and blue.
+        let ink = include_bytes!("../../testdata/tables/ink-16.icc");
+        let ink = chunk(b"iCCP", &[b"x\0\0", &packed(ink)[..]].concat());
+        assert_eq!(named(&[&ink]).name, "Display P3");
+        assert_eq!(named(&[&ink, &srgb]).name, "sRGB");
     }
 
     #[test]
