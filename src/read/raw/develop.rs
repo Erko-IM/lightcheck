@@ -14,6 +14,7 @@ use super::like::Shade;
 use super::mosaic::{Mosaic, Pixel, areas};
 use super::preview;
 use super::tone::{Look, even};
+use crate::memory;
 use crate::picture::{Full, Level, Light, to_half};
 use flashraw::lens::{LensCorrectionOptions, LensCrop, LensSource};
 use flashraw::{
@@ -253,8 +254,8 @@ fn tiles<S>(
     start: impl Fn() -> S + Sync + Send,
     make: impl Fn(&mut S, [usize; 2], [usize; 2], &mut [Pixel]) + Sync,
 ) -> Result<Full, Error> {
-    let mut light: Vec<Light> = bytemuck::allocation::try_zeroed_vec(size[0] * size[1])
-        .map_err(|()| broken("it doesn't fit in memory"))?;
+    let mut light: Vec<Light> =
+        memory::zeros(size[0] * size[1]).ok_or_else(|| broken("it doesn't fit in memory"))?;
     light
         .par_chunks_mut(size[0] * TILE[1])
         .enumerate()

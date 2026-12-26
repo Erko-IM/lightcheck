@@ -107,10 +107,7 @@ pub fn read(bytes: Vec<u8>, end: &str) -> Result<Result<(Picture, Said), Error>,
 /// it is found.
 #[cfg(feature = "lab")]
 mod memory {
-    #[cfg(target_os = "macos")]
-    use crate::memory::Returned as System;
-    #[cfg(not(target_os = "macos"))]
-    use std::alloc::System;
+    use crate::memory::Kept;
     use std::alloc::{GlobalAlloc, Layout};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -128,23 +125,23 @@ mod memory {
     unsafe impl GlobalAlloc for Counted {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             more(layout.size());
-            unsafe { System.alloc(layout) }
+            unsafe { Kept.alloc(layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             more(layout.size());
-            unsafe { System.alloc_zeroed(layout) }
+            unsafe { Kept.alloc_zeroed(layout) }
         }
 
         unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
             NOW.fetch_sub(layout.size(), Relaxed);
-            unsafe { System.dealloc(at, layout) }
+            unsafe { Kept.dealloc(at, layout) }
         }
 
         unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
             more(size);
             NOW.fetch_sub(layout.size(), Relaxed);
-            unsafe { System.realloc(at, layout, size) }
+            unsafe { Kept.realloc(at, layout, size) }
         }
     }
 

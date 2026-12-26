@@ -1,6 +1,7 @@
 //! Converts pictures away from the window, a few at a time.
 
 use crate::color::Named;
+use crate::memory;
 use crate::report;
 use crate::write::{self, Plan};
 use std::collections::{BTreeMap, HashSet};
@@ -207,7 +208,9 @@ impl Shared {
             }
             (self.wake)();
         }
-        self.running.fetch_sub(1, Ordering::Release);
+        if self.running.fetch_sub(1, Ordering::Release) == 1 {
+            memory::give_back();
+        }
         (self.wake)();
     }
 }

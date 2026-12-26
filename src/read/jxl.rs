@@ -7,6 +7,7 @@ use super::convert::{self, Space};
 use super::{Ask, Error, broken, room};
 use crate::color::{Named, Source};
 use crate::exif;
+use crate::memory;
 use crate::picture::{About, Alpha, Coded, FRAMES, Full, Level, Light, Picture, Sample, Turn};
 use half::f16;
 use jxl::api::{
@@ -230,9 +231,9 @@ impl File<'_> {
 }
 
 /// Room for `count` values a pixel, zero.
-fn values<T: bytemuck::Zeroable>(w: usize, h: usize, count: usize) -> Result<Vec<T>, Error> {
+fn values<T: bytemuck::Zeroable + Send>(w: usize, h: usize, count: usize) -> Result<Vec<T>, Error> {
     let size = w.checked_mul(h).and_then(|n| n.checked_mul(count));
-    size.and_then(|size| bytemuck::allocation::try_zeroed_vec(size).ok())
+    size.and_then(|size| memory::zeros(size))
         .ok_or_else(|| broken(format!("{w} by {h} pixels don't fit in memory")))
 }
 

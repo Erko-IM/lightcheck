@@ -3,6 +3,7 @@
 
 use super::{Ask, Error, MOST, broken};
 use crate::color::{Convert, Curve, Kind, Named, Source, Table, on_screen};
+use crate::memory;
 use crate::picture::{About, Alpha, Coded, Full, Level, Light, Picture, Sample, to_half};
 use rayon::prelude::*;
 
@@ -136,7 +137,7 @@ pub fn dark([width, height]: [usize; 2]) -> Result<Vec<Light>, Error> {
     let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(8));
     bytes
         .filter(|&bytes| bytes > 0 && bytes <= MOST)
-        .and_then(|bytes| bytemuck::allocation::try_zeroed_vec(bytes / 8).ok())
+        .and_then(|bytes| memory::zeros(bytes / 8))
         .ok_or_else(|| broken(format!("{width} by {height} pixels don't fit in memory")))
 }
 

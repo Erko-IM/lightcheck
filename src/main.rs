@@ -25,7 +25,6 @@ mod folder;
 mod gain;
 mod gpu;
 mod loader;
-#[cfg(target_os = "macos")]
 mod memory;
 mod open_with;
 #[cfg(windows)]

@@ -2,6 +2,7 @@
 //! the ones next to it, so that they are there before they are asked for.
 
 use crate::color::Named;
+use crate::memory;
 use crate::picture::Picture;
 use crate::read::{Ask, Error, Input};
 use crate::report;
@@ -16,6 +17,8 @@ use std::time::{Duration, SystemTime};
 /// Reading threads. Large pictures keep every core busy by themselves; more
 /// than one of these is for JPEGs, of which each keeps one.
 const THREADS: usize = 3;
+/// How long after the last picture the memory kept for the next is given back.
+const QUIET: Duration = Duration::from_secs(10);
 /// Memory for pictures not in sight.
 const SPARE: usize = 3 << 30;
 
@@ -66,6 +69,8 @@ struct State {
     stamps: HashMap<Key, Stamp>,
     /// Those whose files may have changed since.
     doubted: Vec<Key>,
+    /// Something was read or let go of since memory was last given back.
+    stirred: bool,
     over: bool,
 }
 
@@ -97,6 +102,7 @@ impl Loader {
             done: HashMap::new(),
             stamps: HashMap::new(),
             doubted: Vec::new(),
+            stirred: false,
             over: false,
         };
         let shared = Arc::new(Shared {
@@ -138,7 +144,7 @@ impl Loader {
             .map(|(_, loaded)| loaded)
             .collect();
         state.stamps.retain(|key, _| keys.contains(key));
-        (state.wanted, state.rushes) = (keys, rushes);
+        (state.wanted, state.rushes, state.stirred) = (keys, rushes, true);
         drop(state);
         self.look_again();
         let_go(gone);
@@ -164,7 +170,7 @@ impl Loader {
     /// Reads everything anew, as the file or how to read it changed.
     pub fn again(&self, untagged: Named) {
         let mut state = self.shared.lock();
-        state.untagged = untagged;
+        (state.untagged, state.stirred) = (untagged, true);
         state
             .running
             .values()
@@ -297,6 +303,8 @@ impl Shared {
                 // nobody says when it is.
                 let wait = if state.stamps.values().any(fresh) {
                     Duration::from_millis(500)
+                } else if state.stirred {
+                    QUIET
                 } else {
                     Duration::MAX
                 };
@@ -309,6 +317,12 @@ impl Shared {
                     let again = state.stamps.iter().filter(|(_, stamp)| fresh(stamp));
                     let again: Vec<Key> = again.map(|(key, _)| key.clone()).collect();
                     state.doubted.extend(again);
+                    if wait == QUIET {
+                        state.stirred = false;
+                        drop(state);
+                        memory::give_back();
+                        state = self.lock();
+                    }
                 }
                 continue;
             };
@@ -358,6 +372,7 @@ impl Shared {
             };
 
             state = self.lock();
+            state.stirred = true;
             if let Some(loaded) = loaded {
                 self.put(&mut state, &key, &stop, loaded);
                 state.stamps.insert(key.clone(), stamp);
@@ -537,11 +552,13 @@ mod tests {
         };
         trial.loader.look_again();
         trial.write("photo.png", &file(&sheet([50, 30]), "png"));
+        trial.loader.shared.lock().stirred = false;
         trial.loader.look_again();
         let Loaded::Picture(_, after) = trial.wait(&key, size([50, 30])) else {
             unreachable!();
         };
         assert_ne!(before, after);
+        assert!(trial.loader.shared.lock().stirred, "it took memory");
 
         // Of one that is gone, the picture stays.
         fs::remove_file(&key.path).unwrap();

@@ -44,11 +44,13 @@ mod zipped;
 
 use crate::color::Named;
 use crate::exif;
+use crate::memory;
 use crate::picture::Picture;
 use rayon::prelude::*;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
@@ -117,17 +119,15 @@ const MOST: usize = 16 << 30;
 
 /// Room for a picture, already zero, `each` things a pixel. The size comes
 /// from the file, so it can be anything.
-pub fn room<T: bytemuck::Zeroable>(
+pub fn room<T: bytemuck::Zeroable + Send>(
     width: usize,
     height: usize,
     each: usize,
 ) -> Result<Vec<T>, Error> {
     let count = width.checked_mul(height).and_then(|n| n.checked_mul(each));
     match count {
-        Some(count) if count > 0 && count <= MOST / size_of::<T>() => {
-            bytemuck::allocation::try_zeroed_vec(count)
-                .map_err(|()| broken(format!("{width} by {height} pixels don't fit in memory")))
-        }
+        Some(count) if count > 0 && count <= MOST / size_of::<T>() => memory::zeros(count)
+            .ok_or_else(|| broken(format!("{width} by {height} pixels don't fit in memory"))),
         _ => Err(broken(format!("it says it is {width} by {height} pixels"))),
     }
 }
@@ -499,9 +499,9 @@ pub fn whole(path: &Path, stop: &AtomicBool) -> io::Result<Vec<u8>> {
     if size <= PIECE * 2 {
         return std::fs::read(path);
     }
-    let mut bytes = bytemuck::allocation::try_zeroed_vec::<u8>(size)
-        .map_err(|()| io::Error::from(io::ErrorKind::OutOfMemory))?;
-    bytes
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size)?;
+    bytes.spare_capacity_mut()[..size]
         .par_chunks_mut(PIECE)
         .enumerate()
         .try_for_each(|(i, piece)| {
@@ -512,9 +512,15 @@ pub fn whole(path: &Path, stop: &AtomicBool) -> io::Result<Vec<u8>> {
                     if stop.load(Ordering::Relaxed) {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
+                    // Just before, so that it is still near the processor.
+                    step.fill(MaybeUninit::new(0));
+                    // SAFETY: that is what it holds now.
+                    let step = unsafe { step.assume_init_mut() };
                     read_at(&file, step, (i * PIECE + j * STEP) as u64)
                 })
         })?;
+    // SAFETY: so far each has been read into.
+    unsafe { bytes.set_len(size) };
     Ok(bytes)
 }
 
