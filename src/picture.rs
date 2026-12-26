@@ -312,7 +312,9 @@ impl Picture {
         let smaller = self.smaller.get().into_iter().flatten();
         let smaller: usize = smaller.map(|l| size_of_val(&l.light[..])).sum();
         let gain = self.gain.as_ref().map_or(0, |gain| gain.bytes);
-        full + smaller + gain + self.next.iter().map(Picture::weight).sum::<usize>()
+        let next: usize = self.next.iter().map(Picture::weight).sum();
+        // Of a frame of a few pixels, most is what is known about it.
+        size_of::<Picture>() + full + smaller + gain + next
     }
 
     /// Full size counts as level 0, and each one after is half the one before.
@@ -678,14 +680,27 @@ mod tests {
             first.next = (0..9).map(|_| gray([1024, 4], |x, _| x as u8)).collect();
             first
         };
-        assert_eq!(film().weight(), 10 * 1024 * 4, "none are made yet");
+        let own = size_of::<Picture>();
+        assert_eq!(film().weight(), 10 * (own + 1024 * 4), "none are made yet");
         // 4096 bytes each, and half as wide and high at 8 a pixel once more.
-        let each = 1024 * 4 + 512 * 2 * 8;
+        let each = own + 1024 * 4 + 512 * 2 * 8;
         let ready = film().ready_within(each * 5 + 1);
         assert_eq!((ready.frames(), ready.cut), (6, true));
         assert_eq!(ready.weight(), each * 6);
         let ready = film().ready();
         assert_eq!((ready.frames(), ready.cut), (10, false));
+    }
+
+    #[test]
+    fn frames_of_a_single_pixel_take_room_as_well() {
+        let mut first = gray([1, 1], |_, _| 0);
+        first.next = (0..999).map(|_| gray([1, 1], |_, _| 0)).collect();
+        let ready = first.ready_within(100 * size_of::<Picture>());
+        assert!(
+            ready.cut && ready.frames() <= 100,
+            "{} frames",
+            ready.frames()
+        );
     }
 
     #[test]
