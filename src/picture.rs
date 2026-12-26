@@ -317,14 +317,13 @@ impl Picture {
 
     /// Full size counts as level 0, and each one after is half the one before.
     pub fn levels(&self) -> usize {
-        1 + self.smaller().len()
+        1 + halves(self.size).count()
     }
 
     pub fn level_size(&self, level: usize) -> [usize; 2] {
-        if level == 0 {
-            self.size
-        } else {
-            self.smaller()[level - 1].size
+        match level.checked_sub(1) {
+            None => self.size,
+            Some(i) => halves(self.size).nth(i).expect("a level there is"),
         }
     }
 
@@ -428,8 +427,21 @@ impl Picture {
         self
     }
 
+    /// Has the smaller copies made, unless they are there. It goes before many
+    /// threads ask for parts of one, as each of those would make them all.
+    pub fn copied(&self) {
+        self.smaller();
+    }
+
     fn smaller(&self) -> &[Level] {
-        self.smaller.get_or_init(|| self.shrunk())
+        if let Some(smaller) = self.smaller.get() {
+            return smaller;
+        }
+        // Nobody is kept waiting for this. A thread that has others do some of
+        // it takes on other work in the meantime, and that may want the copies
+        // too.
+        let made = self.shrunk();
+        self.smaller.get_or_init(|| made)
     }
 
     fn shrunk(&self) -> Vec<Level> {
@@ -635,6 +647,28 @@ mod tests {
             "the odd column keeps its own light"
         );
         assert!((part[513][0].to_f32() - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn many_threads_get_the_smaller_copies_at_once() {
+        for _ in 0..20 {
+            let picture = gray([2048, 512], |x, _| x as u8);
+            let light = |i: usize| {
+                let area = Area {
+                    x: i % 512,
+                    y: i / 512,
+                    w: 1,
+                    h: 1,
+                };
+                match picture.part(2, area) {
+                    Part::Half(part, _) => part[0][0].to_f32(),
+                    Part::Whole(part) => part[0][0],
+                }
+            };
+            let all = (0..64).into_par_iter().map(light);
+            let all: Vec<f32> = all.collect();
+            assert!((0..64).all(|i| all[i] == light(i)));
+        }
     }
 
     #[test]

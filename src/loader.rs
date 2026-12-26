@@ -5,6 +5,7 @@ use crate::color::Named;
 use crate::picture::Picture;
 use crate::read::{Ask, Error, Input};
 use crate::report;
+use crate::unpack;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -257,7 +258,11 @@ impl Shared {
     }
 
     fn numbered(&self, picture: Picture) -> (Arc<Picture>, u64) {
-        let picture = picture.ready();
+        let picture = if unpack::does_without_copies(&picture) {
+            picture
+        } else {
+            picture.ready()
+        };
         let number = self
             .count
             .fetch_add(picture.frames() as u64, Ordering::Relaxed);

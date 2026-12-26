@@ -369,6 +369,15 @@ impl Table {
         self.light.iter().any(|light| light[self.top] > 1.01)
     }
 
+    /// Every value there is as light, for one channel after the other.
+    pub fn light(&self) -> Vec<f32> {
+        self.light
+            .iter()
+            .flat_map(|light| &**light)
+            .copied()
+            .collect()
+    }
+
     /// The three channels' values, of which there have to be `N`.
     pub fn values<const N: usize>(&self) -> [&[f32; N]; 3] {
         let get = |c: usize| {

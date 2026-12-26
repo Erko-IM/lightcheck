@@ -23,7 +23,12 @@ fn open_gpu() -> (wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::new(wanted.with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .expect("a GPU to test on");
-    pollster::block_on(adapter.request_device(&Default::default())).expect("a GPU to test on")
+    // Textures as large as the app's.
+    let wanted = wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        ..Default::default()
+    };
+    pollster::block_on(adapter.request_device(&wanted)).expect("a GPU to test on")
 }
 
 pub fn look(space: Named, levels: Option<u32>) -> Look {
@@ -346,6 +351,101 @@ fn light_past_white_rolls_off_unless_the_screen_goes_there() {
 
 /// How bright the screen gets matters to nothing that ends at white: neither
 /// to the photos most are, nor to what is seen as another screen shows it.
+/// Pictures of every kind the GPU is sent as they are, larger than a tile and
+/// with an odd row and column out at the end, are drawn as those the processor
+/// has made light of.
+#[test]
+fn tiles_made_by_the_gpu_are_those_the_processor_makes() {
+    let size = [1303, 657];
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let (device, queue) = gpu();
+    let kinds = [Sample::U8, Sample::U16, Sample::U16Swapped];
+    let all = kinds.into_iter().flat_map(|sample| {
+        let ways = [(1, 1), (3, 3), (3, 4), (1, 2)];
+        ways.map(|(colors, channels)| (sample, colors, channels))
+    });
+    for (sample, colors, channels) in all {
+        let bits = 8 * sample.bytes() as u32;
+        let row = size[0] * channels * sample.bytes();
+        // Not at the start of its file, nor right after each other.
+        let (start, stride) = (13, row + 7);
+        let bytes = (0..start + stride * size[1]).map(|i| ((i * 40_503) >> 7) as u8);
+        let source = Source::named(Named::AdobeRgb);
+        let table = Table::of_bits(&source, bits);
+        let coded = Coded {
+            bytes: Arc::new(bytes.collect()),
+            start,
+            stride,
+            sample,
+            colors,
+            channels,
+            alpha: Alpha::None,
+        };
+        assert!(coded.holds(size));
+        let about = About {
+            bits,
+            ..About::default()
+        };
+        let picture = Picture::new(size, source, Full::Coded(coded, table), about);
+        let look = Look {
+            output: Output::Extended {
+                white: 1.0,
+                room: 1.0,
+            },
+            ..look(Named::Srgb, None)
+        };
+        for (level, zoom) in [1.0, 0.5, 0.25].into_iter().enumerate() {
+            let (scene, _) = scene_of(&picture, 1, 0, zoom);
+            let [by_gpu, by_hand] = [true, false].map(|gpu| {
+                let mut painter = Painter::new(&device, &queue, format, look.clone());
+                assert!(painter.unpacks(&picture, level), "nothing to try");
+                if !gpu {
+                    painter.unpack_nothing();
+                }
+                half_lights(&into_memory(&mut painter, &scene))
+            });
+            // The processor's smaller copies are rounded to half the precision,
+            // once each time they are halved.
+            let most = if level == 0 { 0.0 } else { 1e-3 };
+            let both = by_gpu.iter().flatten().zip(by_hand.iter().flatten());
+            let far = both.map(|(a, b)| (a - b).abs());
+            let far = far.fold(0f32, f32::max);
+            assert!(
+                far <= most,
+                "{sample:?} {colors} of {channels} at {zoom}: {far}"
+            );
+        }
+    }
+}
+
+/// What the last picture was made in is used again, and nothing of it is seen in
+/// the next.
+#[test]
+fn nothing_is_left_of_the_picture_before() {
+    let wide = |seed: usize| {
+        sixteen([1100, 40], Named::AdobeRgb, move |x, y| {
+            [x * seed, y * 991, (x + y) * 77].map(|v| (v % 65_536) as u16)
+        })
+    };
+    let small = |seed: usize| {
+        sixteen([90, 30], Named::AdobeRgb, move |x, _| {
+            [(x * seed) as u16; 3]
+        })
+    };
+    let all = [wide(31), small(500), wide(97), small(700), wide(31)];
+    let alone: Vec<_> = all
+        .iter()
+        .map(|picture| sent(picture, 4.0, |_| ()))
+        .collect();
+    let mut shown = Shown::new();
+    let look = |id: usize| (id + 1) as u64;
+    for (id, picture) in all.iter().enumerate().chain(all.iter().enumerate()) {
+        shown.0.keep_only(&[look(id)]);
+        assert!(shown.whole(picture, look(id)) == alone[id], "{id}");
+    }
+    assert!(alone[0] == alone[4] && alone[0] != alone[2]);
+}
+
 /// With one more after it, the first frame may be all that is seen of a picture.
 #[test]
 fn one_going_past_is_there_at_once_and_sharp_if_it_stays() {

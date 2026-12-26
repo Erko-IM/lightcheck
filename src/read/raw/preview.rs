@@ -65,6 +65,9 @@ pub fn afar(raw: &FlashRaw, ask: &Ask) -> Option<Afar> {
     let enough = |level: &usize| picture.level_size(*level).into_iter().max() > Some(450);
     let level = (0..picture.levels()).rev().find(enough).unwrap_or(0);
     let full = picture.level_size(level);
+    if level > 0 {
+        picture.copied();
+    }
     let spot = |[x, y, w, h]: [usize; 4]| {
         let (mut sum, mut most) = ([0f32; 3], 0f32);
         let mut add = |[r, g, b, _]: [f32; 4]| {

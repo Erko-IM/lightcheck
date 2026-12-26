@@ -47,6 +47,7 @@ mod tags;
 mod together;
 mod touch;
 mod ui;
+mod unpack;
 mod view;
 mod write;
 mod xmp;

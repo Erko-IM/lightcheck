@@ -7,6 +7,7 @@
 use crate::color::{self, CUBE, CURVE, Matrix, Named, Proof, Screen};
 use crate::gain::{Gain, Reader, Reading, Stops};
 use crate::picture::{Area, Light, Part, Picture};
+use crate::unpack::Unpacker;
 use crate::view::Place;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -19,6 +20,7 @@ use wgpu::util::{BufferInitDescriptor, DeviceExt};
 const TILE: usize = 512;
 /// And around it, for the filter to reach into.
 const AROUND: usize = 5;
+const SIDE: usize = TILE + 2 * AROUND;
 /// Memory for tiles. Those in sight stay, whatever they take.
 const ROOM: usize = 512 << 20;
 /// From this many screen pixels per picture pixel on, pixels show as squares.
@@ -103,6 +105,8 @@ pub struct Scene<'a> {
 }
 
 struct Tile {
+    /// Where the GPU has made it, to be used again.
+    texture: Option<wgpu::Texture>,
     group: wgpu::BindGroup,
     size: [usize; 2],
     used: u64,
@@ -132,6 +136,10 @@ pub struct Painter {
     group: wgpu::BindGroup,
     look: Look,
     tiles: HashMap<Key, Tile>,
+    /// What tiles that have gone were in, for those to come.
+    spare: Vec<(wgpu::Texture, wgpu::BindGroup)>,
+    /// Nothing where the GPU can't draw light in full.
+    unpacker: Option<Unpacker>,
     /// The last one that was needed, with the number of its picture. `None` if
     /// it can't be read.
     map: Option<(u64, Option<Map>)>,
@@ -204,12 +212,26 @@ impl Painter {
             group,
             look,
             tiles: HashMap::new(),
+            spare: Vec::new(),
+            unpacker: Unpacker::new(device, queue, SIDE),
             map: None,
             reading: None,
             reader: None,
             no_map,
             frame: 0,
         }
+    }
+
+    /// Whether the GPU makes the tiles of this copy of a picture itself.
+    pub fn unpacks(&self, picture: &Picture, level: usize) -> bool {
+        let unpacker = self.unpacker.as_ref();
+        unpacker.is_some_and(|unpacker| unpacker.takes(picture, level))
+    }
+
+    /// Has the processor make light of everything, as for a GPU that can't.
+    #[cfg(test)]
+    pub fn unpack_nothing(&mut self) {
+        self.unpacker = None;
     }
 
     pub fn set_format(&mut self, format: wgpu::TextureFormat) {
@@ -316,7 +338,7 @@ impl Painter {
 
     /// Lets go of every tile but those of these pictures.
     pub fn keep_only(&mut self, ids: &[u64]) {
-        self.tiles.retain(|key, _| ids.contains(&key.0));
+        self.drop_tiles(|key, _| !ids.contains(&key.0));
         self.map.take_if(|(id, _)| !ids.contains(id));
         self.reading.take_if(|(id, _)| !ids.contains(id));
     }
@@ -346,8 +368,11 @@ impl Painter {
                 let tiles = in_sight(picture, id, l, place, scene.size);
                 tiles.iter().all(|key| self.tiles.contains_key(key))
             };
+            let at_once = self.unpacks(picture, level);
             let base = if scene.passes && !small(level) {
                 (level + 1).min(picture.levels() - 1)
+            } else if at_once {
+                level
             } else {
                 (level..picture.levels())
                     .find(|&l| small(l) || l > level && there(l))
@@ -361,7 +386,11 @@ impl Painter {
                 self.load(picture, &under, None);
                 shown.extend(under);
             }
-            done = self.load(picture, &wanted, Some((start, patience)));
+            // The GPU makes them all as fast as it could show anything else
+            // until then.
+            let whole = at_once && !scene.passes;
+            let limit = (!whole).then_some((start, patience));
+            done = self.load(picture, &wanted, limit);
             done &= self.read_map(picture, id, patience.saturating_sub(start.elapsed()));
             shown.extend(
                 wanted
@@ -440,6 +469,12 @@ impl Painter {
             if limit.is_some_and(|(start, patience)| start.elapsed() > patience) {
                 return false;
             }
+            if self.unpack(picture, some) {
+                continue;
+            }
+            if some[0].1 > 0 {
+                hands().install(|| picture.copied());
+            }
             let parts: Vec<_> = hands().install(|| {
                 let cut = some.par_iter().map(|key| {
                     let area = with_around(picture, *key);
@@ -449,18 +484,52 @@ impl Painter {
             });
             for (key, area, part) in parts {
                 let texture = self.upload(&part, area);
-                let pixel = match part {
-                    Part::Half(..) => size_of::<Light>(),
-                    Part::Whole(_) => size_of::<[f32; 4]>(),
-                };
                 let tile = Tile {
                     group: self.group(&texture),
                     size: [area.w, area.h],
                     used: self.frame,
-                    bytes: area.w * area.h * pixel,
+                    bytes: bytes(&texture),
+                    texture: None,
                 };
                 self.tiles.insert(key, tile);
             }
+        }
+        true
+    }
+
+    /// Has the GPU make these tiles, all of one copy of the picture, and says
+    /// whether it can.
+    fn unpack(&mut self, picture: &Picture, keys: &[Key]) -> bool {
+        let (id, level, ..) = keys[0];
+        let unpacker = self.unpacker.as_mut();
+        let Some(unpacker) = unpacker.filter(|unpacker| unpacker.takes(picture, level)) else {
+            return false;
+        };
+        let format = Unpacker::format(picture);
+        let (mut tiles, mut groups) = (Vec::new(), Vec::new());
+        for key in keys {
+            let fits = |(texture, _): &(wgpu::Texture, _)| texture.format() == format;
+            let (texture, group) = match self.spare.iter().rposition(fits) {
+                Some(i) => self.spare.swap_remove(i),
+                None => {
+                    let texture = unpacker.blank(format);
+                    let group = texture_group(&self.device, &self.pixels, &texture);
+                    (texture, group)
+                }
+            };
+            tiles.push((with_around(picture, *key), texture));
+            groups.push(group);
+        }
+        unpacker.unpack(picture, id, level, &tiles);
+        for ((key, (area, texture)), group) in keys.iter().zip(tiles).zip(groups) {
+            let tile = Tile {
+                size: [area.w, area.h],
+                used: self.frame,
+                bytes: bytes(&texture),
+                texture: Some(texture),
+                group,
+            };
+            self.tiles.insert(*key, tile);
         }
         true
     }
@@ -503,9 +572,22 @@ impl Painter {
         texture
     }
 
+    /// Lets go of tiles, but not of what they are in.
+    fn drop_tiles(&mut self, goes: impl Fn(&Key, &Tile) -> bool) {
+        let gone = self.tiles.extract_if(|key, tile| goes(key, tile));
+        let gone = gone.filter_map(|(_, tile)| Some((tile.texture?, tile.group)));
+        self.spare.extend(gone);
+    }
+
     /// Past what is kept, the tiles longest out of sight go.
     fn forget(&mut self) {
         let mut held: usize = self.tiles.values().map(|t| t.bytes).sum();
+        let mut room = ROOM.saturating_sub(held);
+        self.spare.retain(|(texture, _)| {
+            let fits = bytes(texture) <= room;
+            room -= if fits { bytes(texture) } else { 0 };
+            fits
+        });
         if held <= ROOM {
             return;
         }
@@ -737,6 +819,12 @@ fn tile_data(
         },
         reach: reach as f32,
     }
+}
+
+fn bytes(texture: &wgpu::Texture) -> usize {
+    let pixel = texture.format().block_copy_size(None);
+    let pixel = pixel.expect("a plain colour format");
+    (texture.width() * texture.height() * pixel) as usize
 }
 
 const NO_CHANGE: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
