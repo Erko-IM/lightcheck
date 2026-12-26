@@ -65,19 +65,26 @@ fn is_mosaic(bytes: &[u8]) -> bool {
     const KODAK_BODY: u16 = 0x827d;
     const MOSAIC: u64 = 32803;
     const LINEAR: u64 = 34892;
-    // Of Phase One's, and of Canon's 1D and 1Ds.
-    const MARKS: [&[u8]; 3] = [b"IIII", b"MMMM", b"\xba\xb0\xac\xbb"];
+    const CANON_1D: &[u8] = b"\xba\xb0\xac\xbb";
     let Some((tags, first)) = Tags::new(bytes) else {
         return false;
     };
-    let marked = bytes.get(8..12).is_some_and(|mark| MARKS.contains(&mark));
+    // Many TIFFs begin with their pixels there, of which a grey corner can be
+    // half a mark.
+    let mark = bytes.get(8..16).unwrap_or_default();
+    let phase_one = |order: &[u8], word: &[u8], at: usize| {
+        mark.starts_with(order) && mark[at..].starts_with(word)
+    };
+    let marked = phase_one(b"IIII", b"waR", 5)
+        || phase_one(b"MMMM", b"Raw", 4)
+        || mark.starts_with(CANON_1D)
+        || mark.starts_with(b"CR\x02");
     let sensor = |d: &Directory| matches!(d.whole(262), Some(MOSAIC | LINEAR));
     // Kodak's first cameras say that it is a grey picture.
     let kodak = |d: &Directory| {
         d.find(KODAK_BODY).is_some() && d.raw(271).is_some_and(|make| make.starts_with(b"KODAK"))
     };
     marked
-        || bytes.get(8..10) == Some(b"CR")
         || tags.directories(first).iter().any(|d| {
             d.find(DNG_VERSION).is_some()
                 || d.find(LEAF).is_some()
@@ -309,12 +316,20 @@ mod tests {
 
     #[test]
     fn a_raw_file_is_told_from_a_tiff_by_its_mark() {
-        let file = |mark: [u8; 4]| {
+        let file = |mark: &[u8; 8]| {
             let empty = [0; 6];
-            [b"MM\0\x2a\0\0\0\x10", &mark[..], &[0; 4], &empty].concat()
+            [b"MM\0\x2a\0\0\0\x10", &mark[..], &empty].concat()
         };
-        assert!(knows(&file(*b"\xba\xb0\xac\xbb"), "tif"), "Canon's 1D");
-        assert!(knows(&file(*b"IIII"), "tif"), "Phase One's");
-        assert!(!knows(&file([0; 4]), "tif"));
+        assert!(
+            knows(&file(b"\xba\xb0\xac\xbb\0\0\0\0"), "tif"),
+            "Canon's 1D"
+        );
+        for mark in [b"IIIICwaR", b"MMMMRawC"] {
+            assert!(knows(&file(mark), "tif"), "Phase One's");
+        }
+        // Zeros, and flat greys.
+        for start in [b"\0\0\0\0\0\0\0\0", b"IIIIIIII", b"MMMMMMMM", b"CRCRCRCR"] {
+            assert!(!knows(&file(start), "tif"));
+        }
     }
 }

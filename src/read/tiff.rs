@@ -1096,6 +1096,18 @@ mod tests {
         zenflate::zlib_compress(data, zenflate::CompressionLevel::balanced()).unwrap()
     }
 
+    /// As those of cameras begin there with a mark of theirs.
+    #[test]
+    fn a_picture_that_begins_with_a_flat_grey_is_not_taken_for_a_raw_file() {
+        for start in [b"IIII", b"MMMM", b"CRCR"] {
+            let greys = [&start[..], &[9; 60]].concat();
+            let picture = trial::picture(one([8, 8], &greys, Vec::new()), "tif", 0);
+            let want: Vec<u16> = greys.iter().map(|&v| v.into()).collect();
+            assert_eq!(picture.format, "TIFF");
+            assert_eq!(trial::numbers(&picture), want);
+        }
+    }
+
     #[test]
     fn a_strip_that_was_never_written_is_dark_and_the_others_show() {
         let strip = |i: u32| (0..300 * 8 * 3).map(|n| (n / 7 + i * 40) as u8).collect();
