@@ -77,6 +77,10 @@ SIGN ?= $(shell security find-identity -p codesigning 2>/dev/null | grep -qF '"l
 # Once installed or put in the image, the app built goes: Finder opens
 # pictures with the newest lightcheck.app it has seen, which one left in
 # target would be, rather than the one installed.
+#
+# What a crash says about where it was has the path of the code on the computer
+# it was built on: with ~ for the home folder, which is named after who built it.
+app dmg: export RUSTFLAGS := $(strip $(RUSTFLAGS) --remap-path-prefix=$(HOME)=~)
 app: packager
 	$(CARGO_BIN)cargo packager --release --formats app
 	xattr -cr target/packages/lightcheck.app
