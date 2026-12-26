@@ -161,14 +161,16 @@ fn place(gps: &Directory) -> Option<[f64; 2]> {
 }
 
 /// A TIFF's own tags about the photo as the Exif another kind of file takes,
-/// without those that say how the TIFF is put together.
+/// without those that say how the TIFF is put together, and without Photoshop's
+/// layers, which only Photoshop reads and which can be larger than the picture.
 pub fn out_of_tiff(directory: &Directory) -> Option<Vec<u8>> {
+    const LAYERS: u16 = 0x935c;
     let mut room = directory.tags.bytes.len();
     let block = Block::of(directory, &mut room, &|tag| {
         // Its resolution too, or a scan comes out in another size on paper.
         matches!(tag, 0x010e..=0x0110 | 0x011a | 0x011b | 0x0128 | 0x0131..=0x0132 | 0x013b)
             || matches!(tag, 0x8298 | EXIF | GPS | INTEROP)
-            || tag >= 0x9000 && !matches!(tag, 0xa001 | 0xbc00..=0xbcff | 0xc4a5)
+            || tag >= 0x9000 && !matches!(tag, LAYERS | 0xa001 | 0xbc00..=0xbcff | 0xc4a5)
             || (0x829a..=0x829d).contains(&tag)
             || (0x8822..=0x8833).contains(&tag)
     });
@@ -538,6 +540,21 @@ mod tests {
             "how the TIFF is turned goes with its pixels"
         );
         assert_eq!(Block::parse(&exif).unwrap().file(), exif);
+    }
+
+    #[test]
+    fn photoshops_layers_stay_behind() {
+        let layers = Value::Plain {
+            kind: 7,
+            count: 5000,
+            bytes: vec![7; 5000],
+        };
+        let camera = (0x0110, Value::text("X100"));
+        let tiff = Block(vec![camera, (0x935c, layers)]).file();
+        let (tags, first) = Tags::new(&tiff).unwrap();
+        let exif = out_of_tiff(&tags.directory(first)).unwrap();
+        assert_eq!(read(&exif).0.camera.as_deref(), Some("X100"));
+        assert!(exif.len() < 100, "{}", exif.len());
     }
 
     #[test]
