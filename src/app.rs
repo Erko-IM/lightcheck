@@ -459,6 +459,21 @@ impl Core {
         self.go_to((self.index as isize + by).rem_euclid(count) as usize, 0);
     }
 
+    /// The page `by` further on in the file asked for, if it has one. Until
+    /// that is there, nobody knows how many it has.
+    fn page(&self, by: isize) -> Option<usize> {
+        let (shown, asked) = (self.shown.as_ref()?, self.asked.as_ref()?);
+        let page = asked.page.checked_add_signed(by)?;
+        (shown.key.path == asked.path && page < shown.picture.pages).then_some(page)
+    }
+
+    /// Goes to another page of the same file.
+    fn turn_page(&mut self, by: isize) {
+        if let Some(page) = self.page(by) {
+            self.go_to(self.index, page);
+        }
+    }
+
     /// The picture shown, if its folder is in another order than it should be.
     fn out_of_order(&self, order: Order) -> Option<PathBuf> {
         let other = self.whole && self.settings.order != order;
@@ -1109,15 +1124,7 @@ impl App {
                 self.title();
             }
             Act::First | Act::Last => {}
-            Act::Page(by) => {
-                if let Some(shown) = &core.shown {
-                    let (page, count) =
-                        (shown.key.page as isize + by, shown.picture.pages as isize);
-                    if (0..count).contains(&page) {
-                        core.go_to(core.index, page as usize);
-                    }
-                }
-            }
+            Act::Page(by) => core.turn_page(by),
             Act::Fit => core.view.zoom = Zoom::Fit,
             Act::FullSize => {
                 let on_picture = self.shown.as_ref().is_some_and(|shown| {
@@ -1810,10 +1817,10 @@ impl App {
 
     /// Through a file's own pictures while there are more, and then on.
     fn page_or_go(core: &Core, by: isize) -> Act {
-        let more = core.shown.as_ref().is_some_and(|shown| {
-            (0..shown.picture.pages as isize).contains(&(shown.key.page as isize + by))
-        });
-        if more { Act::Page(by) } else { Act::Go(by) }
+        match core.page(by) {
+            Some(_) => Act::Page(by),
+            None => Act::Go(by),
+        }
     }
 
     fn wheel(&mut self, delta: MouseScrollDelta, phase: TouchPhase, events: &ActiveEventLoop) {
@@ -2564,6 +2571,45 @@ mod tests {
         assert_eq!(jobs, ["1.tif", "3.tif"].map(PathBuf::from));
     }
 
+    /// Until a file is there, nothing says how many pages it has, and those of
+    /// the one still on the screen are no guide to it.
+    #[test]
+    fn a_page_key_counts_from_what_was_asked_for_last() {
+        let mut core = Core::new(Settings::default(), || {});
+        core.files = ["cbz-pages.cbz", "exr-zip-parts.exr"]
+            .map(|name| Path::new("testdata").join(name))
+            .to_vec();
+        core.go_to(0, 0);
+        let began = Instant::now();
+        while core.shown.is_none() {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "{:?}",
+                core.failed
+            );
+            core.arrived();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let press = |core: &mut Core, key| {
+            let key = Pressed::Named(key);
+            match App::meant(core, ModifiersState::empty(), &key, false) {
+                Some(Act::Page(by)) => core.turn_page(by),
+                Some(Act::Go(by)) => core.go(by),
+                other => panic!("{other:?}"),
+            }
+            (core.index, core.asked.as_ref().unwrap().page)
+        };
+        // Pressed faster than the pages come, each press counts.
+        assert_eq!(press(&mut core, NamedKey::PageDown), (0, 1));
+        assert_eq!(press(&mut core, NamedKey::PageDown), (0, 2));
+        assert_eq!(press(&mut core, NamedKey::PageUp), (0, 1));
+        core.asked = Some(Key {
+            path: core.files[1].clone(),
+            page: 0,
+        });
+        assert_eq!(core.page(1), None, "the pages are another file's");
+    }
+
     #[test]
     fn space_chooses_a_picture_while_there_is_a_list_to_choose_from() {
         let mut core = Core::new(Settings::default(), || {});
@@ -2860,6 +2906,7 @@ mod tests {
         };
         let mut picture = blank([8, 8], None);
         picture.pages = 3;
+        core.asked = Some(key.clone());
         core.shown = Some(OnScreen::new(key, Arc::new(picture), 1));
         let ways = || ui::keys::ALL.iter().flat_map(|(_, ways)| *ways);
         for way in ways().filter(|way| way.act.is_some()) {
