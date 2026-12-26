@@ -1535,6 +1535,11 @@ impl App {
         {
             shown.gpu.finish();
             crate::display::cover(&shown.window, false);
+            // It hears of the pointer only once that moves, and the wheel may
+            // turn before.
+            if let Some(at) = crate::display::pointer(&shown.window) {
+                self.core.pointer = at;
+            }
         }
     }
 

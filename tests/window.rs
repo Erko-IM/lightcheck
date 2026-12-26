@@ -405,6 +405,54 @@ fn a_window_is_first_seen_with_its_picture_in_it() {
     let _ = fs::remove_dir_all(&folder);
 }
 
+/// Someone who opens a picture and turns the wheel right away, with the mouse
+/// where it was, sees more of what is under the pointer.
+#[test]
+fn a_wheel_that_turns_before_the_mouse_moves_zooms_to_the_pointer() {
+    let _screen = SCREEN.lock();
+    if nobody_sees() {
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("lightcheck-wheel-{}", std::process::id()));
+    fs::create_dir_all(folder.join("lightcheck")).unwrap();
+    fs::write(folder.join("four.ppm"), four()).unwrap();
+    let left = "[window]\nx = 40\ny = 40\nw = 600\nh = 400\nmaximized = false\n";
+    fs::write(folder.join("lightcheck").join("settings.toml"), left).unwrap();
+    // On the white quarter, as the window comes up around it.
+    // SAFETY: numbers.
+    unsafe { SetCursorPos(450, 350) }.unwrap();
+    let start = lightcheck()
+        .arg(folder.join("four.ppm"))
+        .env("APPDATA", &folder)
+        .spawn();
+    let app = App(start.unwrap());
+    let window = wait(60, || {
+        let all = windows_of(app.0.id());
+        all.into_iter().find(|&window| seen(window))
+    });
+    let window = window.expect("a window");
+    let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: a window and numbers.
+    unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, still) }.unwrap();
+    for _ in 0..3 {
+        let turn = (4 * WHEEL_DELTA as usize) << 16;
+        // SAFETY: a message with no more than numbers in it.
+        unsafe { PostMessageW(Some(window), WM_MOUSEWHEEL, WPARAM(turn), LPARAM(0)) }.unwrap();
+    }
+    let places = [[0, 0], [-200, -100], [200, -100], [-200, 100], [200, 100]];
+    let look = |shot: &Shot| places.map(|[x, y]| shot.at(x, y));
+    let white = wait(20, || {
+        let shot = Shot::of(window);
+        let all = look(&shot).iter().flatten().all(|&v| v > 160);
+        all.then_some(())
+    });
+    let shot = Shot::of(window);
+    shot.save("window-wheel.png");
+    assert!(white.is_some(), "{:?}", look(&shot));
+    drop(app);
+    let _ = fs::remove_dir_all(&folder);
+}
+
 /// A release has no key for crashing.
 #[cfg(debug_assertions)]
 #[test]

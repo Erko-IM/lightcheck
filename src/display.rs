@@ -195,14 +195,14 @@ pub use system::{
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
 #[cfg(windows)]
-pub use system::{cover, handle, most_bits};
+pub use system::{cover, handle, most_bits, pointer};
 
 #[cfg(windows)]
 mod system {
     use super::{Display, Managed};
     use std::sync::Arc;
     use windows::Win32::Devices::Display::*;
-    use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, POINT, RECT};
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
     };
@@ -212,6 +212,7 @@ mod system {
     };
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::ColorSystem::GetICMProfileW;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
     use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
@@ -244,6 +245,19 @@ mod system {
                 let _ = DwmSetWindowAttribute(window, what, (&raw const value).cast(), size);
             }
         }
+    }
+
+    /// Where in a window the pointer is, if it is in there.
+    pub fn pointer(window: &Window) -> Option<[f64; 2]> {
+        let (window, mut at, mut inside) = (handle(window)?, POINT::default(), RECT::default());
+        // SAFETY: a window, and room for what is asked.
+        unsafe {
+            GetCursorPos(&raw mut at).ok()?;
+            GetClientRect(window, &raw mut inside).ok()?;
+            ScreenToClient(window, &raw mut at).ok().ok()?;
+        }
+        let there = (0..inside.right).contains(&at.x) && (0..inside.bottom).contains(&at.y);
+        there.then(|| [at.x, at.y].map(f64::from))
     }
 
     /// What Windows knows of a screen's colours since version 24H2, and how it
