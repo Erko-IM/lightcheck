@@ -99,8 +99,8 @@ OTHER_MAC_TARGET = $(filter-out $(shell $(CARGO_BIN)rustc -vV | sed -n 's/^host:
 # dmg format signs the image as well, and macOS blocks a downloaded image with
 # an ad-hoc signature outright; unsigned, it opens and macOS checks only the
 # app. diskutil image where it can name the volume, as from macOS 26 on, which
-# deprecates hdiutil; hdiutil elsewhere. The Packages workflow's macOS 15
-# runner has diskutil image, but without --volumeName.
+# deprecates hdiutil; hdiutil elsewhere, which now and then fails with
+# "Resource busy": run it again then.
 dmg: app
 	@$(CARGO_BIN)rustup target list --installed | grep -qx $(OTHER_MAC_TARGET) \
 		|| $(CARGO_BIN)rustup target add $(OTHER_MAC_TARGET)

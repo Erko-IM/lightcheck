@@ -24,7 +24,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          # The oldest macOS whose diskutil makes the image, as on a Mac at
+          # home. hdiutil, before it, mounts a disk for that, and fails when
+          # macOS still has the disk in use as it lets go of it.
+          - runner: macos-26
             target: dmg
             output: lightcheck.dmg
           - runner: windows-2025
