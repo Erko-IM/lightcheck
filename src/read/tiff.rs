@@ -13,7 +13,6 @@ use crate::picture::{About, Alpha, Coded, Full, Picture, Sample, Turn};
 use crate::tags::{Directory, Tags};
 use rayon::prelude::*;
 use std::sync::Arc;
-use zenflate::{ChecksumPolicy, Decompressor, Unstoppable};
 
 pub fn knows(bytes: &[u8], _: &str) -> bool {
     [b"II\x2a\0", b"MM\0\x2a", b"II\x2b\0", b"MM\0\x2b"]
@@ -442,7 +441,7 @@ impl<'a> Frame<'a> {
         if middle && !self.whole(i) {
             out.fill(nothing);
         }
-        match self.unpack(i, rows, out, ask) {
+        match self.unpack(i, rows, out, nothing, ask) {
             Err(Error::Broken(_)) if i > 0 && !self.whole(i) => {
                 out.fill(nothing);
                 Ok(())
@@ -451,7 +450,14 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn unpack(&self, i: usize, rows: usize, out: &mut [u8], ask: &Ask) -> Result<(), Error> {
+    fn unpack(
+        &self,
+        i: usize,
+        rows: usize,
+        out: &mut [u8],
+        nothing: u8,
+        ask: &Ask,
+    ) -> Result<(), Error> {
         let from = self.chunk_bytes(i)?;
         let flipped: Vec<u8>;
         let from = if self.reversed && self.compression != 7 {
@@ -460,6 +466,7 @@ impl<'a> Frame<'a> {
         } else {
             from
         };
+        let mut there = out.len();
         match self.compression {
             1 => {
                 let n = from.len().min(out.len());
@@ -473,15 +480,9 @@ impl<'a> Frame<'a> {
                     .map_err(broken)?;
             }
             5 => {
-                lzw::decode(from, out).ok_or_else(|| broken("its LZW data is wrong"))?;
+                there = lzw::decode(from, out).ok_or_else(|| broken("its LZW data is wrong"))?;
             }
-            // One this large is worth several cores.
-            8 | 32946 if out.len() > 8 << 20 => {
-                if inflate::zlib(from, out, ask)? == 0 {
-                    return Err(broken("part of it can't be unpacked"));
-                }
-            }
-            8 | 32946 => inflate(from, out)?,
+            8 | 32946 => there = inflate::zlib(from, out, ask)?,
             32773 => {
                 unpack_bits(from, out);
             }
@@ -494,6 +495,7 @@ impl<'a> Frame<'a> {
             50001 => return self.webp(from, rows, out),
             _ => return Err(Error::Unknown),
         }
+        out[there..].fill(nothing);
         self.unpredict(rows, out);
         Ok(())
     }
@@ -831,22 +833,6 @@ fn add<const B: usize>(
     }
 }
 
-/// Zlib data into exactly as much room as it should fill. What there is of a
-/// cut-off strip still shows.
-pub fn inflate(from: &[u8], out: &mut [u8]) -> Result<(), Error> {
-    let mut fast = Decompressor::new().with_checksum(ChecksumPolicy::Ignore);
-    if fast.zlib_decompress(from, out, Unstoppable).is_ok() {
-        return Ok(());
-    }
-    // This one says how far it came.
-    let mut decoder = flate2::Decompress::new(true);
-    match decoder.decompress(from, out, flate2::FlushDecompress::Finish) {
-        Ok(_) => Ok(()),
-        Err(_) if decoder.total_out() > 0 => Ok(()),
-        Err(e) => Err(broken(e)),
-    }
-}
-
 fn fill(from: &mut impl std::io::Read, mut out: &mut [u8]) -> Result<(), Error> {
     while !out.is_empty() {
         match from.read(out).map_err(broken)? {
@@ -940,4 +926,122 @@ fn palette(
     let table = Table::of_bits(&source, about.bits);
     let coded = Coded::packed(out, size[0], sample, 3, Alpha::None);
     Ok(Picture::new(size, source, Full::Coded(coded, table), about))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::trial;
+
+    /// A file of 8 bit samples, three a pixel, with its strips one after the
+    /// other at its end.
+    fn file(size: [u32; 2], rows: u32, photometric: u32, strips: &[Vec<u8>]) -> Vec<u8> {
+        let long = |strip: &Vec<u8>| strip.len() as u32;
+        let count = strips.len() as u32;
+        let lists = 8 + 2 + 10 * 12 + 4 + 6;
+        let mut at = lists + count * 8;
+        let entries = [
+            (256, 4, 1, size[0]),
+            (257, 4, 1, size[1]),
+            (258, 3, 3, lists - 6),
+            (259, 3, 1, 8),
+            (262, 3, 1, photometric),
+            (273, 4, count, if count == 1 { at } else { lists }),
+            (277, 3, 1, 3),
+            (278, 4, 1, rows),
+            (
+                279,
+                4,
+                count,
+                if count == 1 {
+                    long(&strips[0])
+                } else {
+                    lists + count * 4
+                },
+            ),
+            (284, 3, 1, 1),
+        ];
+        let mut out = b"II\x2a\0\x08\0\0\0\x0a\0".to_vec();
+        for (tag, kind, count, value) in entries {
+            out.extend(u16::to_le_bytes(tag));
+            out.extend(u16::to_le_bytes(kind));
+            out.extend(u32::to_le_bytes(count));
+            out.extend(u32::to_le_bytes(value));
+        }
+        out.extend([0, 0, 0, 0, 8, 0, 8, 0, 8, 0]);
+        for strip in strips {
+            // One that was never written is nowhere.
+            let place = if strip.is_empty() { 0 } else { at };
+            out.extend(place.to_le_bytes());
+            at += long(strip);
+        }
+        out.extend(
+            strips
+                .iter()
+                .flat_map(|strip| (strip.len() as u32).to_le_bytes()),
+        );
+        out.extend(strips.iter().flatten());
+        out
+    }
+
+    fn packed(data: &[u8]) -> Vec<u8> {
+        zenflate::zlib_compress(data, zenflate::CompressionLevel::balanced()).unwrap()
+    }
+
+    #[test]
+    fn a_strip_that_was_never_written_is_dark_and_the_others_show() {
+        let strip = |i: u32| (0..300 * 8 * 3).map(|n| (n / 7 + i * 40) as u8).collect();
+        let strips: Vec<Vec<u8>> = (0..4).map(strip).collect();
+        for missing in 0..4 {
+            let mut kept: Vec<Vec<u8>> = strips.iter().map(|strip| packed(strip)).collect();
+            kept[missing] = Vec::new();
+            let mut want = strips.clone();
+            want[missing].fill(0);
+            let picture = trial::picture(file([300, 32], 8, 2, &kept), "tif", 0);
+            let want: Vec<u16> = want.concat().into_iter().map(u16::from).collect();
+            assert!(trial::numbers(&picture) == want, "{missing}");
+        }
+    }
+
+    #[test]
+    fn wherever_a_file_ends_what_there_is_of_it_shows() {
+        let strip = |i: u32| (0..300 * 8 * 3).map(move |n: u32| (n.wrapping_mul(n) >> 7) + i * 40);
+        let strips = (0..3).map(|i| packed(&strip(i).map(|v| v as u8).collect::<Vec<_>>()));
+        let strips: Vec<Vec<u8>> = strips.collect();
+        let all = file([300, 24], 8, 2, &strips);
+        let begins = all.len() - strips.iter().map(Vec::len).sum::<usize>();
+        for end in (begins + 1..all.len()).step_by(3) {
+            let picture = trial::picture(all[..end].to_vec(), "tif", 0);
+            assert_eq!(picture.size, [300, 24]);
+        }
+    }
+
+    /// Both where one core unpacks it and where all do.
+    #[test]
+    fn what_is_missing_of_one_in_lab_is_gray() {
+        for size in [[200, 200], [1600, 1500]] {
+            let count = size[0] * size[1] * 3;
+            // Bright, and hardly any colour.
+            let data = (0..count).map(|i: u32| match i % 3 {
+                0 => 200 + (i.wrapping_mul(i) >> 9) as u8 % 32,
+                _ => 126 + (i.wrapping_mul(i) >> 7) as u8 % 4,
+            });
+            let strip = packed(&data.collect::<Vec<_>>());
+            let half = strip.len() / 2;
+            let mut all = file(size, size[1], 9, &[strip]);
+            all.truncate(all.len() - half);
+            let picture = trial::picture(all, "tif", 0);
+            let mut row = vec![[0.0; 4]; size[0] as usize];
+            let mut dark = 0;
+            for y in 0..size[1] as usize {
+                picture.row(0, y, &mut row);
+                dark += row
+                    .iter()
+                    .filter(|p| p[..3].iter().any(|&v| v < 0.15))
+                    .count();
+            }
+            // What is made of the bits right where it is cut off.
+            assert!(dark < 50, "{size:?} {dark}");
+            assert!(row.iter().flat_map(|p| &p[..3]).all(|&v| v < 0.25));
+        }
+    }
 }

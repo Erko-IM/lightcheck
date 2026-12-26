@@ -4,7 +4,7 @@
 
 use super::bytes::Bytes;
 use super::exr::{Kind, Plane, add_up, runs};
-use super::{piz, tiff};
+use super::{inflate, piz};
 use half::f16;
 use std::sync::LazyLock;
 
@@ -175,7 +175,7 @@ fn ways(version: usize, data: &mut Bytes, planes: &[Plane]) -> Option<Vec<Way>> 
 fn inflated(data: &[u8], size: usize) -> Option<Vec<u8>> {
     let mut out = vec![0; size];
     if size > 0 {
-        tiff::inflate(data, &mut out).ok()?;
+        inflate::small(data, &mut out).ok()?;
     }
     Some(out)
 }

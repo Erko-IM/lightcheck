@@ -5,11 +5,11 @@
 //! none that pass for a start. The 32 KB before it, which it may copy from,
 //! can't. So a piece is unpacked into numbers instead of bytes: below 256
 //! they are a byte, and from there on a place in what comes before, to be
-//! looked up once that is there. A piece counts only if the one before it
-//! ended exactly where it starts, so a wrong guess costs time and never a
-//! wrong byte.
+//! looked up once that is there. Once the last 32 KB are bytes alone, all that
+//! follows is too. A piece counts only if the one before it ended exactly
+//! where it starts, so a wrong guess costs time and never a wrong byte.
 
-use super::{Ask, Error};
+use super::{Ask, Error, broken};
 use rayon::prelude::*;
 
 /// How far back a stream can copy from.
@@ -35,7 +35,8 @@ impl Unit for u16 {
 }
 
 /// Unpacks a zlib stream into `out`, as far as both go, and says how far
-/// that is. A damaged one gives what comes before the damage.
+/// that is. A damaged one gives what comes before the damage, and is an error
+/// where that is nothing.
 pub fn zlib(from: &[u8], out: &mut [u8], ask: &Ask) -> Result<usize, Error> {
     let piece = from.len() / (out.len() / PIECE).max(1);
     // What packs this well is all copies, which one core makes as fast as
@@ -43,12 +44,35 @@ pub fn zlib(from: &[u8], out: &mut [u8], ask: &Ask) -> Result<usize, Error> {
     if piece > PIECE / 20 {
         let starts = starts(from, piece);
         if starts.len() > 1 {
-            return pieces(from, &starts, out, ask);
+            let there = pieces(from, &starts, out, ask)?;
+            if there > 0 {
+                return Ok(there);
+            }
         }
     }
+    through(from, out, || ask.go_on())
+}
+
+/// The same for one too small to have others help with.
+pub fn small(from: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    through(from, out, || Ok(())).map(|_| ())
+}
+
+fn through(
+    from: &[u8],
+    out: &mut [u8],
+    go_on: impl Fn() -> Result<(), Error>,
+) -> Result<usize, Error> {
     let mut stream = Stream::new(from, 16, &[]);
+    if out.len() < SHORT {
+        stream.tables.wide = 0;
+    }
     while stream.run(out, stream.to + (4 << 20)) == Pause::Goal && stream.to < out.len() {
-        ask.go_on()?;
+        go_on()?;
+    }
+    // One that is only over too soon is not wrong.
+    if stream.to == 0 && !out.is_empty() && stream.place() < from.len() * 8 {
+        return Err(broken("part of it can't be unpacked"));
     }
     let end = (stream.to + OVER).min(out.len());
     out[stream.to..end].fill(0);
@@ -72,9 +96,14 @@ pub fn text(from: &[u8], most: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Bits looked up at once. A longer code takes a second look.
-const LITERAL: usize = 11;
+/// Bits looked up at once, from the fewest to the most. A longer code takes a
+/// second look. More of them find more literals together, and take longer to
+/// fill a table for.
+const LITERAL: [usize; 3] = [11, 12, 13];
 const DISTANCE: usize = 8;
+/// The most of those the processor's nearest memory has room for. Of a PC's
+/// that is a third of a Mac's, and two threads share it.
+const WIDEST: usize = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
 
 // An entry of a table says in its lowest 6 bits how many bits of the stream
 // it takes, and in the next 2 how many literals it stands for. Those are the
@@ -86,10 +115,15 @@ const END: u32 = 1 << 29;
 const MORE: u32 = 1 << 30;
 const WRONG: u32 = 1 << 31;
 
-/// As large as second looks can make them, which zlib's `enough.c` counts.
+/// As large as second looks can make them. For distances zlib's `enough.c`
+/// counts that. Literals have 13 bits looked up at most and codes of up to 15:
+/// what is left of those takes four entries for three codes at worst, and there
+/// are 288.
 struct Tables {
-    literal: [u32; 2342],
+    literal: [u32; (1 << 13) + 288 / 3 * 4],
     distance: [u32; 402],
+    /// Which of `LITERAL` they are for.
+    wide: usize,
     /// Whether they are those every stream knows without being told.
     fixed: bool,
 }
@@ -129,6 +163,8 @@ struct Stream<'a> {
     /// Where other pieces start, in bits.
     stops: &'a [usize],
     tables: Box<Tables>,
+    /// How much was unpacked when the block began.
+    began: usize,
 }
 
 impl<'a> Stream<'a> {
@@ -145,12 +181,20 @@ impl<'a> Stream<'a> {
             tables: Box::new(Tables {
                 literal: [0; _],
                 distance: [0; _],
+                wide: 1,
                 fixed: false,
             }),
+            began: 0,
         };
-        stream.fill();
-        stream.take(bit as u32 % 8);
+        stream.go_to(bit);
         stream
+    }
+
+    /// Goes on at another place, where a block starts.
+    fn go_to(&mut self, bit: usize) {
+        (self.at, self.bits, self.held) = (bit / 8, 0, 0);
+        self.fill();
+        self.take(bit as u32 % 8);
     }
 
     /// How many bits are behind it.
@@ -218,7 +262,12 @@ impl<'a> Stream<'a> {
                     };
                 }
                 Block::Coded => {
-                    if !self.coded(out, goal) {
+                    let fine = match self.tables.wide {
+                        0 => self.coded::<T, 11>(out, goal),
+                        1 => self.coded::<T, 12>(out, goal),
+                        _ => self.coded::<T, 13>(out, goal),
+                    };
+                    if !fine {
                         return Pause::Damaged;
                     }
                 }
@@ -228,6 +277,14 @@ impl<'a> Stream<'a> {
 
     fn header(&mut self) -> Option<()> {
         self.fill();
+        // The next block is likely to be about as long as this one.
+        self.tables.wide = match self.to - self.began {
+            0 => self.tables.wide,
+            1..SHORT => 0,
+            SHORT..LONG => 1,
+            _ => WIDEST,
+        };
+        self.began = self.to;
         self.last = self.take(1) == 1;
         self.block = match self.take(2) {
             0 => {
@@ -244,6 +301,8 @@ impl<'a> Stream<'a> {
                 }
             }
             1 => {
+                // These codes have one table, however long the block is.
+                self.tables.wide = 0;
                 if !self.tables.fixed {
                     let mut lengths = [8; 288 + 32];
                     lengths[144..256].fill(9);
@@ -311,7 +370,7 @@ impl<'a> Stream<'a> {
 
     /// Unpacks codes until the block ends or the goal is reached. False if
     /// they make no sense.
-    fn coded<T: Unit>(&mut self, out: &mut [T], goal: usize) -> bool {
+    fn coded<T: Unit, const LITERAL: usize>(&mut self, out: &mut [T], goal: usize) -> bool {
         // What changes with every code is kept at hand.
         let (from, tables) = (self.from, &*self.tables);
         let (mut at, mut bits, mut held, mut to) = (self.at, self.bits, self.held, self.to);
@@ -419,6 +478,10 @@ impl<'a> Stream<'a> {
     }
 }
 
+/// Unpacked bytes of a block that make up for wider tables.
+const SHORT: usize = 40 << 10;
+const LONG: usize = 100 << 10;
+
 /// Eight bytes, zeros past the end.
 fn eight(from: &[u8], at: usize) -> u64 {
     let rest = from.get(at..).unwrap_or_default();
@@ -500,7 +563,8 @@ const AGAIN: [[u8; 8]; 8] = [
 
 impl Tables {
     fn build(&mut self, literal: &[u8], distance: &[u8]) -> Option<()> {
-        build(&mut self.literal, LITERAL, literal, |symbol, bits| {
+        let index = LITERAL[self.wide];
+        build(&mut self.literal, index, literal, |symbol, bits| {
             let symbol = symbol as u32;
             match symbol {
                 0..256 => symbol << 8 | ONE,
@@ -528,12 +592,17 @@ impl Tables {
         // Where the bits looked up hold a second literal and a third, they
         // come with the first. What follows an entry is further down and so
         // has to be a single one still, which is why this goes from the top.
-        for i in (0..1 << LITERAL).rev() {
+        let least = literal[..256].iter().filter(|&&l| l > 0).min();
+        let least = least.map_or(32, |&l| u32::from(l));
+        for i in (0..1 << index).rev() {
             let mut entry = self.literal[i];
+            if (entry & 63) + least > index as u32 || entry & COUNT == 0 {
+                continue;
+            }
             for _ in 0..2 {
                 let next = self.literal[i >> (entry & 63)];
-                let fits = (entry & 63) + (next & 63) <= LITERAL as u32;
-                if (entry & COUNT != 0) & (next & COUNT == ONE) & fits {
+                let fits = (entry & 63) + (next & 63) <= index as u32;
+                if (next & COUNT == ONE) & fits {
                     let more = (next >> 8 & 255) << (8 + (entry >> 6 & 3) * 8);
                     entry = (entry + (next & 63) + ONE) | more;
                 }
@@ -640,9 +709,26 @@ fn starts(from: &[u8], piece: usize) -> Vec<usize> {
     all
 }
 
+/// For four lengths of the code that packs the others, 3 bits each, how much
+/// of all there is they take up, in 128ths.
+const TAKEN: [u16; 1 << 12] = {
+    let mut all = [0; 1 << 12];
+    let mut i = 0;
+    while i < all.len() {
+        let mut j = 0;
+        while j < 4 {
+            all[i] += (128 >> (i >> (j * 3) & 7)) & 127;
+            j += 1;
+        }
+        i += 1;
+    }
+    all
+};
+
 /// The first place from byte `at` on where a block with its own codes looks
 /// to start.
 fn start(from: &[u8], at: usize) -> Option<usize> {
+    let mut stream = Stream::new(from, at * 8, &[]);
     for at in (at..from.len().saturating_sub(16)).step_by(6) {
         let w = eight(from, at);
         // For 48 places at once: not the last block, of the third kind, and
@@ -655,15 +741,13 @@ fn start(from: &[u8], at: usize) -> Option<usize> {
             open &= open - 1;
             let count = (eight(from, (bit + 13) / 8) >> ((bit + 13) % 8) & 15) + 4;
             let lengths = eight(from, (bit + 17) / 8) >> ((bit + 17) % 8);
-            let mut whole = 0;
-            for i in 0..count {
-                whole += (128 >> (lengths >> (i * 3) & 7)) & 127;
-                if whole > 128 {
-                    break;
+            let lengths = lengths & ((1 << (count * 3)) - 1);
+            let taken = |i: usize| TAKEN[(lengths >> (i * 12)) as usize % TAKEN.len()];
+            if taken(0) + taken(1) + taken(2) + taken(3) + taken(4) == 128 {
+                stream.go_to(bit);
+                if stream.header().is_some() {
+                    return Some(bit);
                 }
-            }
-            if whole == 128 && Stream::new(from, bit, &[]).header().is_some() {
-                return Some(bit);
             }
         }
     }
@@ -675,8 +759,11 @@ struct Piece {
     start: usize,
     end: usize,
     pause: Pause,
-    /// It begins with the 32 KB before it, each a place in itself.
-    out: Vec<u16>,
+    /// Up to where nothing is copied any more from what comes before the
+    /// piece. It begins with the 32 KB of that, each a place in itself.
+    first: Vec<u16>,
+    /// The rest, after the 32 KB before it.
+    rest: Vec<u8>,
 }
 
 impl Piece {
@@ -684,22 +771,40 @@ impl Piece {
     fn new(from: &[u8], start: usize, stops: &[usize], about: usize, most: usize) -> Piece {
         let mut stream = Stream::new(from, start, stops);
         stream.to = PAST;
-        let mut out = vec![0; PAST + about.min(most) + LAST];
-        for (i, place) in out[..PAST].iter_mut().enumerate() {
-            *place = 256 + i as u16;
-        }
-        let mut pause = stream.run(&mut out, PAST + about.min(most));
+        let mut first: Vec<u16> = (0..PAST).map(|i| 256 + i as u16).collect();
+        let mut rest = Vec::new();
+        let mut pause = Pause::Goal;
+        let known = |last: &[u16]| last.iter().fold(0, |all, &v| all | v) < 256;
         while pause == Pause::Goal && stream.to - PAST < most {
-            let goal = stream.to + (stream.to / 2).max(PAST);
-            out.resize(goal + LAST, 0);
-            pause = stream.run(&mut out, goal);
+            let goal = stream.to + PAST;
+            first.resize(goal + LAST, 0);
+            pause = stream.run(&mut first, goal);
+            if pause == Pause::Goal && known(&first[stream.to - PAST..stream.to]) {
+                first.truncate(stream.to);
+                rest.reserve_exact(PAST + about.min(most) + LAST);
+                rest.extend(first[stream.to - PAST..].iter().map(|&v| v as u8));
+                rest.resize(PAST + about.min(most) + LAST, 0);
+                let done = std::mem::replace(&mut stream.to, PAST) - PAST;
+                stream.began = 0;
+                pause = stream.run(&mut rest, PAST + about.min(most));
+                while pause == Pause::Goal && done + stream.to - PAST < most {
+                    let goal = stream.to + (stream.to / 2).max(PAST);
+                    rest.resize(goal + LAST, 0);
+                    pause = stream.run(&mut rest, goal);
+                }
+                rest.truncate(stream.to);
+                break;
+            }
         }
-        out.truncate(stream.to);
+        if rest.is_empty() {
+            first.truncate(stream.to);
+        }
         Piece {
             start,
             end: stream.place(),
             pause,
-            out,
+            first,
+            rest,
         }
     }
 }
@@ -719,47 +824,59 @@ fn settle(from: &[u16], meaning: &[u8], to: &mut [u8]) {
 }
 
 fn pieces(from: &[u8], starts: &[usize], out: &mut [u8], ask: &Ask) -> Result<usize, Error> {
+    // As much from each bit as from all of them together, and some more.
+    let rate = out.len() as f64 / (from.len() * 8) as f64 * 1.1;
+    let most = out.len();
+    let all = starts
+        .par_iter()
+        .enumerate()
+        .with_max_len(1)
+        .map(|(i, &start)| {
+            ask.go_on()?;
+            let stops = &starts[i + 1..];
+            let end = stops.first().map_or(from.len() * 8, |&stop| stop);
+            let about = ((end - start) as f64 * rate) as usize;
+            Ok(Piece::new(from, start, stops, about, most))
+        })
+        .collect::<Result<Vec<Piece>, Error>>()?;
+    ask.go_on()?;
+    // Those that follow each other, each ending where the next starts.
     let (mut n, mut place) = (0, starts[0]);
     let mut past = vec![0; PAST];
-    let batch = rayon::current_num_threads() * 3;
-    // As much from each bit as from all of them together, and some more.
-    let rate = out.len() as f64 / (from.len() * 8) as f64 * 1.2;
-    for (i, some) in starts.chunks(batch).enumerate() {
-        let room = out.len() - n;
-        let all = some
-            .par_iter()
-            .enumerate()
-            .map(|(j, &start)| {
-                ask.go_on()?;
-                let stops = &starts[i * batch + j + 1..];
-                let end = stops.first().map_or(from.len() * 8, |&stop| stop);
-                let about = ((end - start) as f64 * rate) as usize;
-                Ok(Piece::new(from, start, stops, about, room))
-            })
-            .collect::<Result<Vec<Piece>, Error>>()?;
-        // Those that follow each other, each ending where the next starts.
-        let (mut settled, mut rest, mut over) = (Vec::new(), &mut out[n..], false);
-        for piece in all {
-            if piece.start != place {
-                continue;
-            }
-            place = piece.end;
-            over = piece.pause != Pause::Met;
-            let meaning = meaning(&past);
-            settle(&piece.out[piece.out.len() - PAST..], &meaning, &mut past);
-            let size = (piece.out.len() - PAST).min(rest.len());
-            let (to, after) = rest.split_at_mut(size);
-            settled.push((piece.out, meaning, to));
-            rest = after;
-            n += size;
+    let (mut settled, mut room) = (Vec::new(), out);
+    for piece in all {
+        if piece.start != place {
+            continue;
         }
-        settled
-            .into_par_iter()
-            .for_each(|(piece, meaning, to)| settle(&piece[PAST..], &meaning, to));
-        if over || n == out.len() {
+        place = piece.end;
+        let over = piece.pause != Pause::Met;
+        let meaning = meaning(&past);
+        match piece.rest.len().checked_sub(PAST) {
+            Some(last) => past.copy_from_slice(&piece.rest[last..]),
+            None => settle(
+                &piece.first[piece.first.len() - PAST..],
+                &meaning,
+                &mut past,
+            ),
+        }
+        let size = |have: usize, room: &[u8]| have.saturating_sub(PAST).min(room.len());
+        let (first, after) = room.split_at_mut(size(piece.first.len(), room));
+        let (rest, after) = after.split_at_mut(size(piece.rest.len(), after));
+        n += first.len() + rest.len();
+        room = after;
+        settled.push((piece, meaning, first, rest));
+        if over || room.is_empty() {
             break;
         }
     }
+    settled
+        .into_par_iter()
+        .for_each(|(piece, meaning, first, rest)| {
+            settle(&piece.first[PAST..], &meaning, first);
+            if !rest.is_empty() {
+                rest.copy_from_slice(&piece.rest[PAST..][..rest.len()]);
+            }
+        });
     Ok(n)
 }
 
@@ -789,11 +906,13 @@ mod tests {
         let photo = photo.collect::<Vec<u8>>();
         let drawing = (0..900_000).map(|i| if i % 1301 < 700 { 9 } else { (i / 7 % 5) as u8 });
         let words = (0..600_000).map(|i| photo[i % 97 * 31 + i / 4096 % 50] & 31);
+        let runs = (0..900_000usize).map(|i| photo[i / 20]);
         vec![
             Vec::new(),
             vec![7],
             vec![5; 300_000],
             drawing.collect(),
+            runs.collect(),
             words.collect(),
             (0..200_000).map(|_| noise()).collect(),
             photo,
@@ -820,6 +939,78 @@ mod tests {
                 assert!(text(&packed, 1 << 20).unwrap() == data);
             }
         }
+    }
+
+    #[test]
+    fn every_width_of_table_reads_the_same() {
+        let mut seen = [false; LITERAL.len()];
+        for data in samples() {
+            for level in [1, 9] {
+                let packed = packed(&data, level);
+                let mut stream = Stream::new(&packed, 16, &[]);
+                let mut out = vec![0; data.len()];
+                while stream.run(&mut out, stream.to + 1000) == Pause::Goal && stream.to < out.len()
+                {
+                    seen[stream.tables.wide] = true;
+                }
+                assert!(out == data);
+            }
+        }
+        assert!(seen[..=WIDEST].iter().all(|&seen| seen), "{seen:?}");
+    }
+
+    /// A stream of blocks with the codes that need no table in the file, which
+    /// quick encoders write.
+    #[test]
+    fn blocks_with_the_codes_of_the_standard_come_back() {
+        let stop = AtomicBool::new(false);
+        let data = samples().pop().unwrap();
+        for size in [1000, 45_000, 200_000] {
+            let (mut packed, mut bits, mut held) = (vec![0x78, 1], 0u64, 0);
+            let mut put = |value: u64, count: u32| {
+                bits |= value << held;
+                held += count;
+                while held >= 8 {
+                    packed.push(bits as u8);
+                    bits >>= 8;
+                    held -= 8;
+                }
+            };
+            let blocks = data.chunks(size);
+            let last = blocks.len() - 1;
+            for (i, block) in blocks.enumerate() {
+                put(u64::from(i == last) | 1 << 1, 3);
+                for &byte in block {
+                    // Codes go into the stream from their highest bit on.
+                    let (code, count) = match u32::from(byte) {
+                        byte @ ..144 => (0x30 + byte, 8),
+                        byte => (0x190 + byte - 144, 9),
+                    };
+                    put((code.reverse_bits() >> (32 - count)).into(), count);
+                }
+                put(0, 7);
+            }
+            put(0, 7);
+            let mut out = vec![0; data.len()];
+            assert_eq!(zlib(&packed, &mut out, &ask(&stop)), Ok(data.len()));
+            assert!(out == data, "{size}");
+        }
+    }
+
+    #[test]
+    fn one_wrong_from_the_start_is_an_error_and_one_over_too_soon_is_not() {
+        let stop = AtomicBool::new(false);
+        let data = samples().pop().unwrap();
+        let packed = packed(&data, 6);
+        let mut out = vec![0; data.len()];
+        for n in 0..100 {
+            assert!(zlib(&packed[..n], &mut out, &ask(&stop)).is_ok(), "{n}");
+            assert!(small(&packed[..n], &mut out).is_ok(), "{n}");
+        }
+        let mut wrong = packed;
+        wrong[2] |= 6;
+        assert!(zlib(&wrong, &mut out, &ask(&stop)).is_err());
+        assert!(small(&wrong, &mut out).is_err());
     }
 
     #[test]

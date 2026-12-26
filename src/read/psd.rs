@@ -7,7 +7,7 @@
 
 use super::bytes::Bytes;
 use super::convert::{self, Way};
-use super::{Ask, Error, broken, jpeg, room, tiff};
+use super::{Ask, Error, broken, inflate, jpeg, room};
 use crate::color::{Named, Source};
 use crate::exif;
 use crate::picture::{About, Alpha, Coded, Full, Picture, Sample};
@@ -576,7 +576,7 @@ impl<'a> Planes<'a> {
             }
             2 | 3 => {
                 let mut out = room(row, used * height, 1)?;
-                tiff::inflate(data, &mut out)?;
+                inflate::small(data, &mut out)?;
                 if packing == 3 {
                     out.par_chunks_exact_mut(row)
                         .for_each(|row| unpredict(row, bits));

@@ -6,7 +6,7 @@
 //! the page are picked from them.
 
 use super::bytes::Bytes;
-use super::{Ask, Error, believable, broken, convert, dwa, piz, tiff};
+use super::{Ask, Error, believable, broken, convert, dwa, inflate, piz};
 use crate::color::{self, Named, Source};
 use crate::exif::Facts;
 use crate::picture::{About, Full, Level, Light, Picture};
@@ -418,7 +418,7 @@ impl<'a> Part<'a> {
             if self.packing == 1 {
                 runs(data, &mut steps);
             } else {
-                tiff::inflate(data, &mut steps)?;
+                inflate::small(data, &mut steps)?;
             }
             add_up(&mut steps, out);
         } else if self.packing == 5 {
@@ -875,7 +875,7 @@ fn pxr24(data: &[u8], planes: &[Plane], area: Window, mut out: &mut [u16]) -> Re
     };
     let size = |plane: &Plane| plane.width * plane.height * bytes(plane);
     let mut steps = vec![0; planes.iter().map(size).sum()];
-    tiff::inflate(data, &mut steps)?;
+    inflate::small(data, &mut steps)?;
     let mut steps = Bytes(&steps);
     for y in area.rows() {
         for plane in planes {
