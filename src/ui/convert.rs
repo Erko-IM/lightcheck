@@ -18,11 +18,11 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         core.ui.all &= core.files.len() > 1;
         if core.files.len() > 1 {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut core.ui.all, false, "This picture");
+                ui.selectable_value(&mut core.ui.all, false, "Current image");
                 ui.selectable_value(
                     &mut core.ui.all,
                     true,
-                    format!("All {} here", core.files.len()),
+                    format!("All {}", core.files.len()),
                 );
             });
         }
@@ -33,11 +33,11 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
         let gain = core.shown.as_ref().is_some_and(|s| s.picture.gain.is_some());
         let some = match page {
             _ if core.ui.all => {
-                "Of a file with several pages, the first, and of a phone's HDR photo the normal picture."
+                "Of a file with several pages, the first, and of a phone's HDR photo the normal image."
                     .into()
             }
             Some((page, pages)) if pages > 1 => format!("Page {page} of its {pages}."),
-            _ if gain => "The normal picture. Its HDR part is left behind.".into(),
+            _ if gain => "The normal image. Its HDR part is left behind.".into(),
             _ => String::new(),
         };
         if !some.is_empty() {
@@ -83,8 +83,8 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
                 let ready = core.shown.is_some() || core.ui.all;
                 let text = match count {
                     _ if !core.ui.all => "Convert".into(),
-                    1 => "Convert 1 picture".into(),
-                    _ => format!("Convert {count} pictures"),
+                    1 => "Convert 1 image".into(),
+                    _ => format!("Convert {count} images"),
                 };
                 let button = egui::Button::new(RichText::new(text).size(15.0));
                 let wide = vec2(ui.available_width(), 34.0);
@@ -106,16 +106,21 @@ pub fn show(ui: &mut Ui, core: &mut Core, acts: &mut Vec<Act>) {
     }
 }
 
+/// What a format is called, and what the names of its files end in.
+fn called(kind: &Kind) -> String {
+    format!("{} (.{})", kind.name, kind.end)
+}
+
 fn plan(ui: &mut Ui, plan: &mut Plan, core: &Core) {
     let kind = find(&plan.format).unwrap_or(&KINDS[0]);
     ui.label("To");
     ComboBox::from_id_salt("format")
-        .selected_text(kind.name)
+        .selected_text(called(kind))
         .width(ui.available_width())
         .height(420.0)
         .show_ui(ui, |ui| {
             for kind in KINDS {
-                ui.selectable_value(&mut plan.format, kind.id.into(), kind.name);
+                ui.selectable_value(&mut plan.format, kind.id.into(), called(kind));
             }
         });
     if kind.loss == Loss::Either {
@@ -129,7 +134,7 @@ fn plan(ui: &mut Ui, plan: &mut Plan, core: &Core) {
     if kind.depths.len() > 1 {
         ui.label("Bits per colour");
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut plan.depth, None, "As the picture has");
+            ui.selectable_value(&mut plan.depth, None, "As the image has");
             for &depth in kind.depths {
                 let text = if depth == Depth::Float {
                     "Float".into()
@@ -221,9 +226,9 @@ fn plan(ui: &mut Ui, plan: &mut Plan, core: &Core) {
 fn own(core: &Core, plan: &Plan, kind: &Kind) -> String {
     let shown = core.shown.as_ref().map(|shown| &shown.picture);
     match shown.filter(|picture| picture.real.is_none()) {
-        _ if core.ui.all => "Each picture's own".into(),
-        Some(picture) => format!("The picture's own: {}", own_space(picture, plan, kind)),
-        None => "The picture's own".into(),
+        _ if core.ui.all => "Each image's own".into(),
+        Some(picture) => format!("Current image: {}", own_space(picture, plan, kind)),
+        None => "Current image".into(),
     }
 }
 
@@ -268,7 +273,7 @@ fn result(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {
             _ => format!("{left} are in {format} format already and left as they are"),
         });
         if kind.loses(batch.plan()) {
-            let text = "To have one compressed again, pick \"This picture\".";
+            let text = "To have one compressed again, pick \"Current image\".";
             ui.label(RichText::new(text).color(QUIET));
         }
     }
