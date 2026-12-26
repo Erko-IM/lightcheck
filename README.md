@@ -57,7 +57,7 @@ On a Mac, macOS asks the first time you open a picture from Downloads, Desktop, 
 - "r" turns the picture, "shift+r" the other way. That goes for looking at it and for converting, the file itself stays as it is.
 - "i" shows what the photo says about itself: camera, lens, exposure, place, and its colour space, or that it says none and which one lightcheck assumes, plus the size and date of the file and the values under the pointer.
 - Page up and page down go through a file with several pictures in it.
-- Delete moves the file to the bin right away, without asking (on a Mac also command and backspace).
+- Delete moves the file to the bin right away, without asking. On a Mac that's command and delete, or fn and delete: the delete key alone goes to the previous picture, as backspace does elsewhere.
 - Right-click (on a Mac also control and click) for copying the picture, opening it in another program, showing the file in its folder, the bin, and the settings. Ctrl+c copies too (on a Mac command and c), and "o" opens other files.
 - Change a picture in another program and come back, and it shows what you saved there. New files in the folder turn up the same way.
 - F1 or "?" lists all keys and gestures.
