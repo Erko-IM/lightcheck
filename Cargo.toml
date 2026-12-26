@@ -155,8 +155,9 @@ preinstall-section = '!include "$%LIGHTCHECK_PACKAGING%\associations.nsh"'
 # A plain desktop entry rather than a template for cargo-packager to fill in,
 # so the AppImage the Makefile builds can take it as it is.
 desktop-template = "packaging/lightcheck.desktop"
-# What it is linked against, and what it loads by name as it starts: for X, and
-# Vulkan or OpenGL to draw with.
+# What it is linked against, what it loads by name as it starts: for X, and
+# Vulkan or OpenGL to draw with, and the commands it runs: gio for the bin, and
+# xdg-open for a page or a folder.
 depends = [
     "libc6 (>= 2.35)",
     "libxkbcommon0",
@@ -167,4 +168,6 @@ depends = [
     "libxi6",
     "libvulkan1 | libegl1",
     "xdg-desktop-portal | zenity",
+    "libglib2.0-bin",
+    "xdg-utils",
 ]
