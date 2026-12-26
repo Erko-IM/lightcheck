@@ -6,7 +6,7 @@
 //! aren't looked at.
 
 use super::film::{After, Film, Place};
-use super::{Ask, Error, MOST, believable, broken, convert, inflate, joined, room};
+use super::{Ask, Error, MOST, believable, broken, convert, filters, inflate, joined, room};
 use crate::color::{Named, Source};
 use crate::exif;
 use crate::picture::{About, Alpha, Coded, Picture, Sample};
@@ -299,7 +299,7 @@ impl<'a> File<'a> {
         ask.go_on()?;
         for pass in &passes {
             let rows = &mut data[pass.start..][..pass.row * pass.size[1]];
-            unfilter(rows, pass.row, bits.div_ceil(8));
+            filters::undo(rows, pass.row, bits.div_ceil(8));
         }
 
         let list = self.list();
@@ -559,89 +559,6 @@ fn listed<const N: usize>(raw: &[u8], depth: usize, list: &[[u8; 4]], out: &mut 
     }
 }
 
-/// Rows with their filters in front, back to what they were. A row that takes
-/// nothing from the one above can start a band for a core of its own.
-fn unfilter(data: &mut [u8], row: usize, pixel: usize) {
-    const LEAST: usize = 256 << 10;
-    let rows = data.len() / row;
-    let band = rows.div_ceil(rayon::current_num_threads() * 3);
-    let band = band.max(LEAST.div_ceil(row));
-    let mut bands = Vec::new();
-    let mut rest = data;
-    while !rest.is_empty() {
-        let rows = rest.len() / row;
-        let end = (band..rows).find(|y| rest[y * row] < 2).unwrap_or(rows);
-        let (some, after) = rest.split_at_mut(end * row);
-        bands.push(some);
-        rest = after;
-    }
-    bands.into_par_iter().for_each(|band| match pixel {
-        1 => unfilter_band::<1>(band, row),
-        2 => unfilter_band::<2>(band, row),
-        3 => unfilter_band::<3>(band, row),
-        4 => unfilter_band::<4>(band, row),
-        6 => unfilter_band::<6>(band, row),
-        _ => unfilter_band::<8>(band, row),
-    });
-}
-
-fn unfilter_band<const N: usize>(band: &mut [u8], row: usize) {
-    let above = vec![0; row - 1];
-    let mut above = above.as_chunks::<N>().0;
-    for line in band.chunks_exact_mut(row) {
-        let (filter, line) = line.split_first_mut().expect("a row has a filter");
-        let line = line.as_chunks_mut::<N>().0;
-        match filter {
-            1 => {
-                let mut left = [0u8; N];
-                for p in line.iter_mut() {
-                    for i in 0..N {
-                        left[i] = left[i].wrapping_add(p[i]);
-                    }
-                    *p = left;
-                }
-            }
-            2 => {
-                for (p, up) in line.iter_mut().zip(above) {
-                    for i in 0..N {
-                        p[i] = p[i].wrapping_add(up[i]);
-                    }
-                }
-            }
-            3 => {
-                let mut left = [0u8; N];
-                for (p, up) in line.iter_mut().zip(above) {
-                    for i in 0..N {
-                        let middle = (u16::from(left[i]) + u16::from(up[i])) / 2;
-                        left[i] = p[i].wrapping_add(middle as u8);
-                    }
-                    *p = left;
-                }
-            }
-            4 => {
-                let mut corner = [0i16; N];
-                let mut left = [0i16; N];
-                for (p, up) in line.iter_mut().zip(above) {
-                    let up = up.map(i16::from);
-                    for i in 0..N {
-                        // Whichever of the three comes nearest to left + up -
-                        // corner, said without a branch.
-                        let turn = corner[i] * 3 - (left[i] + up[i]);
-                        let (low, high) = (left[i].min(up[i]), left[i].max(up[i]));
-                        let near = if high <= turn { low } else { corner[i] };
-                        let near = if turn <= low { high } else { near };
-                        p[i] = p[i].wrapping_add(near as u8);
-                        left[i] = p[i].into();
-                    }
-                    corner = up;
-                }
-            }
-            _ => {}
-        }
-        above = line;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,48 +811,5 @@ mod tests {
             frame(&[0, 8, 255]),
         ];
         assert_eq!(held(&open(one.concat()).unwrap()), [8, 255, 0, 0]);
-    }
-
-    #[test]
-    fn the_nearest_neighbour_is_the_one_the_standard_means() {
-        let near = |a: i16, b: i16, c: i16| {
-            let p = a + b - c;
-            let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
-            if pa <= pb && pa <= pc {
-                a
-            } else if pb <= pc {
-                b
-            } else {
-                c
-            }
-        };
-        for c in 0..=255u8 {
-            for b in (0..=255u8).step_by(3) {
-                // Rows that lead to a and then ask for what is nearest.
-                let a: Vec<u8> = (0..=255).step_by(5).collect();
-                let row = a.len() * 2 + 1;
-                let mut band = vec![0; row];
-                band.extend(a.iter().flat_map(|_| [c, b]));
-                band[0] = 0;
-                let mut rows = vec![0u8];
-                rows.extend(a.iter().flat_map(|_| [c, b]));
-                rows.push(4);
-                let mut left = 0u8;
-                let mut corner = 0i16;
-                let mut want = Vec::new();
-                for &a in &a {
-                    // The first of each pair is made to come out as `a`.
-                    let guess = near(left.into(), c.into(), corner);
-                    rows.push(a.wrapping_sub(guess as u8));
-                    let second = near(a.into(), b.into(), c.into()) as u8;
-                    rows.push(1);
-                    want.extend([a, second.wrapping_add(1)]);
-                    left = second.wrapping_add(1);
-                    corner = b.into();
-                }
-                unfilter(&mut rows, row, 1);
-                assert!(rows[row + 1..] == want, "{b} {c}");
-            }
-        }
     }
 }

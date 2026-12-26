@@ -14,6 +14,7 @@ mod dpx;
 mod dwa;
 mod exr;
 mod film;
+mod filters;
 mod fits;
 mod gif;
 mod hdr;
