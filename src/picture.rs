@@ -42,7 +42,7 @@ pub struct Picture {
     pub xmp: Option<Vec<u8>>,
     /// How many pictures the file holds, this being one of them.
     pub pages: usize,
-    /// Whether the file ends before the picture does.
+    /// Whether the file ends before the picture does, or some of it is damaged.
     pub short: bool,
     /// In a moving picture, how long this one stays.
     pub stays: Duration,

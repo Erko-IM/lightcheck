@@ -13,7 +13,7 @@ use crate::exif;
 use crate::picture::{About, Alpha, Coded, Full, Picture, Sample, Turn};
 use crate::tags::{Directory, Tags};
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub fn knows(bytes: &[u8], _: &str) -> bool {
     [b"II\x2a\0", b"MM\0\x2a", b"II\x2b\0", b"MM\0\x2b"]
@@ -49,7 +49,7 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let ask = &ask.told(Some(&bytes));
     let (facts, _) = exif::read(&bytes);
     let source = page.raw(34675).and_then(Source::from_icc);
-    let about = About {
+    let mut about = About {
         format: "TIFF",
         bits: frame.bits,
         float: frame.format == FLOAT,
@@ -62,6 +62,7 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
         ..Default::default()
     };
     let samples = frame.samples(&bytes, ask)?;
+    about.short |= frame.lost().some;
     if frame.photometric == PALETTE {
         return palette(page, &frame, &samples, source, about, ask);
     }
@@ -216,6 +217,16 @@ struct Frame<'a> {
     counts: Arc<[u64]>,
     tables: Option<&'a [u8]>,
     subsampling: [usize; 2],
+    lost: Arc<Mutex<Lost>>,
+}
+
+/// What can't be made out of a picture that is damaged.
+#[derive(Default)]
+struct Lost {
+    some: bool,
+    /// How many strips and tiles there is nothing of, and why of the first.
+    wholly: usize,
+    why: Option<Error>,
 }
 
 impl<'a> Frame<'a> {
@@ -272,6 +283,7 @@ impl<'a> Frame<'a> {
                 [x, y] => [x as usize, y as usize],
                 _ => [2, 2],
             },
+            lost: Arc::default(),
         };
         if frame.offsets.len() < frame.across() * frame.down() * frame.plane_count() {
             return Err(broken("part of it is missing"));
@@ -280,6 +292,10 @@ impl<'a> Frame<'a> {
             return Err(Error::Unknown);
         }
         Ok(frame)
+    }
+
+    fn lost(&self) -> std::sync::MutexGuard<'_, Lost> {
+        self.lost.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn across(&self) -> usize {
@@ -414,6 +430,13 @@ impl<'a> Frame<'a> {
                 }
                 Ok(())
             })?;
+        let mut lost = self.lost();
+        if lost.wholly == across * self.down() * self.plane_count()
+            && let Some(why) = lost.why.take()
+        {
+            return Err(why);
+        }
+        drop(lost);
         Ok(coded(
             Arc::new(out),
             0,
@@ -436,8 +459,8 @@ impl<'a> Frame<'a> {
                 .is_some_and(|end| end <= self.tags.bytes.len() as u64)
     }
 
-    /// One strip or tile, its samples lowest byte first. Of one the file ends
-    /// in, or before, there is as much as can be made out.
+    /// One strip or tile, its samples lowest byte first. Of a damaged one, or
+    /// one the file ends in or before, there is as much as can be made out.
     fn decode(&self, i: usize, rows: usize, out: &mut [u8], ask: &Ask) -> Result<(), Error> {
         // Of these, what has no colour is in the middle and not at 0.
         let middle = matches!(self.photometric, YCBCR | ICC_LAB | ITU_LAB);
@@ -446,8 +469,13 @@ impl<'a> Frame<'a> {
             out.fill(nothing);
         }
         match self.unpack(i, rows, out, nothing, ask) {
-            Err(Error::Broken(_)) if i > 0 && !self.whole(i) => {
+            // The others are worth seeing, unless it is all of them.
+            Err(why @ Error::Broken(_)) => {
                 out.fill(nothing);
+                let mut lost = self.lost();
+                lost.some = true;
+                lost.wholly += 1;
+                lost.why.get_or_insert(why);
                 Ok(())
             }
             done => done,
@@ -463,6 +491,14 @@ impl<'a> Frame<'a> {
         ask: &Ask,
     ) -> Result<(), Error> {
         let from = self.chunk_bytes(i)?;
+        // One that was never written. The rest is 0 already, and memory that
+        // nobody writes to costs nothing.
+        if from.is_empty() {
+            if nothing > 0 {
+                out.fill(nothing);
+            }
+            return Ok(());
+        }
         let flipped: Vec<u8>;
         let from = if self.reversed && self.compression != 7 {
             flipped = from.iter().map(|b| b.reverse_bits()).collect();
@@ -488,7 +524,9 @@ impl<'a> Frame<'a> {
             }
             8 | 32946 => there = inflate::zlib(from, out, ask)?,
             32773 => {
-                unpack_bits(from, out);
+                if !unpack_bits(from, out) {
+                    self.lost().some = true;
+                }
             }
             50000 | 34926 => {
                 let mut decoder = ruzstd::decoding::StreamingDecoder::new(from).map_err(broken)?;
@@ -499,7 +537,10 @@ impl<'a> Frame<'a> {
             50001 => return self.webp(from, rows, out),
             _ => return Err(Error::Unknown),
         }
-        out[there..].fill(nothing);
+        if there < out.len() {
+            out[there..].fill(nothing);
+            self.lost().some = true;
+        }
         self.unpredict(rows, out);
         Ok(())
     }
@@ -777,6 +818,7 @@ impl<'a> Frame<'a> {
             predictor: 1,
             offsets: Arc::clone(&self.offsets),
             counts: Arc::clone(&self.counts),
+            lost: Arc::clone(&self.lost),
             ..*self
         };
         plain.decode(i, groups[1], &mut packed, ask)?;
@@ -1105,6 +1147,62 @@ mod tests {
             let want: Vec<u16> = greys.iter().map(|&v| v.into()).collect();
             assert_eq!(picture.format, "TIFF");
             assert_eq!(trial::numbers(&picture), want);
+        }
+    }
+
+    #[test]
+    fn a_damaged_strip_costs_no_more_than_itself() {
+        let strip = |i: u32| (0..300 * 8 * 3).map(move |n: u32| (n.wrapping_mul(n) >> 9) + i * 40);
+        let strips: Vec<Vec<u8>> = (0..4)
+            .map(|i| strip(i).map(|v| v as u8).collect())
+            .collect();
+        let lzw = |data: &Vec<u8>| {
+            weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+                .encode(data)
+                .unwrap()
+        };
+        let row = 300 * 3;
+        let want: Vec<u16> = strips.concat().into_iter().map(u16::from).collect();
+        for (damaged, whole) in [
+            (None, (0..32).chain(32..32)),
+            (Some((0, 0)), (8..32).chain(32..32)),
+            (Some((2, 1)), (0..18).chain(24..32)),
+        ] {
+            let mut kept: Vec<Vec<u8>> = strips.iter().map(lzw).collect();
+            if let Some((strip, half)) = damaged {
+                // Codes there are no strings for yet.
+                let at = kept[strip].len() / 2 * half;
+                kept[strip][at..at + 8].fill(0xff);
+            }
+            let mut all = file([300, 32], 8, 2, &kept);
+            let packing = 8 + 2 + 3 * 12 + 8;
+            assert_eq!(all[packing], 8);
+            all[packing] = 5;
+            let picture = trial::picture(all, "tif", 0);
+            // Else what is dark could be taken for what was scanned.
+            assert_eq!(picture.short, damaged.is_some());
+            let numbers = trial::numbers(&picture);
+            for y in whole {
+                assert!(numbers[y * row..][..row] == want[y * row..][..row], "{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jpeg_that_was_never_written_is_grey_and_the_others_show() {
+        let name = format!("{}/testdata/jpeg-420.jpg", env!("CARGO_MANIFEST_DIR"));
+        let jpeg = std::fs::read(name).unwrap();
+        let there = trial::numbers(&trial::sample("jpeg-420.jpg", 0));
+        let grey = vec![128; there.len()];
+        for (kept, want) in [
+            ([jpeg.clone(), Vec::new()], [&there, &grey]),
+            ([Vec::new(), jpeg.clone()], [&grey, &there]),
+        ] {
+            let mut all = file([117, 166], 83, 6, &kept);
+            // The packing, which comes fourth.
+            all[8 + 2 + 3 * 12 + 8] = 7;
+            let picture = trial::picture(all, "tif", 0);
+            assert!(trial::numbers(&picture) == want.map(|part| &part[..]).concat());
         }
     }
 

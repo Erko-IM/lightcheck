@@ -78,7 +78,10 @@ fn rows(ui: &mut Ui, core: &Core, frame: Room) {
         );
     }
     if picture.short {
-        row("Missing", "Part of it, as the file ends early".into());
+        row(
+            "Missing",
+            "Part of it, as the file is damaged or ends early".into(),
+        );
     }
     if picture.cut {
         let count = picture.frames();

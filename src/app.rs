@@ -143,8 +143,8 @@ pub struct OnScreen {
 
 const PREVIEW_ONLY: &str =
     "Only the preview kept in this file. The picture itself can't be read, see the info  (I)";
-/// Said when a file ends before its picture does.
-const CUT_SHORT: &str = "Part of this picture is missing, as its file ends early";
+/// Said when a file ends before its picture does, or some of it is no use.
+const CUT_SHORT: &str = "Part of this picture is missing, as its file is damaged or ends early";
 
 impl OnScreen {
     fn new(key: Key, picture: Arc<Picture>, id: u64) -> OnScreen {

@@ -32,8 +32,8 @@ fn longer(entry: Entry, start: usize, byte: u64) -> Entry {
     }
 }
 
-/// Fills `to` as far as `from` goes, and says how far that was. `None` for
-/// data that isn't LZW.
+/// Fills `to` as far as `from` goes, and says how far that was. Damaged data
+/// gives what comes before the damage, and `None` where that is nothing.
 pub fn decode(from: &[u8], to: &mut [u8]) -> Option<usize> {
     let mut table = [0 as Entry; 4096];
     for (byte, entry) in table.iter_mut().enumerate().take(CLEAR) {
@@ -107,7 +107,10 @@ pub fn decode(from: &[u8], to: &mut [u8]) -> Option<usize> {
             break;
         }
         if code > next || code == next && last == 0 {
-            return None;
+            if out == 0 {
+                return None;
+            }
+            break;
         }
         let first = |entry: Entry, to: &[u8]| {
             if entry >> 56 == LONG {
@@ -293,7 +296,11 @@ mod tests {
                     let mut broken = packed.clone();
                     broken[i] ^= change;
                     let mut out = vec![0; 5000];
-                    decode(&broken, &mut out);
+                    let n = decode(&broken, &mut out);
+                    // Codes are looked up from two bytes on.
+                    let before = i.saturating_sub(2) / 2;
+                    assert!(before == 0 || n.is_some_and(|n| n >= before));
+                    assert!(out[..before] == data[..before], "{i} {change}");
                     // What is whole comes out, and nothing after it.
                     let mut out = vec![9; 5000];
                     let n = decode(&packed[..i], &mut out).unwrap();

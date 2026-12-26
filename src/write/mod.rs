@@ -500,7 +500,7 @@ pub fn convert(
 fn left_out(picture: &Picture, kind: &Kind, page: usize) -> Option<String> {
     let (pages, frames) = (picture.pages, picture.frames());
     if picture.short {
-        return Some("part of the picture is missing, as the file ends early".into());
+        return Some("part of the picture is missing, as the file is damaged or ends early".into());
     }
     if pages > 1 {
         return Some(format!("only picture {} of the {pages} in it", page + 1));
