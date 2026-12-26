@@ -46,6 +46,14 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let rows = frame.down() * frame.chunk[1];
     believable([row.div_ceil(16), rows], bytes.len())
         .map_err(|_| broken("its tiles are larger than it can fill"))?;
+    // Of what is said to be large, there has to be some. Nothing gets smaller
+    // than this with these, and only a blank page as a fax. A map can have a
+    // great many tiles that were never written, which take no bytes.
+    let size_unpacked = frame.written() * frame.row() * frame.chunk[1];
+    let packs = matches!(frame.compression, 2..=5 | 8 | 32773 | 32946);
+    if packs && size_unpacked > 256 << 20 && size_unpacked / 1400 > bytes.len() {
+        return Err(broken("most of it is missing"));
+    }
     let ask = &ask.told(Some(&bytes));
     let (facts, _) = exif::read(&bytes);
     let source = page.raw(34675).and_then(Source::from_icc);
@@ -330,6 +338,13 @@ impl<'a> Frame<'a> {
     /// Bytes in one row of a chunk, as compressed.
     fn row(&self) -> usize {
         (self.chunk[0] * self.together() * self.bits as usize).div_ceil(8)
+    }
+
+    /// How many strips and tiles there are, without those that were left out.
+    fn written(&self) -> usize {
+        let all = self.across() * self.down() * self.plane_count();
+        let left_out = self.counts.iter().take(all).filter(|&&count| count == 0);
+        all - left_out.count()
     }
 
     /// Whether a strip or tile is all there, and the file not over before.
@@ -1255,6 +1270,54 @@ mod tests {
         let file = one([8, 8], &strip, vec![(259, long(8)), (279, long(0))]);
         let want: Vec<u16> = greys.iter().map(|&v| v.into()).collect();
         assert_eq!(trial::numbers(&trial::picture(file, "tif", 0)), want);
+    }
+
+    #[test]
+    fn a_small_packed_file_takes_no_gigabytes() {
+        let strip = [packed(&[0; 1000]), vec![0; 10_000]].concat();
+        let tags = [(258, 16), (259, 8), (262, 2), (277, 8)];
+        let tags = tags.map(|(tag, value)| (tag, long(value)));
+        let file = one([9000, 9000], &strip, tags.into());
+        let ask = Ask {
+            page: 0,
+            untagged: crate::color::Named::Srgb,
+            stop: &std::sync::atomic::AtomicBool::new(false),
+        };
+        let said = |file: Vec<u8>| read(Arc::new(file), &ask).err();
+        assert_eq!(said(file), Some(broken("most of it is missing")));
+        let tags = [(258, 1), (259, 4)].map(|(tag, value)| (tag, long(value)));
+        let file = one([60_000, 60_000], &[0x55; 8000], tags.into());
+        assert_eq!(said(file), Some(broken("most of it is missing")));
+    }
+
+    #[test]
+    fn a_map_of_which_most_was_never_written_shows() {
+        let (tiles, side) = (33 * 33, 512);
+        let tile = packed(&vec![9; side * side]);
+        let list = |values: Vec<u32>| Value::Plain {
+            kind: 4,
+            count: values.len(),
+            bytes: values.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let only_first = |value: usize| {
+            let mut all = vec![0; tiles];
+            all[0] = value as u32;
+            list(all)
+        };
+        let tags = vec![
+            (259, long(8)),
+            (322, long(side as u32)),
+            (323, long(side as u32)),
+            (324, only_first(8)),
+            (325, only_first(tile.len())),
+        ];
+        // As much of it as a map tells of itself.
+        let strip = [tile, vec![0; 30_000]].concat();
+        let picture = trial::picture(one([33 * 512, 33 * 512], &strip, tags), "tif", 0);
+        let Full::Coded(coded, _) = picture.full() else {
+            panic!()
+        };
+        assert_eq!(coded.raw(0, 0, 1024)[510..514], [9, 9, 0, 0]);
     }
 
     #[test]
