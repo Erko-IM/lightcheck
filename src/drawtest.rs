@@ -446,6 +446,61 @@ fn nothing_is_left_of_the_picture_before() {
     assert!(alone[0] == alone[4] && alone[0] != alone[2]);
 }
 
+/// Across first and then down is the same as both at one go, whichever way up
+/// the picture is and however much of it the window has, also for one that comes
+/// after others.
+#[test]
+fn filtering_in_two_halves_gives_what_it_gives_at_one_go() {
+    let mut picture = sixteen([1300, 800], Named::Srgb, |x, y| {
+        // Fine noise, with an edge now and then.
+        let noise = (x * 7919 + y * 104_729 + x * y * 31) % 9000;
+        let edge = (x / 37 + y / 23) % 3 * 24_000;
+        [noise + edge, edge + 9000 - noise, noise * 7].map(|v| v as u16)
+    });
+    picture = picture.ready();
+    let (device, queue) = gpu();
+    let format = wgpu::TextureFormat::Rgb10a2Unorm;
+    let look = look(Named::Srgb, None);
+    let mut halves = Painter::new(&device, &queue, format, look.clone());
+    let mut whole = Painter::new(&device, &queue, format, look);
+    whole.filter_at_one_go();
+    // At none of these is a pixel right on the edge of those that count, where
+    // rounding decides.
+    for zoom in [0.25, 0.29, 0.5, 0.7, 0.99, 1.6, 3.2] {
+        for (turn, quarters, window) in [
+            (1, 0, [900, 500]),
+            (1, 1, [300, 1700]),
+            (4, 0, [700, 40]),
+            (7, 2, [1, 333]),
+        ] {
+            picture.turn = Turn::from_exif(turn);
+            let view = View {
+                zoom: Zoom::By(zoom),
+                quarters,
+                ..View::default()
+            };
+            let frame = Frame {
+                x: 0.0,
+                y: 0.0,
+                w: f64::from(window[0]),
+                h: f64::from(window[1]),
+            };
+            let scene = Scene {
+                picture: Some((&picture, 1, view.place(picture.size, picture.turn, frame))),
+                passes: false,
+                ui: None,
+                size: window,
+            };
+            let [a, b] = [&mut halves, &mut whole].map(|painter| into_memory(painter, &scene));
+            let far = ten_bits(&a).into_iter().zip(ten_bits(&b));
+            let far = far.map(|pair| off(&pair)).max();
+            assert!(far <= Some(1), "{zoom} {turn} {quarters}: {far:?}");
+            // Once more, with the first half still there.
+            assert!(into_memory(&mut halves, &scene) == a);
+        }
+    }
+}
+
 /// With one more after it, the first frame may be all that is seen of a picture.
 #[test]
 fn one_going_past_is_there_at_once_and_sharp_if_it_stays() {

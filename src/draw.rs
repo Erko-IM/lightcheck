@@ -7,6 +7,7 @@
 use crate::color::{self, CUBE, CURVE, Matrix, Named, Proof, Screen};
 use crate::gain::{Gain, Reader, Reading, Stops};
 use crate::picture::{Area, Light, Part, Picture};
+use crate::strips::Strips;
 use crate::unpack::Unpacker;
 use crate::view::Place;
 use std::collections::HashMap;
@@ -84,13 +85,14 @@ struct LookData {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct TileData {
-    place: [f32; 4],
-    turn: [f32; 4],
-    offset: [f32; 2],
-    bounds: [f32; 4],
+pub struct TileData {
+    pub place: [f32; 4],
+    pub turn: [f32; 4],
+    pub offset: [f32; 2],
+    pub bounds: [f32; 4],
     within: [f32; 4],
-    reach: f32,
+    pub reach: f32,
+    pub strip: [f32; 2],
 }
 
 pub struct Scene<'a> {
@@ -113,7 +115,9 @@ struct Tile {
     bytes: usize,
 }
 
-type Key = (u64, usize, usize, usize);
+/// The number of a picture, which copy of it, and which tile of that, across and
+/// down.
+pub type Key = (u64, usize, usize, usize);
 
 /// A picture's gain map on the GPU.
 struct Map {
@@ -128,8 +132,8 @@ pub struct Painter {
     device: wgpu::Device,
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
-    pictures: wgpu::RenderPipeline,
-    panels: wgpu::RenderPipeline,
+    module: wgpu::ShaderModule,
+    pipelines: Pipelines,
     looks: wgpu::BindGroupLayout,
     pixels: wgpu::BindGroupLayout,
     data: wgpu::Buffer,
@@ -140,6 +144,8 @@ pub struct Painter {
     spare: Vec<(wgpu::Texture, wgpu::BindGroup)>,
     /// Nothing where the GPU can't draw light in full.
     unpacker: Option<Unpacker>,
+    /// The same, for lack of which each pixel is filtered at one go.
+    strips: Option<Strips>,
     /// The last one that was needed, with the number of its picture. `None` if
     /// it can't be read.
     map: Option<(u64, Option<Map>)>,
@@ -196,7 +202,8 @@ impl Painter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (pictures, panels) = pipelines(device, &looks, &pixels, format);
+        let module = device.create_shader_module(wgpu::include_wgsl!("draw.wgsl"));
+        let pipelines = pipelines(device, &module, &looks, &pixels, format);
         let group = look_group(device, queue, &looks, &data, &look);
         let no_map = device.create_texture(&map_texture([1; 2], 1, 1));
         let no_map = texture_group(device, &pixels, &no_map);
@@ -204,8 +211,9 @@ impl Painter {
             device: device.clone(),
             queue: queue.clone(),
             format,
-            pictures,
-            panels,
+            strips: Strips::new(device, &module, &pixels),
+            module,
+            pipelines,
             looks,
             pixels,
             data,
@@ -234,11 +242,23 @@ impl Painter {
         self.unpacker = None;
     }
 
+    /// Has each pixel filtered at one go, as for a GPU that can't do it in two.
+    #[cfg(test)]
+    pub fn filter_at_one_go(&mut self) {
+        self.strips = None;
+    }
+
     pub fn set_format(&mut self, format: wgpu::TextureFormat) {
         if format != self.format {
             self.format = format;
-            (self.pictures, self.panels) =
-                pipelines(&self.device, &self.looks, &self.pixels, format);
+            let Painter {
+                device,
+                module,
+                looks,
+                pixels,
+                ..
+            } = self;
+            self.pipelines = pipelines(device, module, looks, pixels, format);
         }
     }
 
@@ -408,6 +428,14 @@ impl Painter {
         }
         self.queue
             .write_buffer(&self.data, 0, bytemuck::bytes_of(&self.look_data(scene)));
+        let clear = self.background();
+        // Those shown as they are have nothing to filter.
+        let filters = places.first().is_some_and(|tile| tile.reach > 0.0);
+        let strips = self.strips.as_mut().filter(|_| filters);
+        let strips = strips.and_then(|strips| {
+            let group = |key: &Key| &self.tiles[key].group;
+            strips.make(encoder, &shown, &mut places, scene.size, group)
+        });
         let instances = (!places.is_empty()).then(|| {
             self.device.create_buffer_init(&BufferInitDescriptor {
                 label: Some("tiles"),
@@ -415,7 +443,6 @@ impl Painter {
                 usage: wgpu::BufferUsages::VERTEX,
             })
         });
-        let clear = self.background();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("picture"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -435,15 +462,21 @@ impl Painter {
             .and_then(|(picture, id, _)| self.map(picture, id));
         pass.set_bind_group(2, map.map_or(&self.no_map, |(_, map)| &map.group), &[]);
         if let Some(instances) = &instances {
-            pass.set_pipeline(&self.pictures);
             pass.set_vertex_buffer(0, instances.slice(..));
-            for (i, key) in shown.iter().enumerate() {
-                pass.set_bind_group(1, &self.tiles[key].group, &[]);
-                pass.draw(0..4, i as u32..i as u32 + 1);
+            if let Some(strips) = &strips {
+                pass.set_pipeline(&self.pipelines.of_strips);
+                pass.set_bind_group(1, strips, &[]);
+                pass.draw(0..4, 0..shown.len() as u32);
+            } else {
+                pass.set_pipeline(&self.pipelines.tiles);
+                for (i, key) in shown.iter().enumerate() {
+                    pass.set_bind_group(1, &self.tiles[key].group, &[]);
+                    pass.draw(0..4, i as u32..i as u32 + 1);
+                }
             }
         }
         if let Some(ui) = scene.ui {
-            pass.set_pipeline(&self.panels);
+            pass.set_pipeline(&self.pipelines.panels);
             pass.set_bind_group(1, ui, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -818,6 +851,7 @@ fn tile_data(
             [x, y, from.x as f64 * x, from.y as f64 * y].map(|v| v as f32)
         },
         reach: reach as f32,
+        strip: [0.0; 2],
     }
 }
 
@@ -833,13 +867,19 @@ fn columns(m: &Matrix) -> [[f32; 4]; 3] {
     [0, 1, 2].map(|c| [m[0][c] as f32, m[1][c] as f32, m[2][c] as f32, 0.0])
 }
 
+struct Pipelines {
+    tiles: wgpu::RenderPipeline,
+    of_strips: wgpu::RenderPipeline,
+    panels: wgpu::RenderPipeline,
+}
+
 fn pipelines(
     device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
     looks: &wgpu::BindGroupLayout,
     pixels: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
-) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
-    let module = device.create_shader_module(wgpu::include_wgsl!("draw.wgsl"));
+) -> Pipelines {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("draw"),
         bind_group_layouts: &[Some(looks), Some(pixels), Some(pixels)],
@@ -847,13 +887,13 @@ fn pipelines(
     });
     let attributes = wgpu::vertex_attr_array![
         0 => Float32x4, 1 => Float32x4, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4,
-        5 => Float32
+        5 => Float32, 6 => Float32x2
     ];
-    let tiles = wgpu::VertexBufferLayout {
+    let tiles = [Some(wgpu::VertexBufferLayout {
         array_stride: size_of::<TileData>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &attributes,
-    };
+    })];
     let make = |vertex: &str,
                 fragment: &str,
                 buffers: &[Option<wgpu::VertexBufferLayout>],
@@ -863,7 +903,7 @@ fn pipelines(
             label: Some(fragment),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &module,
+                module,
                 entry_point: Some(vertex),
                 compilation_options: Default::default(),
                 buffers,
@@ -875,7 +915,7 @@ fn pipelines(
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &module,
+                module,
                 entry_point: Some(fragment),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -891,10 +931,11 @@ fn pipelines(
     let strip = wgpu::PrimitiveTopology::TriangleStrip;
     let list = wgpu::PrimitiveTopology::TriangleList;
     let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-    (
-        make("tile_corner", "tile_pixel", &[Some(tiles)], strip, None),
-        make("whole_corner", "ui_pixel", &[], list, over),
-    )
+    Pipelines {
+        tiles: make("tile_corner", "tile_pixel", &tiles, strip, None),
+        of_strips: make("tile_corner", "tile_of_strips", &tiles, strip, None),
+        panels: make("whole_corner", "ui_pixel", &[], list, over),
+    }
 }
 
 fn look_group(
@@ -959,7 +1000,7 @@ fn look_group(
     })
 }
 
-fn texture_group(
+pub fn texture_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     texture: &wgpu::Texture,

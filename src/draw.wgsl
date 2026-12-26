@@ -55,6 +55,9 @@ struct Tile {
     @location(4) within: vec4f,
     // Picture pixels per screen pixel, or 0 to show them as they are.
     @location(5) reach: f32,
+    // From a pixel of the screen, along the side the rows of the picture go,
+    // and from a row of the tile to its strip.
+    @location(6) strip: vec2f,
 }
 
 struct Corner {
@@ -64,14 +67,20 @@ struct Corner {
     @location(2) @interpolate(flat) bounds: vec4f,
     @location(3) @interpolate(flat) within: vec4f,
     @location(4) @interpolate(flat) reach: f32,
+    @location(5) @interpolate(flat) strip: vec2f,
+}
+
+// A place from -1 to 1 for each of a rectangle's corners.
+fn corner(i: u32, sides: vec4f) -> vec4f {
+    let x = select(sides.x, sides.z, (i & 1u) == 1u);
+    let y = select(sides.y, sides.w, (i & 2u) == 2u);
+    return vec4f(x, y, 0.0, 1.0);
 }
 
 @vertex
 fn tile_corner(@builtin(vertex_index) i: u32, tile: Tile) -> Corner {
-    let x = select(tile.place.x, tile.place.z, (i & 1u) == 1u);
-    let y = select(tile.place.y, tile.place.w, (i & 2u) == 2u);
-    let at = vec4f(x, y, 0.0, 1.0);
-    return Corner(at, tile.turn, tile.offset, tile.bounds, tile.within, tile.reach);
+    let at = corner(i, tile.place);
+    return Corner(at, tile.turn, tile.offset, tile.bounds, tile.within, tile.reach, tile.strip);
 }
 
 // Catmull-Rom: sharp, and exact on a pixel's own middle.
@@ -86,6 +95,36 @@ fn load(at: vec2f, bounds: vec4f) -> vec4f {
     return textureLoad(pixels, vec2i(clamp(at, bounds.xy, bounds.zw)), 0);
 }
 
+// An average of pixels. Sharpening overshoots beside an edge, in light most
+// visibly on its dark side: no result goes past the pixels it lies between.
+struct Sum {
+    all: vec4f,
+    total: f32,
+    low: vec4f,
+    high: vec4f,
+}
+
+const NOTHING = Sum(vec4f(0.0), 0.0, vec4f(1e30), vec4f(-1e30));
+
+fn averaged(sum: Sum) -> vec4f {
+    return clamp(sum.all / sum.total, sum.low, sum.high);
+}
+
+fn add(sum: ptr<function, Sum>, pixel: vec4f, distance: f32) {
+    let w = weight(distance);
+    (*sum).all += pixel * w;
+    (*sum).total += w;
+    if abs(distance) < 1.0 {
+        (*sum).low = min((*sum).low, pixel);
+        (*sum).high = max((*sum).high, pixel);
+    }
+}
+
+// The first and the last pixel of a line that count at a point of it.
+fn ends(middle: f32, stretch: f32) -> vec2f {
+    return vec2f(ceil(middle - 2.0 * stretch), floor(middle + 2.0 * stretch));
+}
+
 // The picture's light at a point, averaged over what a screen pixel covers.
 fn filtered(at: vec2f, bounds: vec4f, reach: f32) -> vec4f {
     if reach == 0.0 {
@@ -93,29 +132,71 @@ fn filtered(at: vec2f, bounds: vec4f, reach: f32) -> vec4f {
     }
     let stretch = max(reach, 1.0);
     let middle = at - 0.5;
-    let first = ceil(middle - 2.0 * stretch);
-    let last = floor(middle + 2.0 * stretch);
-    var sum = vec4f(0.0);
-    var total = 0.0;
-    // Sharpening overshoots beside an edge, in light most visibly on its dark
-    // side. No result goes past the pixels it lies between.
-    var low = vec4f(1e30);
-    var high = vec4f(-1e30);
-    for (var y = first.y; y <= last.y; y += 1.0) {
-        let wy = weight((y - middle.y) / stretch);
-        for (var x = first.x; x <= last.x; x += 1.0) {
-            let w = wy * weight((x - middle.x) / stretch);
-            if w == 0.0 { continue; }
-            let pixel = load(vec2f(x, y), bounds);
-            sum += pixel * w;
-            total += w;
-            if max(abs(x - middle.x), abs(y - middle.y)) < stretch {
-                low = min(low, pixel);
-                high = max(high, pixel);
-            }
+    let columns = ends(middle.x, stretch);
+    let rows = ends(middle.y, stretch);
+    var all = NOTHING;
+    for (var y = rows.x; y <= rows.y; y += 1.0) {
+        var row = NOTHING;
+        for (var x = columns.x; x <= columns.y; x += 1.0) {
+            add(&row, load(vec2f(x, y), bounds), (x - middle.x) / stretch);
         }
+        add(&all, averaged(row), (y - middle.y) / stretch);
     }
-    return clamp(sum / total, low, high);
+    return averaged(all);
+}
+
+struct Strip {
+    // As a tile's.
+    @location(0) place: vec4f,
+    // From here to the tile's pixels: a factor and an offset across, and an
+    // offset down.
+    @location(1) from_here: vec3f,
+    // The last pixel of a row, for the filter to stop at.
+    @location(2) last: f32,
+    @location(3) reach: f32,
+}
+
+struct StripCorner {
+    @builtin(position) at: vec4f,
+    @location(0) @interpolate(flat) from_here: vec3f,
+    @location(1) @interpolate(flat) last: f32,
+    @location(2) @interpolate(flat) stretch: f32,
+}
+
+@vertex
+fn strip_corner(@builtin(vertex_index) i: u32, strip: Strip) -> StripCorner {
+    let stretch = max(strip.reach, 1.0);
+    return StripCorner(corner(i, strip.place), strip.from_here, strip.last, stretch);
+}
+
+// The first half of `filtered`: across, for each row of a tile.
+@fragment
+fn strip_pixel(in: StripCorner) -> @location(0) vec4f {
+    let middle = in.at.x * in.from_here.x + in.from_here.y - 0.5;
+    let row = i32(in.at.y + in.from_here.z);
+    let columns = ends(middle, in.stretch);
+    var sum = NOTHING;
+    for (var x = columns.x; x <= columns.y; x += 1.0) {
+        let column = i32(clamp(x, 0.0, in.last));
+        let pixel = textureLoad(pixels, vec2i(column, row), 0);
+        add(&sum, pixel, (x - middle) / in.stretch);
+    }
+    // The most light a strip can hold.
+    return clamp(averaged(sum), vec4f(-65504.0), vec4f(65504.0));
+}
+
+// The second half: down.
+fn joined(at: vec2f, in: Corner) -> vec4f {
+    let stretch = max(in.reach, 1.0);
+    let middle = at.y - 0.5;
+    let rows = ends(middle, stretch);
+    let column = i32(select(in.at.y, in.at.x, in.turn.x != 0.0) + in.strip.x);
+    var sum = NOTHING;
+    for (var y = rows.x; y <= rows.y; y += 1.0) {
+        let row = i32(clamp(y, in.bounds.y, in.bounds.w) + in.strip.y);
+        add(&sum, textureLoad(pixels, vec2i(column, row), 0), (y - middle) / stretch);
+    }
+    return averaged(sum);
 }
 
 // The picture's light with its gain map, at a place in it.
@@ -218,10 +299,25 @@ fn rolled_off(light: vec3f) -> f32 {
     return (0.5 + 0.5 * over * (1.0 + over / (last * last)) / (1.0 + over)) / most;
 }
 
+// Where a pixel of the screen is among the tile's.
+fn in_tile(in: Corner) -> vec2f {
+    return in.at.x * in.turn.xy + in.at.y * in.turn.zw + in.offset;
+}
+
 @fragment
 fn tile_pixel(in: Corner) -> @location(0) vec4f {
-    let at = in.at.x * in.turn.xy + in.at.y * in.turn.zw + in.offset;
-    var pixel = filtered(at, in.bounds, in.reach);
+    let at = in_tile(in);
+    return shown(filtered(at, in.bounds, in.reach), at, in);
+}
+
+@fragment
+fn tile_of_strips(in: Corner) -> @location(0) vec4f {
+    let at = in_tile(in);
+    return shown(joined(at, in), at, in);
+}
+
+fn shown(light_there: vec4f, at: vec2f, in: Corner) -> vec4f {
+    var pixel = light_there;
     if look.weight > 0.0 {
         pixel = vec4f(gained(pixel, at * in.within.xy + in.within.zw), pixel.a);
     }

@@ -41,6 +41,7 @@ mod report;
 mod settings;
 #[cfg(feature = "lab")]
 mod shot;
+mod strips;
 mod table;
 mod tags;
 mod times;
