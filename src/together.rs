@@ -237,7 +237,7 @@ impl Place {
     }
 }
 
-fn started() -> windows::core::Result<u64> {
+pub fn started() -> windows::core::Result<u64> {
     let (mut start, mut rest) = (FILETIME::default(), [FILETIME::default(); 3]);
     let [end, kernel, user] = &mut rest;
     // SAFETY: each of the four has room for one time.

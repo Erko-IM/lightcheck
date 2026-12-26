@@ -18,6 +18,7 @@ use crate::pattern;
 use crate::picture::Picture;
 use crate::report;
 use crate::settings::{Order, Placed, Settings, Space, Wheel};
+use crate::times;
 #[cfg(windows)]
 use crate::together::{Brought, Pipe};
 use crate::touch::{Climb, Does, SWIPE, Tilts, Touches, Turned};
@@ -1493,10 +1494,30 @@ impl App {
         } else {
             self.wake_at = Instant::now().checked_add(delay);
         }
+        if times::on() {
+            self.time(drawn == Drawn::All, events);
+        }
         if matches!(drawn, Drawn::All | Drawn::Part)
             && let Some(act) = self.core.drew()
         {
             self.act(act, events);
+        }
+    }
+
+    /// Notes a frame for `--start`, and closes once all of the picture was seen.
+    fn time(&mut self, all: bool, events: &ActiveEventLoop) {
+        let Some(shown) = &self.shown else { return };
+        shown.gpu.finish();
+        times::step("a first frame");
+        let failed = self.core.failed.is_some();
+        let picture = self.core.shown.as_ref();
+        if picture.is_some() {
+            times::step("the picture on the screen");
+        }
+        if failed || all && picture.is_some_and(|picture| !picture.stands_in()) {
+            times::step("all of it, as sharp as it gets");
+            crate::command::say(std::io::stdout(), times::said());
+            events.exit();
         }
     }
 
@@ -1576,6 +1597,7 @@ impl App {
             self.core.drops = events.is_x11();
         }
         let window = Arc::new(events.create_window(wanted).map_err(|e| e.to_string())?);
+        times::step("a window");
         // The place asked for is the picture's there, and the one noted is that
         // of the title bar above it.
         #[cfg(target_os = "macos")]
@@ -1606,6 +1628,7 @@ impl App {
     /// have to wait for the next.
     fn equip(&mut self, window: Arc<Window>, again: bool) -> Result<Shown, String> {
         self.core.display = Display::all_of(&window);
+        times::step("what the screen is");
         let core = &mut self.core;
         let (settings, display) = (core.settings.clone(), core.display.clone());
         let wish = Wish {
@@ -1619,11 +1642,13 @@ impl App {
             false => On::Surface,
         };
         let gpu = Gpu::new(Arc::clone(&window), &wish, on, |route| core.look(route))?;
+        times::step("the graphics card set up");
         self.on_surface |= !gpu.has_canvas();
         core.no_canvas = gpu.no_canvas.clone().or(core.no_canvas.take());
         core.drawn_with(&gpu);
         let context = egui::Context::default();
         ui::style(&context);
+        times::step("letters");
         let scale = Some(window.scale_factor() as f32);
         let egui = egui_winit::State::new(
             context,

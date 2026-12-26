@@ -327,6 +327,7 @@ impl Shared {
             let stamp = stamp(&key.path);
             let mut early = None;
             let input = Input::open(&key.path, &stop);
+            crate::times::step("the file in memory");
             self.lock().reading -= 1;
             self.changed.notify_all();
             let result = input.and_then(|input| {
@@ -345,6 +346,7 @@ impl Shared {
             });
             let loaded = match (result, early) {
                 (Ok(picture), _) => {
+                    crate::times::step("the file decoded");
                     let (picture, number) = self.numbered(picture);
                     Some(Loaded::Picture(picture, number))
                 }

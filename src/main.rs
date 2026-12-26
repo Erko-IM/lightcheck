@@ -43,6 +43,7 @@ mod settings;
 mod shot;
 mod table;
 mod tags;
+mod times;
 #[cfg(windows)]
 mod together;
 mod touch;
@@ -93,6 +94,10 @@ fn main() -> ExitCode {
         "--formats" => command::formats(),
         "--convert" => return command::convert(rest),
         "--time" => return timed(rest),
+        "--start" if !rest.is_empty() => {
+            times::begin();
+            return window(rest.iter().map(PathBuf::from).collect());
+        }
         #[cfg(feature = "lab")]
         "--shot" => return shot::command(rest),
         #[cfg(feature = "lab")]
@@ -138,7 +143,7 @@ fn window(files: Vec<PathBuf>) -> ExitCode {
 fn run(files: Vec<PathBuf>) -> Result<(), String> {
     #[cfg(windows)]
     let first = match &files[..] {
-        [file] if !file.is_dir() => match together::start(file) {
+        [file] if !file.is_dir() && !times::on() => match together::start(file) {
             together::Start::First(pipe) => Some(pipe),
             together::Start::Shown => return Ok(()),
             together::Start::Alone => None,
@@ -159,6 +164,7 @@ fn run(files: Vec<PathBuf>) -> Result<(), String> {
             }
         }
     });
+    times::step("ready for windows");
     let mut app = App::new(settings::Settings::load(), proxy, early);
     // Reading starts now, so that the picture and the window are ready about
     // the same time.

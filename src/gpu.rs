@@ -387,6 +387,7 @@ impl Gpu {
     ) -> Result<Gpu, String> {
         let over = crate::display::handle(window).ok_or("the window has no handle")?;
         let canvas = Canvas::new(over)?;
+        crate::times::step("a canvas by OpenGL");
         let adapter = canvas
             .adapter()
             .ok_or("the graphics driver's OpenGL is too old")?;
@@ -407,6 +408,7 @@ impl Gpu {
         if !canvas.works(next) {
             return Err("the graphics driver offers it, and then doesn't show it".into());
         }
+        crate::times::step("a try of the canvas");
         Ok(gpu)
     }
 
@@ -472,6 +474,7 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
+        crate::times::step("a graphics device");
         let loss = Loss::of(&device);
         let card = adapter.get_info();
         report::draws_with(&card);
@@ -492,7 +495,10 @@ impl Gpu {
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
         };
-        let painter = Painter::new(&device, &queue, route.format, look(&route));
+        let look = look(&route);
+        crate::times::step("the colours of the screen");
+        let painter = Painter::new(&device, &queue, route.format, look);
+        crate::times::step("what draws pictures");
         let panels = egui_wgpu::Renderer::new(&device, SHEET, Default::default());
         let mut gpu = Gpu {
             window,
@@ -578,6 +584,11 @@ impl Gpu {
             (self.config.width, self.config.height) = (width, height);
             self.configure();
         }
+    }
+
+    /// Waits until all that was drawn is.
+    pub fn finish(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     pub fn size(&self) -> [u32; 2] {
