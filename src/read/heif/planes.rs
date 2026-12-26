@@ -1,6 +1,7 @@
 //! A picture as video codecs keep it, brightness in one plane and colour in
 //! two more that are often smaller, and its way to RGB.
 
+use super::mix::{Whole, fourths};
 use crate::picture::Area;
 use crate::read::{Ask, Error, broken, room};
 use rayon::prelude::*;
@@ -133,6 +134,14 @@ impl Planes {
     /// many bits as it has itself.
     pub fn colors(&self, channels: usize, out: &mut [u8], ask: &Ask) -> Result<(), Error> {
         let mix = Mix::new(&self.form).ok_or(Error::Unknown)?;
+        if let Some(whole) = Whole::new(&mix, &self.form) {
+            return match (self.form.wide(), channels) {
+                (1, 3) => self.whole::<1, 3>(&whole, out, ask),
+                (1, _) => self.whole::<1, 4>(&whole, out, ask),
+                (_, 3) => self.whole::<2, 3>(&whole, out, ask),
+                _ => self.whole::<2, 4>(&whole, out, ask),
+            };
+        }
         let top = ((1u32 << self.form.depth()) - 1) as f32;
         let one = |[v]: [u8; 1]| f32::from(v);
         let two = |v: [u8; 2]| f32::from(u16::from_le_bytes(v));
@@ -143,6 +152,51 @@ impl Planes {
             (_, 3) => self.rgb::<2, 3>(&mix, out, two, to_two, ask),
             _ => self.rgb::<2, 4>(&mix, out, two, to_two, ask),
         }
+    }
+
+    /// `B` bytes a sample and `C` samples a pixel, in whole numbers.
+    fn whole<const B: usize, const C: usize>(
+        &self,
+        mix: &Whole,
+        out: &mut [u8],
+        ask: &Ask,
+    ) -> Result<(), Error> {
+        let width = self.size[0];
+        out.par_chunks_exact_mut(width * C * B)
+            .enumerate()
+            .with_min_len(8)
+            .try_for_each_init(
+                || (Vec::new(), [vec![0; width], vec![0; width]]),
+                |(line, colors), (y, out)| {
+                    if y % 64 == 0 {
+                        ask.go_on()?;
+                    }
+                    let ([here, other], part) = self.rows_of_colors(y);
+                    for (color, spread) in (1..).zip(&mut *colors) {
+                        let rows = [here, other].map(|y| self.row(color, y).as_chunks::<B>().0);
+                        mix.spread(color, rows, fourths(part), line, spread);
+                    }
+                    let light = self.row(0, y).as_chunks::<B>().0;
+                    let pixels = out.as_chunks_mut::<B>().0.as_chunks_mut::<C>().0;
+                    mix.row(light, [&colors[0], &colors[1]], pixels);
+                    Ok(())
+                },
+            )
+    }
+
+    /// The row of colours that a row of pixels has, the one next to it that is
+    /// nearest, and how much of it the pixels have of that one.
+    fn rows_of_colors(&self, y: usize) -> ([usize; 2], f32) {
+        let Form { shared, first, .. } = self.form;
+        let here = y / shared[1];
+        let last = (self.size[1] - 1) / shared[1];
+        let [before, after] = beside(first[1]);
+        let (other, part) = match (shared[1], y % 2) {
+            (1, _) => (here, 0.0),
+            (_, 0) => (here.saturating_sub(1), before),
+            _ => ((here + 1).min(last), after),
+        };
+        ([here, other], part)
     }
 
     /// `B` bytes a sample and `C` samples a pixel.
@@ -196,14 +250,7 @@ impl Planes {
             let row = self.row(plane, y).as_chunks::<B>().0;
             row.iter().map(|&v| value(v))
         };
-        let here = y / shared[1];
-        let last = (self.size[1] - 1) / shared[1];
-        let (before, after) = beside(first[1]);
-        let (other, part) = match (shared[1], y % 2) {
-            (1, _) => (here, 0.0),
-            (_, 0) => (here.saturating_sub(1), before),
-            _ => ((here + 1).min(last), after),
-        };
+        let ([here, other], part) = self.rows_of_colors(y);
         line.clear();
         if part == 0.0 {
             line.extend(row(here));
@@ -216,7 +263,7 @@ impl Planes {
         }
         // Beyond the last colour there is only itself.
         line.extend(line.last().copied());
-        let (before, after) = beside(first[0]);
+        let [before, after] = beside(first[0]);
         let mut left = line[0];
         for (pair, line) in out.chunks_mut(2).zip(line.windows(2)) {
             let (own, right) = (line[0], line[1]);
@@ -269,8 +316,8 @@ impl Planes {
 /// Of two pixels that share a colour, how much the first has of the colour
 /// before theirs, and the second of the one after: as near as they lie to
 /// where each was measured.
-fn beside(first: bool) -> (f32, f32) {
-    if first { (0.0, 0.5) } else { (0.25, 0.25) }
+pub fn beside(first: bool) -> [f32; 2] {
+    if first { [0.0, 0.5] } else { [0.25; 2] }
 }
 
 /// Where samples of brightness start, and how far it is from there to white.
@@ -283,14 +330,14 @@ fn light(bits: u32, full: bool) -> (f32, f32) {
 }
 
 /// What makes red, green and blue of a pixel's three samples.
-struct Mix {
-    zero: [f32; 3],
-    rows: [[f32; 3]; 3],
+pub struct Mix {
+    pub zero: [f32; 3],
+    pub rows: [[f32; 3]; 3],
 }
 
 impl Mix {
     /// `None` for one of the rare ways that this isn't a matrix for.
-    fn new(form: &Form) -> Option<Mix> {
+    pub fn new(form: &Form) -> Option<Mix> {
         let top = ((1u32 << form.depth()) - 1) as f64;
         let (zero, span) = light(form.bits[0], form.full);
         let y = top / f64::from(span);

@@ -5,6 +5,7 @@
 //! as pictures laid over each other, come by way of heifer's own pictures,
 //! which take several times the memory.
 
+mod mix;
 mod moving;
 mod planes;
 
@@ -23,6 +24,7 @@ use heifer_isobmff::{HeifFile, ItemId, is_image_item};
 use planes::{Form, Frame, Planes};
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -571,8 +573,13 @@ impl Tiles {
             },
         };
         let all: Mutex<Option<Planes>> = Mutex::new(None);
-        let tiles = self.ids.par_iter().enumerate().with_max_len(1);
-        tiles.try_for_each_init(Scratch::default, |scratch, (i, &id)| {
+        // The one that takes longest first: at the end, everybody else would
+        // wait for it.
+        let mut order: Vec<usize> = (0..self.ids.len()).collect();
+        order.sort_by_key(|&i| Reverse(file.stored_size(self.ids[i]).unwrap_or(0)));
+        let tiles = order.into_iter().par_bridge();
+        tiles.try_for_each_init(Scratch::default, |scratch, i| {
+            let id = self.ids[i];
             ask.go_on()?;
             let at = [i % self.across * each[0], i / self.across * each[1]];
             decode(file, id, limits, scratch, |frame| {
