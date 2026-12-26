@@ -260,6 +260,12 @@ impl<'a> Frame<'a> {
             return Err(broken("its tiles have no size"));
         }
         let subsampling = page.wholes(530);
+        let offsets = page.wholes(offsets);
+        let mut counts = page.wholes(counts);
+        // A writer that says 0 of all of them has left it open.
+        if counts.iter().all(|&count| count == 0) && offsets.iter().any(|&at| at > 0) {
+            counts.clear();
+        }
         let frame = Frame {
             tags: page.tags,
             width,
@@ -276,8 +282,8 @@ impl<'a> Frame<'a> {
             beside: page.whole_or(292, 0) & 1 == 1,
             tiled,
             chunk,
-            offsets: page.wholes(offsets).into(),
-            counts: page.wholes(counts).into(),
+            offsets: offsets.into(),
+            counts: counts.into(),
             tables: page.raw(347),
             subsampling: match subsampling[..] {
                 [x, y] => [x as usize, y as usize],
@@ -908,9 +914,12 @@ fn fill(from: &mut impl std::io::Read, mut out: &mut [u8]) -> Result<(), Error> 
     Ok(())
 }
 
-/// Says whether there were enough for all of `out`.
+/// Says whether there were enough for all of `out`. What comes after that is
+/// not looked at: with no length said of a strip, it is the rest of the file.
 pub fn unpack_bits(mut from: &[u8], mut out: &mut [u8]) -> bool {
-    while let [n, rest @ ..] = from {
+    while !out.is_empty()
+        && let [n, rest @ ..] = from
+    {
         from = rest;
         let n = *n as i8;
         if n >= 0 {
@@ -1237,6 +1246,33 @@ mod tests {
                 "{first}"
             );
         }
+    }
+
+    #[test]
+    fn strips_of_which_no_length_is_said_are_read_as_far_as_they_go() {
+        let greys: Vec<u8> = (0..64).map(|i| i * 3).collect();
+        let strip = packed(&greys);
+        let file = one([8, 8], &strip, vec![(259, long(8)), (279, long(0))]);
+        let want: Vec<u16> = greys.iter().map(|&v| v.into()).collect();
+        assert_eq!(trial::numbers(&trial::picture(file, "tif", 0)), want);
+    }
+
+    #[test]
+    fn a_strip_is_done_with_once_it_is_full() {
+        // Each of them has all the others after it.
+        let strips = 6_000;
+        let data: Vec<u8> = (0..strips * 800).map(|i| (i % 251) as u8).collect();
+        let packed: Vec<u8> = data
+            .chunks(100)
+            .flat_map(|some| [&[99], some].concat())
+            .collect();
+        let began = std::time::Instant::now();
+        for i in 0..strips {
+            let mut out = [0; 800];
+            assert!(unpack_bits(&packed[i * 808..], &mut out));
+            assert!(out == data[i * 800..][..800]);
+        }
+        assert!(began.elapsed().as_secs() < 5);
     }
 
     #[test]
