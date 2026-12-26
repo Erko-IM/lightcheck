@@ -54,6 +54,10 @@ fn stamp(path: &Path) -> Stamp {
 struct State {
     /// In the order they are wanted.
     wanted: Vec<Key>,
+    /// The ones after the first are about to be asked for in turn.
+    rushes: bool,
+    /// How many files are being read from the disk right now.
+    reading: usize,
     untagged: Named,
     running: HashMap<Key, Arc<AtomicBool>>,
     done: HashMap<Key, Loaded>,
@@ -85,6 +89,8 @@ impl Loader {
     pub fn new(untagged: Named, wake: impl Fn() + Send + Sync + 'static) -> Loader {
         let state = State {
             wanted: Vec::new(),
+            rushes: false,
+            reading: 0,
             untagged,
             running: HashMap::new(),
             done: HashMap::new(),
@@ -112,12 +118,14 @@ impl Loader {
     }
 
     /// The picture to show, then those likely to be asked for next. Anything
-    /// else stops being read, or is let go of.
-    pub fn want(&self, keys: Vec<Key>) {
+    /// else stops being read, or is let go of. `rushes` is for going through
+    /// them as fast as they come: all are read at once then, and one that has a
+    /// smaller picture for a quick look does with that until it is shown.
+    pub fn want(&self, keys: Vec<Key>, rushes: bool) {
         let mut state = self.shared.lock();
         // One just passed is a neighbour now, and half read it would take its
         // share of a slow disk from the one waited for.
-        let waits = keys.first().is_some_and(|first| !state.has(first));
+        let waits = !rushes && keys.first().is_some_and(|first| !state.has(first));
         for (key, stop) in &state.running {
             if !keys.contains(key) || waits && *key != keys[0] {
                 stop.store(true, Ordering::Relaxed);
@@ -129,7 +137,7 @@ impl Loader {
             .map(|(_, loaded)| loaded)
             .collect();
         state.stamps.retain(|key, _| keys.contains(key));
-        state.wanted = keys;
+        (state.wanted, state.rushes) = (keys, rushes);
         drop(state);
         self.look_again();
         let_go(gone);
@@ -192,16 +200,21 @@ impl State {
     fn next(&self) -> Option<Key> {
         let first = self.wanted.first()?;
         let free = |key: &Key| !self.has(key) && !self.running.contains_key(key);
-        if !self.has(first) {
+        if !self.has(first) && (free(first) || !self.rushes) {
             // Nothing gets in the way of the one waited for.
             return free(first).then(|| first.clone());
+        }
+        // Two at once take a slow disk far longer than one after the other.
+        if self.rushes && self.reading > 0 {
+            return None;
         }
         let spare: usize = self.wanted[1..]
             .iter()
             .filter_map(|key| self.done.get(key))
             .map(weight)
             .sum();
-        let free = |key: &Key| free(key) && !self.done.get(key).is_some_and(moves);
+        let does = |early: &Loaded| self.rushes || moves(early);
+        let free = |key: &Key| free(key) && !self.done.get(key).is_some_and(does);
         let near = || self.wanted[1..].iter().find(|key| free(key)).cloned();
         (spare < SPARE && self.doubted.is_empty()).then(near)?
     }
@@ -296,6 +309,7 @@ impl Shared {
             };
             let stop = Arc::new(AtomicBool::new(false));
             state.running.insert(key.clone(), Arc::clone(&stop));
+            state.reading += 1;
             let untagged = state.untagged;
             drop(state);
 
@@ -307,7 +321,10 @@ impl Shared {
             let _reading = report::reading(&key.path);
             let stamp = stamp(&key.path);
             let mut early = None;
-            let result = Input::open(&key.path, &stop).and_then(|input| {
+            let input = Input::open(&key.path, &stop);
+            self.lock().reading -= 1;
+            self.changed.notify_all();
+            let result = input.and_then(|input| {
                 if let Some(picture) = input.early(&ask) {
                     let (picture, number) = self.numbered(picture);
                     early = Some((Arc::clone(&picture), number));
@@ -315,7 +332,7 @@ impl Shared {
                     let waits = moves(&first);
                     let mut state = self.lock();
                     self.put(&mut state, &key, &stop, first);
-                    if waits && state.wanted.first() != Some(&key) {
+                    if (waits || state.rushes) && state.wanted.first() != Some(&key) {
                         return Err(Error::Stopped);
                     }
                 }
@@ -357,6 +374,7 @@ mod tests {
     use crate::write::{Plan, find};
     use std::fs;
     use std::sync::mpsc;
+    use std::time::Instant;
 
     /// A loader, and a folder for it to read from.
     struct Trial {
@@ -423,7 +441,7 @@ mod tests {
         let trial = Trial::new("only");
         let bytes = [&b"a camera yet to come"[..], &jpeg, &[7; 5000]].concat();
         let key = trial.write("photo.raw", &bytes);
-        trial.loader.want(vec![key.clone()]);
+        trial.loader.want(vec![key.clone()], false);
         let early = trial.wait(&key, |_| true);
         let last = trial.wait(&key, |loaded| !matches!(loaded, Loaded::Early(..)));
         let Loaded::Only(picture, number, why) = last else {
@@ -454,14 +472,14 @@ mod tests {
 
         let whole = |loaded: &Loaded| matches!(loaded, Loaded::Picture(..));
         let order = [&still, &film, &other].map(Key::clone);
-        trial.loader.want(order.to_vec());
+        trial.loader.want(order.to_vec(), false);
         trial.wait(&other, whole);
         let Loaded::Early(first, _) = trial.wait(&film, |_| true) else {
             panic!("all of its frames are there");
         };
         assert_eq!((first.frames(), first.size), (1, [40, 30]));
 
-        trial.loader.want(vec![film.clone(), still]);
+        trial.loader.want(vec![film.clone(), still], false);
         let Loaded::Picture(all, _) = trial.wait(&film, whole) else {
             unreachable!();
         };
@@ -469,10 +487,43 @@ mod tests {
     }
 
     #[test]
+    fn one_about_to_go_past_does_with_its_preview_until_it_is_the_last() {
+        let preview = |name: &str| {
+            let jpeg = file(&sheet([600, 400]), "jpeg");
+            let bytes = [&b"a camera yet to come"[..], &jpeg, &[7; 5000]].concat();
+            (name.to_string(), bytes)
+        };
+        let trial = Trial::new("past");
+        let [one, two, three] = ["1.raw", "2.raw", "3.raw"].map(|name| {
+            let (name, bytes) = preview(name);
+            trial.write(&name, &bytes)
+        });
+        let whole = |loaded: &Loaded| !matches!(loaded, Loaded::Early(..));
+        let order = [&one, &two, &three].map(Key::clone);
+        trial.loader.want(order.to_vec(), true);
+        trial.wait(&one, whole);
+        // Until there is nothing more to do.
+        let began = Instant::now();
+        while [&two, &three].map(|key| trial.loader.get(key).is_none()) != [false; 2]
+            || !trial.loader.shared.lock().running.is_empty()
+        {
+            assert!(began.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(trial.loader.shared.lock().next().is_none());
+        for ahead in [&two, &three] {
+            assert!(matches!(trial.loader.get(ahead), Some(Loaded::Early(..))));
+        }
+        // It comes to rest on the second.
+        trial.loader.want(vec![two.clone(), three, one], false);
+        trial.wait(&two, whole);
+    }
+
+    #[test]
     fn a_picture_saved_anew_is_read_anew() {
         let trial = Trial::new("anew");
         let key = trial.write("photo.png", &file(&sheet([40, 30]), "png"));
-        trial.loader.want(vec![key.clone()]);
+        trial.loader.want(vec![key.clone()], false);
         let size = |wanted: [usize; 2]| move |loaded: &Loaded| matches!(loaded, Loaded::Picture(p, _) if p.size == wanted);
         let Loaded::Picture(_, before) = trial.wait(&key, size([40, 30])) else {
             unreachable!();

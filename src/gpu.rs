@@ -722,6 +722,7 @@ impl Gpu {
         picture: Option<(&Picture, u64, Place)>,
         panels: &mut Panels,
         patience: Duration,
+        passes: bool,
     ) -> Drawn {
         let peak = picture.map_or(1.0, |(picture, id, _)| self.painter.reach(picture, id));
         #[cfg(target_os = "macos")]
@@ -745,9 +746,13 @@ impl Gpu {
                 .as_ref()
                 .filter(|_| used)
                 .map(|(_, group, _)| group);
-            let done =
-                self.painter
-                    .draw(&mut encoder, &view, &Scene { picture, ui, size }, patience);
+            let scene = Scene {
+                picture,
+                passes,
+                ui,
+                size,
+            };
+            let done = self.painter.draw(&mut encoder, &view, &scene, patience);
             (frame, done)
         });
         self.queue.submit([encoder.finish()]);
@@ -788,10 +793,11 @@ impl Gpu {
         picture: Option<(&Picture, u64, Place)>,
         mut panels: Panels,
         patience: Duration,
+        passes: bool,
     ) -> Drawn {
         self.hold();
         let loss = self.loss.clone();
-        let drawn = loss.unless_lost(|| self.put(picture, &mut panels, patience));
+        let drawn = loss.unless_lost(|| self.put(picture, &mut panels, patience, passes));
         panels.textures.clear();
         drawn.unwrap_or(Drawn::Lost)
     }

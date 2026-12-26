@@ -114,6 +114,7 @@ pub fn scene_of(picture: &Picture, id: u64, quarters: u8, zoom: f64) -> (Scene<'
     let place = view.place(picture.size, picture.turn, frame);
     let scene = Scene {
         picture: Some((picture, id, place)),
+        passes: false,
         ui: None,
         size,
     };
@@ -345,6 +346,27 @@ fn light_past_white_rolls_off_unless_the_screen_goes_there() {
 
 /// How bright the screen gets matters to nothing that ends at white: neither
 /// to the photos most are, nor to what is seen as another screen shows it.
+/// With one more after it, the first frame may be all that is seen of a picture.
+#[test]
+fn one_going_past_is_there_at_once_and_sharp_if_it_stays() {
+    let line = |x: usize, _| [(x % 2 * 65_535) as u16; 3];
+    let picture = sixteen([1600, 64], Named::Srgb, line);
+    let whole = sent(&picture, 1.0, |_| ());
+    let mut shown = Shown::new();
+    let mut frame = |id, passes, patience| {
+        let (mut scene, _) = scene_of(&picture, id, 0, 1.0);
+        scene.passes = passes;
+        let (bytes, done) = in_time(&mut shown.0, &scene, patience);
+        (half_lights(&bytes), done)
+    };
+    let (first, done) = frame(1, true, Duration::ZERO);
+    assert!(!done && first != whole);
+    let gray = |light: &[f32; 4]| light[0] > 0.1 && light[0] < 2.4;
+    assert!(first.iter().all(gray), "half as large, the lines are one");
+    let (then, done) = frame(1, true, Duration::from_secs(60));
+    assert!(done && then == whole);
+}
+
 #[test]
 fn a_brighter_screen_changes_nothing_up_to_white() {
     let photo = spread(Named::AdobeRgb);
@@ -717,6 +739,7 @@ fn a_device_lost_while_drawing_is_told_from_a_mistake() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let scene = Scene {
         picture: None,
+        passes: false,
         ui: None,
         size: [40, 30],
     };

@@ -204,6 +204,7 @@ fn take(
         &mut painter,
         &Scene {
             picture,
+            passes: false,
             ui: Some(&sheet),
             size,
         },

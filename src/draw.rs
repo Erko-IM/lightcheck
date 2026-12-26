@@ -93,6 +93,10 @@ struct TileData {
 
 pub struct Scene<'a> {
     pub picture: Option<(&'a Picture, u64, Place)>,
+    /// The picture is one of many going past. There is no time for all of it,
+    /// so a copy half as large comes first, which is a quarter of the work and
+    /// close to as sharp on the screen.
+    pub passes: bool,
     /// The panels, as a texture the size of the target.
     pub ui: Option<&'a wgpu::BindGroup>,
     pub size: [u32; 2],
@@ -335,11 +339,20 @@ impl Painter {
         if let Some((picture, id, place)) = scene.picture {
             let level = best_level(picture, place.scale);
             let wanted = in_sight(picture, id, level, place, scene.size);
-            // The largest copy that is few enough tiles to always be there.
+            // What is seen in place of tiles yet to come: the largest copy that
+            // is few enough to always be there, or a better one that already is.
             let small = |l: usize| picture.level_size(l).iter().all(|&side| side <= TILE * 2);
-            let base = (level..picture.levels())
-                .find(|&l| small(l))
-                .unwrap_or(level);
+            let there = |l: usize| {
+                let tiles = in_sight(picture, id, l, place, scene.size);
+                tiles.iter().all(|key| self.tiles.contains_key(key))
+            };
+            let base = if scene.passes && !small(level) {
+                (level + 1).min(picture.levels() - 1)
+            } else {
+                (level..picture.levels())
+                    .find(|&l| small(l) || l > level && there(l))
+                    .unwrap_or(level)
+            };
             let start = Instant::now();
             // It can come while the tiles are made.
             self.read_map(picture, id, Duration::ZERO);

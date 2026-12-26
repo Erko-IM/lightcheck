@@ -254,6 +254,13 @@ pub struct Core {
     pub loader: Loader,
     /// When the picture asked for was.
     pub since: Instant,
+    /// It has been on the screen, or why there is none.
+    drawn: bool,
+    /// A key held down goes on through the list.
+    rushes: bool,
+    /// Where that key has asked to go on to while the picture before wasn't on
+    /// the screen yet.
+    owed: isize,
     pub pointer: [f64; 2],
 }
 
@@ -270,6 +277,9 @@ impl Core {
             picked: Vec::new(),
             closed: None,
             asked: None,
+            drawn: false,
+            rushes: false,
+            owed: 0,
             shown: None,
             pattern: None,
             failed: None,
@@ -471,7 +481,13 @@ impl Core {
         } else {
             (count - 1, 1)
         };
-        for step in [one, other] {
+        // With a key held down, those after it come up in no time.
+        let steps = if self.rushes {
+            [one, one * 2]
+        } else {
+            [one, other]
+        };
+        for step in steps {
             let near = Key {
                 path: self.files[(index + step) % count].clone(),
                 page: 0,
@@ -485,10 +501,45 @@ impl Core {
         // Its folder being listed asks for the same one again.
         if self.asked.as_ref() != Some(&key) {
             self.since = Instant::now();
+            self.drawn = false;
         }
         self.asked = Some(key);
-        self.loader.want(keys);
+        self.loader.want(keys, self.rushes);
         self.arrived();
+    }
+
+    /// Whether a key that is held down may do this once more by now. Going on,
+    /// it waits for each picture to have been on the screen, however fast the
+    /// key repeats, or none of them would ever be seen.
+    fn again(&mut self, act: &Act) -> bool {
+        match *act {
+            Act::Go(by) => {
+                self.rushes = true;
+                self.owed = if self.drawn { 0 } else { by };
+                self.drawn
+            }
+            Act::Page(_) => self.drawn,
+            _ => true,
+        }
+    }
+
+    /// The picture asked for is on the screen, or why there is none. Gives where
+    /// a key held down has asked to go on to since.
+    fn drew(&mut self) -> Option<Act> {
+        let shown = self.shown.as_ref().map(|shown| &shown.key);
+        let there = shown.or(self.failed.as_ref().map(|(key, _)| key));
+        self.drawn |= there.is_some() && there == self.asked.as_ref();
+        let owes = self.drawn && self.owed != 0;
+        owes.then(|| Act::Go(std::mem::take(&mut self.owed)))
+    }
+
+    /// The key is no longer held down.
+    fn rest(&mut self) {
+        self.owed = 0;
+        if std::mem::take(&mut self.rushes) {
+            let page = self.asked.as_ref().map_or(0, |key| key.page);
+            self.go_to(self.index, page);
+        }
     }
 
     /// Puts the picture asked for on the screen, if it is there by now. Gives
@@ -1404,7 +1455,10 @@ impl App {
             };
             picture = Some((pattern, 0, whole.place(pattern.size, pattern.turn, frame)));
         }
-        let drawn = shown.gpu.draw(picture, panels, Duration::from_millis(12));
+        // The first of one that passes is all there is time for.
+        let passes = self.core.rushes;
+        let patience = Duration::from_millis(if passes && !self.core.drawn { 0 } else { 12 });
+        let drawn = shown.gpu.draw(picture, panels, patience, passes);
         if drawn == Drawn::Lost {
             return self.renew(events);
         }
@@ -1434,6 +1488,11 @@ impl App {
             shown.window.request_redraw();
         } else {
             self.wake_at = Instant::now().checked_add(delay);
+        }
+        if matches!(drawn, Drawn::All | Drawn::Part)
+            && let Some(act) = self.core.drew()
+        {
+            self.act(act, events);
         }
     }
 
@@ -2148,9 +2207,14 @@ impl ApplicationHandler<Event> for App {
                     Pressed::Named(NamedKey::F24) => panic!("asked for by a key"),
                     _ => {}
                 }
-                if let Some(act) = App::meant(&self.core, self.modifiers, &key, event.repeat) {
+                if let Some(act) = App::meant(&self.core, self.modifiers, &key, event.repeat)
+                    && (!event.repeat || self.core.again(&act))
+                {
                     self.act(act, events);
                 }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
+                self.core.rest();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.look_again();
@@ -2170,6 +2234,8 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::Touch(touch) => self.touch(touch, events),
             WindowEvent::Focused(false) => {
+                // Nobody says any more when a key is let go of.
+                self.core.rest();
                 self.touches.forget();
                 self.core.ui.dragging = self.dragging.is_some();
             }
@@ -2511,6 +2577,43 @@ mod tests {
         // the new one is there.
         assert_eq!(read([80, 60], Some([320, 240])), None);
         assert_eq!(read([320, 240], None), Some(8.0));
+    }
+
+    #[test]
+    fn a_key_held_down_goes_on_once_each_picture_was_seen() {
+        let mut core = Core::new(Settings::default(), || {});
+        core.files = ["1.jpg", "2.jpg", "3.jpg"].map(PathBuf::from).to_vec();
+        let next = Act::Go(1);
+        let read = |core: &mut Core| {
+            let key = core.asked.clone().unwrap();
+            core.put(key, Loaded::Picture(Arc::new(blank([4, 3], None)), 7));
+        };
+        // These files aren't there, which the loader may have found already.
+        let go = |core: &mut Core, by| {
+            core.go(by);
+            core.failed = None;
+        };
+        go(&mut core, 0);
+        // However often it repeats, it is one step.
+        assert!(!core.again(&next) && !core.again(&next));
+        assert_eq!(core.drew(), None, "there is nothing on the screen");
+        read(&mut core);
+        assert_eq!(core.drew(), Some(Act::Go(1)));
+        go(&mut core, 1);
+        read(&mut core);
+        assert_eq!(core.drew(), None, "it hasn't asked again");
+        assert!(core.again(&next));
+        go(&mut core, 1);
+        assert!(!core.again(&next));
+        core.rest();
+        read(&mut core);
+        assert_eq!((core.drew(), core.index), (None, 2), "it was let go of");
+        // Why one can't be read is as good as a picture.
+        go(&mut core, 1);
+        core.put(core.asked.clone().unwrap(), Loaded::Failed("no".into()));
+        core.drew();
+        assert!(core.again(&next));
+        assert!(core.again(&Act::ZoomIn));
     }
 
     /// Or steps would come out wider than the screen's.
