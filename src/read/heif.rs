@@ -46,11 +46,37 @@ pub fn knows(bytes: &[u8], _: &str) -> bool {
     brands.iter().take(64).any(|brand| BRANDS.contains(&brand))
 }
 
+/// A file up to where its boxes end. What a program left after the last one
+/// isn't part of the picture. A box with some of the picture stays even if it
+/// goes on past the end, so that a file cut short is told apart.
+fn boxes(bytes: &[u8]) -> &[u8] {
+    let mut left = bytes;
+    while let Some(&[a, b, c, d, ref name @ ..]) = left.first_chunk::<8>() {
+        let (size, least) = match u32::from_be_bytes([a, b, c, d]) {
+            // It goes on to the end.
+            0 => return bytes,
+            1 => {
+                let long = left[8..].first_chunk().map(|v| u64::from_be_bytes(*v));
+                (long.unwrap_or(0), 16)
+            }
+            size => (size.into(), 8),
+        };
+        let size = usize::try_from(size).ok().filter(|&size| size >= least);
+        match size.and_then(|size| left.get(size..)) {
+            Some(after) => left = after,
+            None if [b"ftyp", b"meta", b"mdat", b"moov"].contains(&name) => return bytes,
+            None => return &bytes[..bytes.len() - left.len()],
+        }
+    }
+    bytes
+}
+
 pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
-    if let Some(picture) = moving::read(&bytes, ask)? {
+    let all = boxes(&bytes);
+    if let Some(picture) = moving::read(all, ask)? {
         return Ok(picture);
     }
-    let file = HeifFile::parse(&bytes).map_err(broken)?;
+    let file = HeifFile::parse(all).map_err(broken)?;
     let pages = pages(&file);
     let id = pages.get(ask.page).copied().unwrap_or(file.primary_id);
     let still = match Still::read(&file, id, ask)? {
@@ -104,7 +130,7 @@ fn gain(
     }
     let bytes = Arc::clone(bytes);
     Gain::new(how, space, bytes.len(), move |stop| {
-        let file = HeifFile::parse(&bytes).ok()?;
+        let file = HeifFile::parse(boxes(&bytes)).ok()?;
         let ask = Ask {
             page: 0,
             untagged: Named::Srgb,
@@ -117,6 +143,7 @@ fn gain(
 
 /// The largest of the small pictures that cameras put in beside a large one.
 pub fn early(bytes: &[u8], ask: &Ask) -> Option<Picture> {
+    let bytes = boxes(bytes);
     if let Some(first) = moving::early(bytes, ask) {
         return Some(first);
     }
@@ -908,6 +935,32 @@ mod tests {
         assert_eq!((layers.size, layers.has_alpha()), ([126, 84], false));
         quarters(&layers, [RED, GREEN, BLUE, GRAY]);
         assert_eq!(row(&layers, 2)[..3], [255, 0, 0], "what no layer covers");
+    }
+
+    #[test]
+    fn what_a_program_left_after_the_last_box_changes_nothing() {
+        let ask = Ask {
+            page: 0,
+            untagged: Named::Srgb,
+            stop: &AtomicBool::new(false),
+        };
+        let more: [&[u8]; 3] = [b"a note, not a box", b"\xff\xd8\xff\xe0 a JPEG", &[7; 300]];
+        for name in ["heic-gain-iso.heic", "avif-gray.avif", "avif-moving.avifs"] {
+            let whole = picture(name);
+            for more in more {
+                let same = picture_of([&sample(name)[..], more].concat());
+                assert_eq!(same.size, whole.size, "{name}");
+                assert_eq!(same.frames(), whole.frames(), "{name}");
+                assert_eq!(row(&same, 3), row(&whole, 3), "{name}");
+                let gain = |p: &Picture| p.gain.as_ref()?.stops(ask.stop).map(|_| ());
+                assert_eq!(gain(&same), gain(&whole), "{name}");
+            }
+            // One that ends within its pixels is still told apart.
+            let mut cut = sample(name);
+            cut.truncate(cut.len() - 1);
+            let error = read(Arc::new(cut), &ask).err().unwrap().to_string();
+            assert!(error.contains("unexpected end"), "{name}: {error}");
+        }
     }
 
     #[test]
