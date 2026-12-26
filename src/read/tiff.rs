@@ -509,27 +509,7 @@ impl<'a> Frame<'a> {
         let rows = out.par_chunks_exact_mut(self.row()).take(rows);
         rows.with_min_len(least).for_each(|row| {
             match (self.predictor, self.bits) {
-                (2, 8) => {
-                    for i in step..row.len() {
-                        row[i] = row[i].wrapping_add(row[i - step]);
-                    }
-                }
-                (2, 16) if step == 3 => {
-                    // The usual photo, worth its own loop.
-                    let (row, _) = row.as_chunks_mut::<6>();
-                    let mut sum = [0u16; 3];
-                    for p in row {
-                        let get = |i: usize| {
-                            let v = u16::from_le_bytes([p[i], p[i + 1]]);
-                            if swap { v.swap_bytes() } else { v }
-                        };
-                        let add = [get(0), get(2), get(4)];
-                        for c in 0..3 {
-                            sum[c] = sum[c].wrapping_add(add[c]);
-                            [p[c * 2], p[c * 2 + 1]] = sum[c].to_le_bytes();
-                        }
-                    }
-                }
+                (2, 8) => add::<1>(row, step, false, |[a], [b]| [a.wrapping_add(b)]),
                 (2, 16) => add::<2>(row, step, swap, |a, b| {
                     u16::from_le_bytes(a)
                         .wrapping_add(u16::from_le_bytes(b))
@@ -548,9 +528,7 @@ impl<'a> Frame<'a> {
                 (3, 16 | 24 | 32 | 64) => {
                     // Floats go byte by byte: all the highest first, each the
                     // step from the byte before.
-                    for i in step..row.len() {
-                        row[i] = row[i].wrapping_add(row[i - step]);
-                    }
+                    add::<1>(row, step, false, |[a], [b]| [a.wrapping_add(b)]);
                     let each = self.bits as usize / 8;
                     let count = row.len() / each;
                     let from = row.to_vec();
@@ -824,12 +802,34 @@ fn add<const B: usize>(
     swap: bool,
     sum: impl Fn([u8; B], [u8; B]) -> [u8; B],
 ) {
+    // The last ones at hand: from memory, each would have to wait for the one
+    // before to get there.
+    fn by<const B: usize, const N: usize>(
+        row: &mut [[u8; B]],
+        sum: impl Fn([u8; B], [u8; B]) -> [u8; B],
+    ) {
+        let mut last = [[0; B]; N];
+        for pixel in row.as_chunks_mut::<N>().0 {
+            for (last, v) in last.iter_mut().zip(pixel) {
+                *last = sum(*last, *v);
+                *v = *last;
+            }
+        }
+    }
     let (row, _) = row.as_chunks_mut::<B>();
     if swap {
         row.iter_mut().for_each(|v| v.reverse());
     }
-    for i in step..row.len() {
-        row[i] = sum(row[i], row[i - step]);
+    match step {
+        1 => by::<B, 1>(row, sum),
+        2 => by::<B, 2>(row, sum),
+        3 => by::<B, 3>(row, sum),
+        4 => by::<B, 4>(row, sum),
+        _ => {
+            for i in step..row.len() {
+                row[i] = sum(row[i], row[i - step]);
+            }
+        }
     }
 }
 
@@ -931,6 +931,37 @@ fn palette(
 #[cfg(test)]
 mod tests {
     use super::super::trial;
+    use super::*;
+
+    #[test]
+    fn steps_add_up_to_the_samples_they_were_made_of() {
+        for step in 1..=6 {
+            for count in [0, 1, step, 5 * step, 700 * step] {
+                let samples: Vec<u16> = (0..count).map(|i| (i * 40_503 + i / 3) as u16).collect();
+                let steps = |i: usize| match i.checked_sub(step) {
+                    Some(before) => samples[i].wrapping_sub(samples[before]),
+                    None => samples[i],
+                };
+                for swap in [false, true] {
+                    let bytes = |v: u16| {
+                        if swap {
+                            v.to_be_bytes()
+                        } else {
+                            v.to_le_bytes()
+                        }
+                    };
+                    let mut row: Vec<u8> = (0..count).flat_map(|i| bytes(steps(i))).collect();
+                    add::<2>(&mut row, step, swap, |a, b| {
+                        u16::from_le_bytes(a)
+                            .wrapping_add(u16::from_le_bytes(b))
+                            .to_le_bytes()
+                    });
+                    let want: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    assert!(row == want, "{step} {count} {swap}");
+                }
+            }
+        }
+    }
 
     /// A file of 8 bit samples, three a pixel, with its strips one after the
     /// other at its end.
