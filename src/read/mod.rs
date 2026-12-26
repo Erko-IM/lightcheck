@@ -13,6 +13,7 @@ mod dicom;
 mod dpx;
 mod dwa;
 mod exr;
+mod fax;
 mod film;
 mod filters;
 mod fits;

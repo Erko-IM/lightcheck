@@ -6,6 +6,7 @@
 //! read, and a compressed one decodes straight into place.
 
 use super::convert::{self, Way};
+use super::fax::{Rows, unpack};
 use super::{Ask, Error, believable, broken, inflate, lzw, room};
 use crate::color::{Kind, Source, Table};
 use crate::exif;
@@ -207,6 +208,8 @@ struct Frame<'a> {
     planes: bool,
     /// Bits of a byte come lowest first.
     reversed: bool,
+    /// Rows of a fax may be said by how they differ from the one above.
+    beside: bool,
     tiled: bool,
     chunk: [usize; 2],
     offsets: Arc<[u64]>,
@@ -259,6 +262,7 @@ impl<'a> Frame<'a> {
             predictor: page.whole_or(317, 1),
             planes: page.whole_or(284, 1) == 2 && channels > 1,
             reversed: page.whole_or(266, 1) == 2,
+            beside: page.whole_or(292, 0) & 1 == 1,
             tiled,
             chunk,
             offsets: page.wholes(offsets).into(),
@@ -681,7 +685,7 @@ impl<'a> Frame<'a> {
                 return;
             }
             let to = &mut out[y * row..][..row];
-            // Set bits are black, which is what 0 means below.
+            // What the codes call black is a 1, whatever that stands for here.
             for (x, color) in fax::decoder::pels(line, width).enumerate() {
                 if color == fax::Color::Black {
                     to[x / 8] |= 0x80 >> (x % 8);
@@ -693,12 +697,16 @@ impl<'a> Frame<'a> {
             4 => {
                 fax::decoder::decode_g4(from.iter().copied(), width, Some(rows as u16), &mut put);
             }
-            _ => {
-                fax::decoder::decode_g3(from.iter().copied(), &mut put);
+            how => {
+                let how = match how {
+                    2 => Rows::Bare,
+                    _ if self.beside => Rows::Either,
+                    _ => Rows::Marked,
+                };
+                if unpack(from, width, how, rows, &mut put) == 0 {
+                    return Err(broken("its fax data is wrong"));
+                }
             }
-        }
-        if self.photometric != WHITE_IS_ZERO {
-            out.iter_mut().for_each(|b| *b = !*b);
         }
         Ok(())
     }
@@ -930,8 +938,78 @@ fn palette(
 
 #[cfg(test)]
 mod tests {
-    use super::super::trial;
+    use super::super::{fax::tests as fax, trial};
     use super::*;
+    use crate::exif::{Block, Value};
+
+    fn long(value: u32) -> Value {
+        Value::Plain {
+            kind: 4,
+            count: 1,
+            bytes: value.to_le_bytes().into(),
+        }
+    }
+
+    /// A file of greys in one strip, with `more` tags, or in place of those it
+    /// would have.
+    fn one(size: [u32; 2], strip: &[u8], more: Vec<(u16, Value)>) -> Vec<u8> {
+        let [width, height] = size.map(long);
+        let mut tags = vec![
+            (256, width),
+            (257, height),
+            (258, long(8)),
+            (259, long(1)),
+            (262, long(1)),
+            (273, long(8)),
+            (279, long(strip.len() as u32)),
+        ];
+        tags.retain(|(tag, _)| more.iter().all(|(other, _)| tag != other));
+        tags.extend(more);
+        let mut out = [b"II\x2a\0\0\0\0\0", strip].concat();
+        out.resize(out.len().next_multiple_of(2), 0);
+        let at = (out.len() as u32).to_le_bytes();
+        out[4..8].copy_from_slice(&at);
+        Block(tags).write(&mut out);
+        out
+    }
+
+    #[test]
+    fn a_fax_is_black_on_white_or_the_other_way_round_as_it_says() {
+        let rows = fax::page(203, 40);
+        let marked = fax::packed(&rows, Rows::Marked);
+        let all = [
+            (2, 0, fax::packed(&rows, Rows::Bare)),
+            (3, 0, marked),
+            (3, 1, fax::packed(&rows, Rows::Either)),
+            (4, 0, {
+                let mut to = ::fax::encoder::Encoder::new(::fax::VecWriter::new());
+                for row in &rows {
+                    let colors = row.iter().map(|&black| match black {
+                        true => ::fax::Color::Black,
+                        false => ::fax::Color::White,
+                    });
+                    to.encode_line(colors, 203).unwrap();
+                }
+                to.finish().unwrap().finish()
+            }),
+        ];
+        for (packing, options, strip) in all {
+            for white in [0, 1] {
+                let tags = [(258, 1), (259, packing), (262, white), (292, options)];
+                let tags = tags.map(|(tag, value)| (tag, long(value)));
+                let picture = trial::picture(one([203, 40], &strip, tags.into()), "tif", 0);
+                let black = u16::from(white == 1);
+                let want = rows.concat().into_iter();
+                let want: Vec<u16> = want
+                    .map(|dark| if dark { black } else { 1 - black })
+                    .collect();
+                assert!(
+                    trial::numbers(&picture) == want,
+                    "{packing} {options} {white}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn steps_add_up_to_the_samples_they_were_made_of() {
