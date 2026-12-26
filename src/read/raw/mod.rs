@@ -16,7 +16,7 @@ mod mosaic;
 mod preview;
 mod tone;
 
-use super::{Ask, Error, broken, jpeg};
+use super::{Ask, Error, believable, broken, jpeg};
 use crate::color::{Named, Source};
 use crate::exif::{self, Block, Facts, Value};
 use crate::picture::{About, Picture, Turn};
@@ -119,8 +119,9 @@ pub fn early(bytes: &[u8], ask: &Ask) -> Option<Picture> {
 
 pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let raw = FlashRaw::open(&bytes[..]).map_err(broken)?;
-    let ((size, full), short) = develop::develop(&raw, &bytes, ask)?;
     let info = raw.frame_info();
+    believable([info.width, info.height].map(|v| v as usize), bytes.len())?;
+    let ((size, full), short) = develop::develop(&raw, &bytes, ask)?;
     // Those `flashraw` makes colours of come out square already, but for a
     // DNG's that have their colours.
     let square = match info.cfa {
@@ -313,6 +314,39 @@ fn exif(raw: &FlashRaw) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_small_file_is_not_taken_for_a_huge_picture() {
+        let plain = |kind: u16, count: usize, bytes: &[u8]| Value::Plain {
+            kind,
+            count,
+            bytes: bytes.to_vec(),
+        };
+        let long = |value: u32| plain(4, 1, &value.to_le_bytes());
+        let file = Block(vec![
+            (256, long(12_000)),
+            (257, long(9_000)),
+            (258, Value::short(16)),
+            (259, Value::short(1)),
+            (262, Value::short(32803)),
+            (273, long(8)),
+            (277, Value::short(1)),
+            (278, long(9_000)),
+            (279, long(12_000 * 9_000 * 2)),
+            (33421, plain(3, 2, &[2, 0, 2, 0])),
+            (33422, plain(1, 4, &[0, 1, 1, 2])),
+            (50706, plain(1, 4, &[1, 4, 0, 0])),
+        ])
+        .file();
+        let ask = Ask {
+            page: 0,
+            untagged: Named::Srgb,
+            stop: &AtomicBool::new(false),
+        };
+        let said = broken("it says it is 12000 by 9000 pixels");
+        assert_eq!(read(Arc::new(file), &ask).err(), Some(said));
+    }
 
     #[test]
     fn a_raw_file_is_told_from_a_tiff_by_its_mark() {
