@@ -26,6 +26,11 @@ const SIDE: usize = TILE + 2 * AROUND;
 const ROOM: usize = 512 << 20;
 /// From this many screen pixels per picture pixel on, pixels show as squares.
 const SQUARES: f64 = 4.0;
+/// As many of a picture's pixels as the filter takes for one step of the
+/// screen's. A picture for which that would be more is a few dots by then, and
+/// a card that takes too long over a single pixel is reset, with all that other
+/// programs have on it.
+const FURTHEST: f64 = 16.0;
 
 /// How colours leave for the screen.
 #[derive(Clone)]
@@ -832,7 +837,7 @@ fn tile_data(
     let reach = if place.scale == 1.0 || squares {
         0.0
     } else {
-        1.0 / (place.scale * (1u64 << level) as f64)
+        (1.0 / (place.scale * (1u64 << level) as f64)).min(FURTHEST)
     };
     TileData {
         place: [
@@ -1106,4 +1111,43 @@ pub fn in_time(painter: &mut Painter, scene: &Scene, patience: Duration) -> (Vec
     let rows = bytes.chunks_exact(row as usize);
     let rows = rows.flat_map(|r| &r[..(width * pixel) as usize]);
     (rows.copied().collect(), done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::{Named, Source};
+    use crate::picture::{About, Full, Level};
+    use crate::view::{Frame, View};
+
+    #[test]
+    fn however_small_a_picture_is_shown_a_pixel_takes_in_only_so_many() {
+        for size in [[512, 512], [1, 512], [4000, 3]] {
+            let light = vec![Default::default(); size[0] * size[1]];
+            let full = Full::Light(Level { size, light });
+            let source = Source::named(Named::Srgb);
+            let picture = Picture::new(size, source, full, About::default());
+            // The second is what a panel can leave of a narrow window.
+            for window in [[1920, 1033], [1, 240]] {
+                let [w, h] = window.map(f64::from);
+                let frame = Frame {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h,
+                };
+                let mut view = View::default();
+                let place = view.place(size, picture.turn, frame);
+                view.zoom_to(0.0, [0.0; 2], place, frame);
+                let place = view.place(size, picture.turn, frame);
+                let level = best_level(&picture, place.scale);
+                let keys = in_sight(&picture, 1, level, place, window);
+                assert!(!keys.is_empty());
+                for key in keys {
+                    let tile = tile_data(&picture, key, [1; 2], place, window);
+                    assert!(tile.reach > 1.0 && tile.reach <= 16.0, "{}", tile.reach);
+                }
+            }
+        }
+    }
 }
