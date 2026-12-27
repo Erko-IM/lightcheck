@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use sheet::Sheet;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -483,7 +484,6 @@ pub fn convert(
         return Err("stopped".into());
     }
     let bytes = Arc::new(bytes);
-    check(&bytes, &sheet, kind, plan, &ask)?;
     let folder = work.folder.as_deref().or(from.parent());
     let folder = folder.unwrap_or(Path::new("."));
     let folder = if folder.as_os_str().is_empty() {
@@ -491,8 +491,16 @@ pub fn convert(
     } else {
         folder
     };
-    let path =
-        keep(folder, name, kind.end, &bytes).map_err(|e| format!("{}: {e}", folder.display()))?;
+    // A disk takes about as long for a large file as reading it back does.
+    let part = std::thread::scope(|threads| {
+        let part = threads.spawn(|| Part::write(folder, &bytes));
+        check(&bytes, &sheet, kind, plan, &ask)?;
+        let part = part.join().unwrap_or_else(|panic| resume_unwind(panic));
+        part.map_err(|e| format!("{}: {e}", folder.display()))
+    })?;
+    let path = part
+        .keep(name, kind.end)
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
     Ok(Some((path, left_out)))
 }
 
@@ -551,10 +559,16 @@ fn check(
     // Through a profile's tables there is no way back to the very same values.
     let exact = matches!(back.full(), Full::Coded(..));
     if exact && !kind.loses(plan) && kind.colors != Colors::Light && sheet.bits <= 16 {
-        let again = Sheet::back(&back, &same, kind, ask.stop)?;
-        let comparable = again.bits == sheet.bits && again.channels == sheet.channels;
-        let mut frames = again.frames().zip(sheet.frames());
-        if comparable && !frames.all(|(new, old)| new.samples == old.samples) {
+        let same = match sheet.is_in(&back) {
+            Some(same) => same,
+            None => {
+                let again = Sheet::back(&back, &same, kind, ask.stop)?;
+                let comparable = again.bits == sheet.bits && again.channels == sheet.channels;
+                let mut frames = again.frames().zip(sheet.frames());
+                !comparable || frames.all(|(new, old)| new.samples == old.samples)
+            }
+        };
+        if !same {
             return Err("the new file reads back different".into());
         }
     }
@@ -581,32 +595,40 @@ fn flush(file: &fs::File) -> std::io::Result<()> {
     done
 }
 
-/// Puts a new file under a name nothing has yet. It shows up there whole.
-fn keep(folder: &Path, stem: &str, end: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    // Of its own for each, as IMG_1.CR2 and IMG_1.JPG convert side by side,
-    // and without the picture's name, which may be as long as names can be.
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let part = folder.join(format!(".lightcheck-{}-{count}.part", std::process::id()));
-    let written = fs::File::create(&part).and_then(|mut file| {
+/// A new file, whole and on the disk, but not under its name yet. It is gone
+/// again unless it is kept.
+struct Part(PathBuf);
+
+impl Part {
+    fn write(folder: &Path, bytes: &[u8]) -> std::io::Result<Part> {
+        // Of its own for each, as IMG_1.CR2 and IMG_1.JPG convert side by side,
+        // and without the picture's name, which may be as long as names can be.
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let part = folder.join(format!(".lightcheck-{}-{count}.part", std::process::id()));
+        let part = Part(part);
+        let mut file = fs::File::create(&part.0)?;
         file.write_all(bytes)?;
-        flush(&file)
-    });
-    let result = written.and_then(|()| {
+        flush(&file)?;
+        Ok(part)
+    }
+
+    /// Puts it under a name nothing has yet. It shows up there whole.
+    fn keep(self, stem: &str, end: &str) -> std::io::Result<PathBuf> {
         for i in 1.. {
             let name = if i == 1 {
                 format!("{stem}.{end}")
             } else {
                 format!("{stem} {i}.{end}")
             };
-            let path = folder.join(name);
+            let path = self.0.with_file_name(name);
             // Made only if it isn't there, it keeps others off the name.
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
                     // Windows renames over a file that's open on some disks
                     // only, and on a memory card not.
                     drop(file);
-                    return fs::rename(&part, &path)
+                    return fs::rename(&self.0, &path)
                         .inspect_err(|_| {
                             let _ = fs::remove_file(&path);
                         })
@@ -617,16 +639,23 @@ fn keep(folder: &Path, stem: &str, end: &str, bytes: &[u8]) -> std::io::Result<P
             }
         }
         unreachable!("names don't run out")
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(&part);
     }
-    result
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        // One that was kept isn't here any more.
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keep(folder: &Path, stem: &str, end: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        Part::write(folder, bytes)?.keep(stem, end)
+    }
 
     #[test]
     fn a_new_file_never_takes_anothers_name() {
@@ -649,6 +678,54 @@ mod tests {
             "nothing half-written stays behind"
         );
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_that_is_not_kept_leaves_nothing_behind() {
+        let folder = std::env::temp_dir().join(format!("lightcheck-part-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let there = || fs::read_dir(&folder).unwrap().count();
+        let part = Part::write(&folder, b"new").unwrap();
+        assert_eq!(there(), 1);
+        drop(part);
+        assert_eq!(there(), 0);
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(Part::write(&folder, b"new").is_err());
+    }
+
+    #[test]
+    fn a_single_wrong_value_in_a_new_file_is_found() {
+        let stop = AtomicBool::new(false);
+        let ask = Ask {
+            page: 0,
+            untagged: Named::Srgb,
+            stop: &stop,
+        };
+        let size = [40, 30];
+        for kind in KINDS.iter().filter(|kind| kind.colors != Colors::Light) {
+            let plan = trial::plan(kind.id, true);
+            if kind.loses(&plan) || kind.id == "ico" {
+                continue;
+            }
+            for depth in kind.depths.iter().filter(|depth| **depth != Depth::Float) {
+                for channels in [1, 3, 4] {
+                    if channels == 1 && !kind.gray || channels == 4 && !kind.alpha {
+                        continue;
+                    }
+                    let mut sheet = trial::sheet(size, channels, depth.bits(), |i| i * 977);
+                    let bytes = Arc::new((kind.encode)(&sheet, &plan, &stop).unwrap());
+                    check(&bytes, &sheet, kind, &plan, &ask).unwrap();
+                    match &mut sheet.samples {
+                        sheet::Samples::Eight(all) => *all.last_mut().unwrap() ^= 1,
+                        sheet::Samples::Sixteen(all) => *all.last_mut().unwrap() ^= 1,
+                        sheet::Samples::Float(_) => {}
+                    }
+                    let found = check(&bytes, &sheet, kind, &plan, &ask);
+                    let name = kind.name;
+                    assert!(found.is_err(), "{name} {depth:?} {channels}");
+                }
+            }
+        }
     }
 
     #[test]

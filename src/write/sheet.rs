@@ -228,6 +228,46 @@ impl Sheet {
         self.size[0] * self.channels
     }
 
+    /// Whether a picture and those after it have the very values of this one
+    /// and of those after it. `None` if theirs aren't stored in the same way,
+    /// and have to be made alike first.
+    pub fn is_in(&self, picture: &Picture) -> Option<bool> {
+        let frames = (0..picture.frames()).map(|i| picture.frame(i));
+        let mut pairs = Vec::new();
+        for (sheet, frame) in self.frames().zip(frames) {
+            let Full::Coded(coded, _) = frame.full() else {
+                return None;
+            };
+            let deep = matches!(sheet.samples, Samples::Sixteen(_));
+            let alike = frame.size == sheet.size
+                && frame.turn == Turn::default()
+                && frame.bits == sheet.bits
+                && coded.channels == sheet.channels
+                && coded.alpha == [Alpha::None, Alpha::Straight][usize::from(sheet.channels == 4)]
+                && deep == (coded.sample != Sample::U8);
+            if !alike {
+                return None;
+            }
+            pairs.push((sheet, coded));
+        }
+        let same = |(sheet, coded): (&Sheet, &Coded)| {
+            let row = sheet.row() * coded.sample.bytes();
+            let rows = sheet.samples.bytes().par_chunks_exact(row).enumerate();
+            rows.with_min_len(16).all(|(y, own)| {
+                let raw = coded.raw(0, y, sheet.size[0]);
+                if coded.sample != Sample::U16Swapped {
+                    return raw == own;
+                }
+                let twos = raw.as_chunks().0.iter().zip(own.as_chunks().0);
+                let differ = |all: u16, (raw, own): (&[u8; 2], &[u8; 2])| {
+                    all | u16::from_be_bytes(*raw) ^ u16::from_le_bytes(*own)
+                };
+                twos.fold(0, differ) == 0
+            })
+        };
+        Some(pairs.into_iter().all(same))
+    }
+
     /// Most formats' encoders take one of these.
     pub fn eight(&self) -> Result<&[u8], String> {
         match &self.samples {
