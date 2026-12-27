@@ -1986,17 +1986,14 @@ impl App {
         };
         let act = match key {
             Pressed::Named(named) => match named {
-                NamedKey::Space if core.ui.chooses() && repeat => return None,
                 NamedKey::Space if core.ui.chooses() => Act::Choose,
                 NamedKey::ArrowRight
                 | NamedKey::ArrowDown
                 | NamedKey::Space
                 | NamedKey::BrowserForward => Act::Go(1),
-                // The key a Mac calls delete, with command as in Finder. Held
-                // down, it does nothing more.
-                NamedKey::Backspace if command && repeat => return None,
+                // The key a Mac calls delete, with command as in Finder.
                 NamedKey::Backspace if command => Act::Trash,
-                NamedKey::Delete if !repeat => Act::Trash,
+                NamedKey::Delete => Act::Trash,
                 NamedKey::ArrowLeft
                 | NamedKey::ArrowUp
                 | NamedKey::Backspace
@@ -2005,15 +2002,15 @@ impl App {
                 NamedKey::PageUp => App::page_or_go(core, -1),
                 NamedKey::Home => Act::First,
                 NamedKey::End => Act::Last,
-                NamedKey::Escape if !repeat => Act::Close,
-                NamedKey::F11 | NamedKey::Enter if !repeat => Act::FullScreen,
-                NamedKey::F1 if !repeat => Act::Keys,
+                NamedKey::Escape => Act::Close,
+                NamedKey::F11 | NamedKey::Enter => Act::FullScreen,
+                NamedKey::F1 => Act::Keys,
                 _ => return None,
             },
             Pressed::Character(text) => match (text.to_lowercase().as_str(), command) {
                 ("o", _) => Act::Open,
                 (",", true) | ("s", false) => Act::Settings,
-                ("?", _) if !repeat => Act::Keys,
+                ("?", _) => Act::Keys,
                 ("q" | "w", true) => Act::Leave,
                 #[cfg(target_os = "macos")]
                 ("m", true) => Act::Minimize,
@@ -2021,7 +2018,7 @@ impl App {
                 ("-", _) => Act::ZoomOut,
                 ("0", _) => Act::Fit,
                 ("1", _) => Act::FullSize,
-                ("f", _) if !repeat => Act::FullScreen,
+                ("f", _) => Act::FullScreen,
                 ("r", false) => Act::Rotate {
                     clockwise: !modifiers.shift_key(),
                 },
@@ -2030,12 +2027,15 @@ impl App {
                 ("g", false) => Act::Warn,
                 ("t", false) => Act::Pattern,
                 ("e", _) => Act::Convert,
-                ("c", true) if !repeat => Act::Copy,
+                ("c", true) => Act::Copy,
                 _ => return None,
             },
             _ => return None,
         };
-        Some(act)
+        // Held a little too long, a key does only what it does once: what it
+        // opens would be shut again, and a second picture in the bin.
+        let steps = matches!(act, Act::Go(_) | Act::Page(_) | Act::ZoomIn | Act::ZoomOut);
+        (steps || !repeat).then_some(act)
     }
 
     /// Through a file's own pictures while there are more, and then on.
@@ -3189,6 +3189,13 @@ mod tests {
                 let (modifiers, key) = pressed(by);
                 let act = App::meant(&core, modifiers, &key, false);
                 assert_eq!(act, way.act, "{by}");
+                // Held down, one that switches something doesn't do so again.
+                let goes_on = matches!(
+                    act,
+                    Some(Act::Go(_) | Act::Page(_) | Act::ZoomIn | Act::ZoomOut)
+                );
+                let act = App::meant(&core, modifiers, &key, true);
+                assert_eq!(act.is_some(), goes_on, "{by}");
             }
         }
         let named = ["Enter", "Space", "Backspace", "F1", "F2", "F5", "F11"].map(String::from);
