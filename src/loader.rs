@@ -4,7 +4,7 @@
 use crate::color::Named;
 use crate::memory;
 use crate::picture::Picture;
-use crate::read::{Ask, Error, Input};
+use crate::read::{self, Ask, Error, Input};
 use crate::report;
 use crate::unpack;
 use std::collections::HashMap;
@@ -62,6 +62,9 @@ struct State {
     rushes: bool,
     /// How many files are being read from the disk right now.
     reading: usize,
+    /// Those that would have to be fetched from somewhere first, which only
+    /// being asked for is worth.
+    away: Vec<Key>,
     untagged: Named,
     running: HashMap<Key, Arc<AtomicBool>>,
     done: HashMap<Key, Loaded>,
@@ -79,6 +82,7 @@ struct Shared {
     changed: Condvar,
     count: AtomicU64,
     wake: Box<dyn Fn() + Send + Sync>,
+    is_away: fn(&Path) -> bool,
 }
 
 pub struct Loader {
@@ -93,10 +97,19 @@ pub fn let_go(pictures: impl Send + 'static) {
 impl Loader {
     /// `wake` is called, from any thread, each time a picture is there.
     pub fn new(untagged: Named, wake: impl Fn() + Send + Sync + 'static) -> Loader {
+        Loader::with(untagged, wake, read::is_away)
+    }
+
+    fn with(
+        untagged: Named,
+        wake: impl Fn() + Send + Sync + 'static,
+        is_away: fn(&Path) -> bool,
+    ) -> Loader {
         let state = State {
             wanted: Vec::new(),
             rushes: false,
             reading: 0,
+            away: Vec::new(),
             untagged,
             running: HashMap::new(),
             done: HashMap::new(),
@@ -110,6 +123,7 @@ impl Loader {
             changed: Condvar::new(),
             count: AtomicU64::new(1),
             wake: Box::new(wake),
+            is_away,
         });
         for i in 0..THREADS {
             let shared = Arc::clone(&shared);
@@ -145,6 +159,7 @@ impl Loader {
             .collect();
         state.stamps.retain(|key, _| keys.contains(key));
         (state.wanted, state.rushes, state.stirred) = (keys, rushes, true);
+        state.away.clear();
         drop(state);
         self.look_again();
         let_go(gone);
@@ -234,7 +249,9 @@ impl State {
             .map(weight)
             .sum();
         let does = |early: &Loaded| self.rushes || moves(early);
-        let free = |key: &Key| free(key) && !self.done.get(key).is_some_and(does);
+        let free = |key: &Key| {
+            free(key) && !self.away.contains(key) && !self.done.get(key).is_some_and(does)
+        };
         let near = || self.wanted[1..].iter().find(|key| free(key)).cloned();
         (spare < SPARE && self.doubted.is_empty()).then(near)?
     }
@@ -273,6 +290,14 @@ impl Shared {
         if own && state.wanted.contains(key) {
             state.done.insert(key.clone(), loaded);
             (self.wake)();
+        }
+    }
+
+    /// Nobody reads this one any more, unless it was asked for again since.
+    fn over_with(&self, state: &mut State, key: &Key, stop: &Arc<AtomicBool>) {
+        let own = state.running.get(key);
+        if own.is_some_and(|running| Arc::ptr_eq(running, stop)) {
+            state.running.remove(key);
         }
     }
 
@@ -340,8 +365,21 @@ impl Shared {
                 continue;
             };
             let stop = Arc::new(AtomicBool::new(false));
+            let asked_for = state.wanted.first() == Some(&key);
             state.running.insert(key.clone(), Arc::clone(&stop));
             state.reading += 1;
+            if !asked_for {
+                drop(state);
+                let away = (self.is_away)(&key.path);
+                state = self.lock();
+                if away {
+                    self.over_with(&mut state, &key, &stop);
+                    state.away.push(key);
+                    state.reading -= 1;
+                    self.changed.notify_all();
+                    continue;
+                }
+            }
             let untagged = state.untagged;
             drop(state);
 
@@ -390,13 +428,7 @@ impl Shared {
                 self.put(&mut state, &key, &stop, loaded);
                 state.stamps.insert(key.clone(), stamp);
             }
-            if state
-                .running
-                .get(&key)
-                .is_some_and(|running| Arc::ptr_eq(running, &stop))
-            {
-                state.running.remove(&key);
-            }
+            self.over_with(&mut state, &key, &stop);
             self.changed.notify_all();
         }
     }
@@ -420,13 +452,18 @@ mod tests {
 
     impl Trial {
         fn new(name: &str) -> Trial {
+            Trial::with(name, read::is_away)
+        }
+
+        fn with(name: &str, is_away: fn(&Path) -> bool) -> Trial {
             let folder = format!("lightcheck-{name}-{}", std::process::id());
             let folder = std::env::temp_dir().join(folder);
             fs::create_dir_all(&folder).unwrap();
             let (send, news) = mpsc::channel();
-            let loader = Loader::new(Named::Srgb, move || {
+            let tell = move || {
                 let _ = send.send(());
-            });
+            };
+            let loader = Loader::with(Named::Srgb, tell, is_away);
             Trial {
                 loader,
                 news,
@@ -457,6 +494,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.folder);
         }
+    }
+
+    #[test]
+    fn a_file_that_would_have_to_be_fetched_is_read_only_once_it_is_asked_for() {
+        let is_away = |path: &Path| path.file_stem().is_some_and(|name| name == "away");
+        let trial = Trial::with("away", is_away);
+        let dot = b"P6 1 1 255\n\xff\0\0";
+        let [shown, away, near] =
+            ["shown.ppm", "away.ppm", "near.ppm"].map(|name| trial.write(name, dot));
+        let there = |loaded: &Loaded| matches!(loaded, Loaded::Picture(..));
+        trial
+            .loader
+            .want(vec![shown.clone(), away.clone(), near.clone()], false);
+        trial.wait(&near, there);
+        assert!(trial.loader.get(&away).is_none());
+        trial.loader.want(vec![away.clone(), near, shown], false);
+        trial.wait(&away, there);
     }
 
     fn sheet(size: [usize; 2]) -> Sheet {

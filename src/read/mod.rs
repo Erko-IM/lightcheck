@@ -398,11 +398,41 @@ pub fn known(path: &Path) -> bool {
     ends().any(|known| known.eq_ignore_ascii_case(end))
 }
 
+/// Whether all there is of a file is its name, as of those that OneDrive, iCloud
+/// and others keep on their own computers. Reading one has it fetched.
+pub fn is_away(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|about| only_named(&about))
+}
+
+fn only_named(about: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::*;
+        let away = FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        about.file_attributes() & away.0 != 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        /// SF_DATALESS, which libc doesn't have.
+        const DATALESS: u32 = 0x4000_0000;
+        about.st_flags() & DATALESS != 0
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = about;
+        false
+    }
+}
+
 /// By how the file starts, for one whose name doesn't end in anything, as
 /// those on the discs hospitals hand out.
 pub fn looks_known(path: &Path) -> bool {
     let mut start = Vec::new();
-    let found = std::fs::metadata(path).is_ok_and(|about| about.is_file())
+    let found = std::fs::metadata(path).is_ok_and(|about| about.is_file() && !only_named(&about))
         && File::open(path)
             .and_then(|file| file.take(1024).read_to_end(&mut start))
             .is_ok();
