@@ -73,6 +73,11 @@ echo "its window"
 LIGHTCHECK_EXE="$app/lightcheck.exe" "$window" --nocapture
 [ -e "$(dirname "$window")/window.png" ] || die "there was no screen to see it on"
 
+echo "how long it takes from its start to a picture, and each step on the way"
+for _ in 1 2 3 4 5; do
+	timeout 60 "$app/lightcheck.exe" --start testdata/jpeg-420.jpg || echo "it doesn't get there"
+done
+
 echo "converting"
 made=$(cygpath -m "$(mktemp -d)")
 "$app/lightcheck.exe" --convert png --to "$made" testdata/heic-tiles.heic
