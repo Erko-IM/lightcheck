@@ -110,9 +110,10 @@ fn image(
     };
     let mut config = Config::new().multithreaded(true);
     let form = if plan.lossless {
-        // It looks as far back for what comes again as at 75, but not as
-        // often, and finds as much.
-        config = config.lossless(true).exact(true).quality(51.0);
+        // From 26 on it looks 64 rows back for what comes again, which text
+        // needs. Looking further, and more often, takes twice as long for a
+        // file no smaller.
+        config = config.lossless(true).exact(true).quality(26.0);
         SampleForm::Argb
     } else {
         config = config.quality(plan.quality_by(SAME));
