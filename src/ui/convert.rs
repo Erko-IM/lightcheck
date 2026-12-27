@@ -1,9 +1,9 @@
 //! Converting the picture on the screen, all in its folder, or some of them.
 
 use super::settings::{pick, space, title};
-use super::{QUIET, State, icons};
+use super::{QUIET, State, icons, keys};
 use crate::app::{Act, Core};
-use crate::convert::Batch;
+use crate::convert::{Batch, Done};
 use crate::files;
 use crate::settings::Space;
 use crate::write::sheet::{fitted, own_space, raw_space};
@@ -424,6 +424,29 @@ fn running(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {
     }
 }
 
+/// What came of a batch, in a line.
+pub fn outcome(done: &Done) -> String {
+    let all = [
+        (done.made.len(), "saved"),
+        (done.left, "in that format already"),
+        (done.part.len(), "only in part"),
+        (done.failed.len(), "not converted"),
+    ];
+    let some = all.into_iter().filter(|(count, _)| *count > 0);
+    let some: Vec<String> = some.map(|(n, what)| format!("{n} {what}")).collect();
+    match &some[..] {
+        [] => "Nothing was converted".into(),
+        some if done.part.is_empty() && done.failed.is_empty() => {
+            format!("Converting is over: {}", some.join(", "))
+        }
+        some => format!(
+            "Converting is over: {}. The panel says why  ({})",
+            some.join(", "),
+            keys::of(&Act::Convert)
+        ),
+    }
+}
+
 fn result(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {
     let done = batch.done();
     ui.add_space(6.0);
@@ -482,6 +505,22 @@ fn result(ui: &mut Ui, batch: &Batch, acts: &mut Vec<Act>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_went_wrong_is_not_left_out() {
+        let file = |name: &str| (PathBuf::from(name), PathBuf::from(name));
+        let mut done = Done {
+            made: vec![file("1.png"), file("2.png")],
+            left: 1,
+            ..Done::default()
+        };
+        let all = "Converting is over: 2 saved, 1 in that format already";
+        assert_eq!(outcome(&done), all);
+        done.failed = vec![("3.png".into(), "no".into())];
+        let all = format!("{all}, 1 not converted. The panel says why  (E)");
+        assert_eq!(outcome(&done), all);
+        assert_eq!(outcome(&Done::default()), "Nothing was converted");
+    }
 
     #[test]
     fn with_shift_all_in_between_get_what_the_one_clicked_gets() {

@@ -16,7 +16,7 @@ use crate::files;
 use crate::settings::Space;
 use crate::view::{Frame as Room, Zoom};
 use convert::List;
-pub use convert::Which;
+pub use convert::{Which, outcome};
 use egui::epaint::text::{FallbackRequest, FontInsert, FontProvider};
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin,
@@ -89,6 +89,11 @@ impl Default for State {
 impl State {
     pub fn say(&mut self, message: String) {
         self.message = Some((message, Instant::now()));
+    }
+
+    #[cfg(test)]
+    pub fn said(&self) -> Option<&str> {
+        self.message.as_ref().map(|(text, _)| text.as_str())
     }
 
     /// Takes back what no longer holds.

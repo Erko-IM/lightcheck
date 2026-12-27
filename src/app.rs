@@ -821,6 +821,16 @@ impl Core {
         self.shown = Some(OnScreen::new(key, Arc::new(picture), 1));
     }
 
+    /// Says what came of a batch, once it is over, to those who have closed the
+    /// panel that has it.
+    fn tell(&mut self) {
+        if let Some(batch) = self.batch.as_ref().filter(|batch| batch.over())
+            && self.ui.side != Some(ui::Side::Convert)
+        {
+            self.ui.say(ui::outcome(&batch.done()));
+        }
+    }
+
     /// What there is to convert: the picture shown, those chosen, or all in the
     /// list but those made here from others in it.
     pub fn jobs(&self) -> Vec<Job> {
@@ -2421,6 +2431,7 @@ impl ApplicationHandler<Event> for App {
             }
             Event::Converted => {
                 self.core.remember();
+                self.core.tell();
                 let core = &self.core;
                 // Those next to the originals are now in the folder too.
                 if core.whole
@@ -2953,6 +2964,13 @@ mod tests {
             assert_eq!(batch.done().made.len(), 1, "{:?}", batch.done().failed);
             core.batch = Some(batch);
             core.remember();
+            // The panel says it, and the window where that is closed.
+            for (side, said) in [(Some(ui::Side::Convert), false), (None, true)] {
+                core.ui = ui::State::default();
+                (core.ui.which, core.ui.side) = (Which::All, side);
+                core.tell();
+                assert_eq!(core.ui.said() == Some("Converting is over: 1 saved"), said);
+            }
             std::fs::remove_file(from).unwrap();
         }
         std::fs::remove_dir_all(&folder).unwrap();
