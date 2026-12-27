@@ -2,16 +2,22 @@
 //! this one shows that what they draw gets to the screen.
 #![cfg(windows)]
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, HSTRING, PCWSTR};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 
 /// Asks for something again and again until it is there.
 fn wait<T>(seconds: u64, mut ask: impl FnMut() -> Option<T>) -> Option<T> {
@@ -195,6 +201,59 @@ fn deaf(program: u32) -> usize {
     all.iter().filter(|window| !answers(window)).count()
 }
 
+/// Hears of every window that is shown or hidden from now on, however short.
+struct Hears(HWINEVENTHOOK);
+
+/// Whether one was shown, and which.
+static HEARD: Mutex<Vec<(bool, usize)>> = Mutex::new(Vec::new());
+
+impl Hears {
+    fn new() -> Self {
+        unsafe extern "system" fn each(
+            _: HWINEVENTHOOK,
+            event: u32,
+            window: HWND,
+            object: i32,
+            _: i32,
+            _: u32,
+            _: u32,
+        ) {
+            if object == OBJID_WINDOW.0 {
+                let shown = event == EVENT_OBJECT_SHOW;
+                HEARD.lock().unwrap().push((shown, window.0 as usize));
+            }
+        }
+        HEARD.lock().unwrap().clear();
+        // Only a thread that has looked for a message is sent any.
+        // SAFETY: room for a message.
+        let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+        let (shown, hidden) = (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
+        // SAFETY: a function that stays, and it is told on this thread alone.
+        let hook = unsafe {
+            SetWinEventHook(shown, hidden, None, Some(each), 0, 0, WINEVENT_OUTOFCONTEXT)
+        };
+        assert!(!hook.is_invalid(), "nothing is heard");
+        Self(hook)
+    }
+
+    /// Each time this window was shown (`true`) or hidden, in turn.
+    fn of(&self, window: HWND) -> Vec<bool> {
+        let mut message = MSG::default();
+        // SAFETY: room for a message. What there is to hear comes along.
+        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {}
+        let heard = HEARD.lock().unwrap();
+        let of = heard.iter().filter(|(_, of)| *of == window.0 as usize);
+        of.map(|(shown, _)| *shown).collect()
+    }
+}
+
+impl Drop for Hears {
+    fn drop(&mut self) {
+        // SAFETY: what was set above.
+        let _ = unsafe { UnhookWinEvent(self.0) };
+    }
+}
+
 /// Whether there is anything of a window on the screen. One may be shown and
 /// be kept out of sight all the same.
 fn seen(window: HWND) -> bool {
@@ -233,6 +292,66 @@ fn press(window: HWND, key: usize, place: isize) {
 fn lightcheck() -> Command {
     let program = std::env::var_os("LIGHTCHECK_EXE");
     Command::new(program.unwrap_or(env!("CARGO_BIN_EXE_lightcheck").into()))
+}
+
+/// Started as Explorer starts what is double-clicked, which it tells to show its
+/// window as any other. Windows takes that for what a program says itself when it
+/// first shows one. Gone with the test, however that ends.
+struct DoubleClicked(PROCESS_INFORMATION);
+
+impl DoubleClicked {
+    fn new(file: &Path, data: &Path) -> Self {
+        let program = lightcheck().get_program().to_owned();
+        let line = format!("\"{}\" \"{}\"", program.display(), file.display());
+        let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        // In the order Windows wants them in.
+        let mut all: BTreeMap<OsString, OsString> = std::env::vars_os()
+            .map(|(name, value)| (name.to_ascii_uppercase(), value))
+            .collect();
+        all.insert("APPDATA".into(), data.into());
+        let mut variables = Vec::new();
+        for (name, value) in all {
+            variables.extend(name.encode_wide().chain([b'='.into()]));
+            variables.extend(value.encode_wide().chain([0]));
+        }
+        variables.push(0);
+        let how = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: SW_SHOWNORMAL.0 as u16,
+            ..Default::default()
+        };
+        let mut started = PROCESS_INFORMATION::default();
+        // SAFETY: a line to write in and variables, both of which end in a zero and
+        // live until the call is over, as do the others.
+        unsafe {
+            CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_UNICODE_ENVIRONMENT,
+                Some(variables.as_ptr().cast()),
+                PCWSTR::null(),
+                &raw const how,
+                &raw mut started,
+            )
+        }
+        .unwrap();
+        Self(started)
+    }
+}
+
+impl Drop for DoubleClicked {
+    fn drop(&mut self) {
+        // SAFETY: a program started above, and its thread.
+        unsafe {
+            let _ = TerminateProcess(self.0.hProcess, 1);
+            let _ = WaitForSingleObject(self.0.hProcess, 10_000);
+            let _ = (CloseHandle(self.0.hThread), CloseHandle(self.0.hProcess));
+        }
+    }
 }
 
 /// Gone with the test, however that ends.
@@ -370,14 +489,11 @@ fn a_window_is_first_seen_with_its_picture_in_it() {
             format!("[window]\nx = 40\ny = 40\nw = 600\nh = 400\nmaximized = {maximized}\n");
         let left = format!("depth = \"{depth}\"\n\n{window}");
         fs::write(folder.join("lightcheck").join("settings.toml"), left).unwrap();
-        let start = lightcheck()
-            .arg(folder.join("four.ppm"))
-            .env("APPDATA", &folder)
-            .spawn();
-        let app = App(start.unwrap());
+        let hears = Hears::new();
+        let app = DoubleClicked::new(&folder.join("four.ppm"), &folder);
         let began = Instant::now();
         let window = loop {
-            let all = windows_of(app.0.id());
+            let all = windows_of(app.0.dwProcessId);
             if let Some(window) = all.into_iter().find(|&window| seen(window)) {
                 break window;
             }
@@ -407,6 +523,9 @@ fn a_window_is_first_seen_with_its_picture_in_it() {
             }
             sleep(Duration::from_millis(1));
         }
+        // One that comes up empty for a moment and is hidden again may be gone
+        // before anybody looks.
+        assert_eq!(hears.of(window), [true], "{depth}, maximized: {maximized}");
     }
     let _ = fs::remove_dir_all(&folder);
 }

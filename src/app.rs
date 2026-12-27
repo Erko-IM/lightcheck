@@ -329,6 +329,9 @@ pub struct Core {
     /// The first look, while it is being drawn for a window yet to be made.
     #[cfg(windows)]
     sketch: Option<Sketching>,
+    /// The window was just made the one that keys go to, and will hear of it.
+    #[cfg(windows)]
+    fronted: bool,
 }
 
 impl Core {
@@ -373,6 +376,8 @@ impl Core {
             pointer: [0.0; 2],
             #[cfg(windows)]
             sketch: None,
+            #[cfg(windows)]
+            fronted: false,
         }
     }
 
@@ -716,7 +721,6 @@ impl Core {
             return None;
         }
         self.uncover(window);
-        times::step("a first look");
         Some(gpu::Glance { pixels, size })
     }
 
@@ -729,6 +733,9 @@ impl Core {
         if let Some(at) = crate::display::pointer(window) {
             self.pointer = at;
         }
+        times::step("a first look");
+        self.fronted |= crate::display::front(window);
+        times::step("in front of all others");
     }
 
     /// Waits for the first picture, until it has been so long that something else
@@ -1868,7 +1875,8 @@ impl App {
             .with_title(self.name())
             .with_theme(Some(Theme::Dark))
             .with_min_inner_size(LogicalSize::new(360.0, 240.0))
-            .with_visible(cfg!(target_os = "macos"));
+            .with_visible(cfg!(target_os = "macos"))
+            .with_active(!cfg!(windows));
         let mut screens: Vec<_> = events.available_monitors().collect();
         // AppKit may not have all of them, as one that mirrors another, and
         // winit panics over a full screen there.
@@ -1906,8 +1914,7 @@ impl App {
             wanted = wanted.with_inner_size(size).with_position(at);
             self.after = full.then_some((size, at, maximized));
         }
-        // On Windows, making it so shows it.
-        wanted = wanted.with_maximized(maximized && !full && !cfg!(windows));
+        wanted = wanted.with_maximized(maximized && !full);
         if full && !cfg!(windows) {
             // Where it isn't told, a Mac takes the screen that is being worked
             // on, and others the one that the window is on.
@@ -1954,12 +1961,13 @@ impl App {
         {
             crate::display::cover(&window, true);
             window.set_visible(true);
-            // One that is both has the size of neither.
+            // One that is maximized as well has the size of neither.
             if full {
                 window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-            } else if maximized {
+            } else if maximized && !window.is_maximized() {
                 window.set_maximized(true);
             }
+            times::step("shown, still out of sight");
         }
         #[cfg(windows)]
         if let Some(handle) = crate::display::handle(&window) {
@@ -2004,6 +2012,10 @@ impl App {
             // Before the driver is there, nothing else can be done.
             core.wait_for_first(|_| gpu::there());
             glance.replace(core.glance(&window));
+            // Whoever waits for a picture longer than that may press a key.
+            if glance.borrow().is_none() {
+                core.fronted |= crate::display::front(&window);
+            }
         }
         let early = gpu::early(&window);
         let (settings, display) = (core.settings.clone(), core.display.clone());
@@ -2655,7 +2667,8 @@ impl ApplicationHandler<Event> for App {
             // All of this was found out just now, for a window that nobody has
             // seen yet and that is to be.
             #[cfg(windows)]
-            WindowEvent::Focused(true) if self.covered.is_some() => {}
+            WindowEvent::Focused(true)
+                if std::mem::take(&mut self.core.fronted) || self.covered.is_some() => {}
             // The profile of a screen, or HDR, may have been switched in the
             // meantime.
             WindowEvent::Focused(true) => {

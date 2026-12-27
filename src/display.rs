@@ -371,7 +371,7 @@ pub use system::{
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
 #[cfg(windows)]
-pub use system::{cover, handle, most_bits, paint, pointer, settle};
+pub use system::{cover, front, handle, most_bits, paint, pointer, settle};
 
 #[cfg(windows)]
 mod system {
@@ -379,7 +379,7 @@ mod system {
     use crate::quick::Pixel;
     use std::sync::Arc;
     use windows::Win32::Devices::Display::*;
-    use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, POINT, RECT};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
     };
@@ -389,7 +389,10 @@ mod system {
     };
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::ColorSystem::GetICMProfileW;
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetClientRect, GetCursorPos, GetForegroundWindow, SetForegroundWindow,
+        WM_NCACTIVATE,
+    };
     use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
@@ -413,9 +416,36 @@ mod system {
         let size = size_of::<BOOL>() as u32;
         // SAFETY: a window, and a value of the size and the kind both take.
         unsafe {
+            if covered {
+                // Its title looks from the start as it does once it is in front.
+                DefWindowProcW(window, WM_NCACTIVATE, WPARAM(1), LPARAM(0));
+            }
             for what in whats {
                 let _ = DwmSetWindowAttribute(window, what, (&raw const value).cast(), size);
             }
+        }
+    }
+
+    /// Has the window be the one that keys go to. Says whether it wasn't and is now.
+    ///
+    /// Making it that takes Windows longer than all else about a window, so it
+    /// is shown without at first.
+    pub fn front(window: &Window) -> bool {
+        let Some(window) = handle(window) else {
+            return false;
+        };
+        // SAFETY: calls with a window or nothing.
+        unsafe {
+            if GetForegroundWindow() == window {
+                return false;
+            }
+            let _ = SetForegroundWindow(window);
+            // Windows has the say, as over someone at work elsewhere by now.
+            let is = GetForegroundWindow() == window;
+            if !is {
+                DefWindowProcW(window, WM_NCACTIVATE, WPARAM(0), LPARAM(0));
+            }
+            is
         }
     }
 
