@@ -156,7 +156,10 @@ fn run(files: Vec<PathBuf>) -> Result<(), String> {
     };
     let settings = settings::Settings::load();
     #[cfg(windows)]
-    gpu::begin(&settings);
+    {
+        gpu::begin(&settings);
+        display::begin(settings.window.as_ref());
+    }
     let events = EventLoop::<Event>::with_user_event()
         .build()
         .map_err(|e| format!("It can't open a window: {e}"))?;

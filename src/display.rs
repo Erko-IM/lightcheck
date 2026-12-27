@@ -53,15 +53,18 @@ impl Display {
         self
     }
 
-    /// What the screen is that a window is on, for later, with what the screen says of itself where nobody else
-    /// does: Windows is asked away from the window, which has other things to do
-    /// until it has answered.
+    /// What the screen is that a window is on, for later, with what the screen
+    /// says of itself where nobody else does: Windows is asked away from the
+    /// window, which has other things to do until it has answered, or was before
+    /// there was one.
     pub fn asked(window: &Window) -> impl FnOnce() -> Display + use<> {
         #[cfg(windows)]
         {
-            let window = system::handle(window).map(|window| window.0 as usize);
-            let answer = std::thread::spawn(move || system::all_of(window?, None));
-            move || answer.join().ok().flatten().unwrap_or_default()
+            let answer = system::screen_of(window).map(ahead::answer);
+            move || {
+                let answer = answer.and_then(|answer| answer.join().ok());
+                answer.flatten().unwrap_or_default()
+            }
         }
         #[cfg(not(windows))]
         {
@@ -78,8 +81,9 @@ impl Display {
         as_before: Option<Managed>,
         tell: impl FnOnce(Display) + Send + 'static,
     ) {
-        let window = system::handle(window).map(|window| window.0 as usize);
-        std::thread::spawn(move || window.and_then(|w| system::all_of(w, as_before)).map(tell));
+        if let Some(screen) = system::screen_of(window) {
+            std::thread::spawn(move || system::all_of(screen, as_before).map(tell));
+        }
     }
 
     /// Has Windows manage colour on the screen a window is on, for every app,
@@ -124,6 +128,42 @@ impl Display {
             .min_by(|a, b| far(a).total_cmp(&far(b)))
     }
 }
+
+/// What the screen is that the window is about to open on, asked while there is
+/// no window yet. Windows takes its time to answer, and what a picture looks
+/// like depends on it.
+#[cfg(windows)]
+mod ahead {
+    use super::{Display, system};
+    use crate::settings::Placed;
+    use std::sync::{Mutex, PoisonError};
+    use std::thread::{JoinHandle, spawn};
+
+    type Answer = JoinHandle<Option<Display>>;
+
+    static BEGUN: Mutex<Option<(usize, Answer)>> = Mutex::new(None);
+
+    pub fn begin(placed: Option<&Placed>) {
+        let middle = placed.map(|at| {
+            [(at.x, at.w), (at.y, at.h)].map(|(at, side)| at.saturating_add_unsigned(side / 2))
+        });
+        let screen = system::screen_at(middle.unwrap_or_default());
+        let begun = (screen, spawn(move || system::all_of(screen, None)));
+        *BEGUN.lock().unwrap_or_else(PoisonError::into_inner) = Some(begun);
+    }
+
+    /// What there is to know of this screen. What was asked ahead is good for one
+    /// window, as it may be something else by the next.
+    pub fn answer(screen: usize) -> Answer {
+        let begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match begun {
+            Some((of, answer)) if of == screen => answer,
+            _ => spawn(move || system::all_of(screen, None)),
+        }
+    }
+}
+#[cfg(windows)]
+pub use ahead::begin;
 
 #[cfg(target_os = "macos")]
 mod system {
@@ -349,8 +389,8 @@ mod system {
     }
 
     pub fn manage(window: &Window, on: bool) -> Result<(), String> {
-        let found = handle(window).and_then(screen);
-        let (_, info) = found.ok_or("Windows doesn't say which screen this is")?;
+        let found = screen_of(window).and_then(info);
+        let info = found.ok_or("Windows doesn't say which screen this is")?;
         let path = path(&info.szDevice).ok_or("Windows doesn't say what the screen is on")?;
         let state = SetWcgState {
             header: header::<SetWcgState>(
@@ -367,42 +407,51 @@ mod system {
         }
     }
 
-    /// The screen a window is on, or most of it.
-    fn screen(window: HWND) -> Option<(HMONITOR, MONITORINFOEXW)> {
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        // SAFETY: the window is alive, and `info` is a MONITORINFOEXW and says
-        // so by its size.
-        let (monitor, found) = unsafe {
-            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-            (monitor, GetMonitorInfoW(monitor, (&raw mut info).cast()))
-        };
-        found.as_bool().then_some((monitor, info))
+    /// The screen a window is on, or most of it, by the number that Windows and
+    /// any thread knows it by.
+    pub fn screen_of(window: &Window) -> Option<usize> {
+        let window = handle(window)?;
+        // SAFETY: the window is alive.
+        Some(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }.0 as usize)
     }
 
-    /// What there is to know of the screen of a window, which any thread may
-    /// ask, with what it says of itself where nobody else does. That takes
-    /// longer to find, and nothing is where colour is still managed `as_before`.
-    pub fn all_of(window: usize, as_before: Option<Managed>) -> Option<Display> {
-        let window = HWND(window as _);
-        let mut display = of_handle(window)?.titled();
+    /// The screen that this place is on, or else the main one.
+    pub fn screen_at([x, y]: [i32; 2]) -> usize {
+        // SAFETY: a call with nothing but numbers.
+        unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY) }.0 as usize
+    }
+
+    fn info(screen: usize) -> Option<MONITORINFOEXW> {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `info` is a MONITORINFOEXW and says so by its size, and Windows
+        // knows of a screen that is gone.
+        let found = unsafe { GetMonitorInfoW(HMONITOR(screen as _), (&raw mut info).cast()) };
+        found.as_bool().then_some(info)
+    }
+
+    /// What there is to know of a screen, which any thread may ask, with what it
+    /// says of itself where nobody else does. That takes longer to find, and
+    /// nothing is where colour is still managed `as_before`.
+    pub fn all_of(screen: usize, as_before: Option<Managed>) -> Option<Display> {
+        let mut display = of_screen(screen)?.titled();
         if as_before == Some(display.managed) {
             return None;
         }
         if display.unknown() {
-            display.primaries = primaries(window);
+            display.primaries = primaries(HMONITOR(screen as _));
         }
         Some(display)
     }
 
-    fn of_handle(window: HWND) -> Option<Display> {
-        let (monitor, info) = screen(window)?;
+    fn of_screen(screen: usize) -> Option<Display> {
+        let info = info(screen)?;
         let mut display = Display {
             profile: profile(&info.szDevice),
             ..Display::default()
         };
         if let Some(path) = path(&info.szDevice) {
-            describe(&path, monitor, &mut display);
+            describe(&path, HMONITOR(screen as _), &mut display);
         }
         Some(display)
     }
@@ -431,10 +480,8 @@ mod system {
             .map(|about| about.MaxLuminance)
     }
 
-    /// The red, green, blue and white of the screen a window is on, as xy, by
-    /// the screen's own account.
-    fn primaries(window: HWND) -> Option<[[f64; 2]; 4]> {
-        let (monitor, _) = screen(window)?;
+    /// The red, green, blue and white of a screen as xy, by its own account.
+    fn primaries(monitor: HMONITOR) -> Option<[[f64; 2]; 4]> {
         let said = about(monitor)?;
         let all = [
             said.RedPrimary,
