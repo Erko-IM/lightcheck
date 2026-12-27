@@ -64,10 +64,7 @@ impl Display {
         #[cfg(windows)]
         {
             let answer = system::screen_of(window).map(ahead::answer);
-            move || {
-                let answer = answer.and_then(|answer| answer.join().ok());
-                answer.flatten().unwrap_or_default()
-            }
+            move || answer.and_then(|answer| answer()).unwrap_or_default()
         }
         #[cfg(not(windows))]
         {
@@ -211,15 +208,28 @@ mod known {
 mod ahead {
     use super::{Display, known, system};
     use crate::settings::Placed;
-    use std::sync::{Mutex, PoisonError};
-    use std::thread::{JoinHandle, spawn};
+    use std::panic::catch_unwind;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::thread::spawn;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
 
-    type Answer = JoinHandle<Option<Display>>;
+    /// Set once Windows has answered.
+    type Answer = Arc<OnceLock<Option<Display>>>;
 
     static BEGUN: Mutex<Option<(usize, Answer)>> = Mutex::new(None);
+
+    fn ask(screen: usize) -> Answer {
+        let answer = Answer::default();
+        let to = Arc::clone(&answer);
+        spawn(move || {
+            // Whatever goes wrong, somebody waits for it.
+            let said = catch_unwind(|| about(screen));
+            let _ = to.set(said.ok().flatten());
+        });
+        answer
+    }
 
     pub fn begin(placed: Option<&Placed>) {
         // Before that, places are not where they are to an app that knows of
@@ -234,18 +244,23 @@ mod ahead {
             [(at.x, at.w), (at.y, at.h)].map(|(at, side)| at.saturating_add_unsigned(side / 2))
         });
         let screen = system::screen_at(middle.unwrap_or_default());
-        let begun = (screen, spawn(move || about(screen)));
-        *BEGUN.lock().unwrap_or_else(PoisonError::into_inner) = Some(begun);
+        *BEGUN.lock().unwrap_or_else(PoisonError::into_inner) = Some((screen, ask(screen)));
+    }
+
+    /// The one that was asked ahead, for whoever draws ahead.
+    pub fn expected() -> Option<impl FnOnce() -> Option<Display> + Send> {
+        let begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner);
+        let answer = Arc::clone(&begun.as_ref()?.1);
+        Some(move || answer.wait().clone())
     }
 
     /// What there is to know of this screen. What was asked ahead is good for one
     /// window, as it may be something else by the next.
-    pub fn answer(screen: usize) -> Answer {
+    pub fn answer(screen: usize) -> impl FnOnce() -> Option<Display> {
         let begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner).take();
-        match begun {
-            Some((of, answer)) if of == screen => answer,
-            _ => spawn(move || about(screen)),
-        }
+        let begun = begun.filter(|(of, _)| *of == screen);
+        let answer = begun.map_or_else(|| ask(screen), |(_, answer)| answer);
+        move || answer.wait().clone()
     }
 
     /// With what the screen said of itself some other time, if it ever did, as
@@ -263,7 +278,7 @@ mod ahead {
     }
 }
 #[cfg(windows)]
-pub use ahead::begin;
+pub use ahead::{begin, expected};
 
 #[cfg(target_os = "macos")]
 mod system {

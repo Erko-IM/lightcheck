@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -134,6 +136,23 @@ pub enum Act {
     Minimize,
 }
 
+/// The first look at a picture, and what it was drawn for.
+#[cfg(windows)]
+struct Sketch {
+    id: u64,
+    inside: ([u32; 2], f64),
+    place: Place,
+    display: Display,
+    pixels: Vec<quick::Pixel>,
+}
+
+/// One that is being drawn, for as long as there is somebody to look at it.
+#[cfg(windows)]
+struct Sketching {
+    done: mpsc::Receiver<Sketch>,
+    _wanted: Arc<()>,
+}
+
 /// The picture on the screen.
 pub struct OnScreen {
     pub key: Key,
@@ -162,6 +181,39 @@ impl OnScreen {
             frame: 0,
             since: Instant::now(),
         }
+    }
+
+    /// A window with it, as the processor draws it. `others` are read at the same
+    /// time.
+    #[cfg(windows)]
+    fn sketched(
+        &self,
+        place: Place,
+        wish: &Wish,
+        (size, scale): ([u32; 2], f64),
+        others: bool,
+    ) -> Option<Vec<quick::Pixel>> {
+        let (picture, _) = self.now();
+        let size = size.map(|v| v as usize);
+        let draws = || {
+            let look = gpu::look_at_first(wish, picture)?;
+            let pixels = quick::drawn(picture, place.of(picture.size), &look, size)?;
+            Some((look, pixels))
+        };
+        // The threads that everything shares are there already, and free unless
+        // there is more to read, be it the rest of what moves.
+        let more = others || self.stands_in() || !self.picture.stays.is_zero();
+        let (look, mut pixels) = if more {
+            draw::hands().install(draws)?
+        } else {
+            draws()?
+        };
+        let [r, g, b, _] = egui::Rgba::from(ui::LINE).to_array().map(f64::from);
+        for side in ui::sides(place.edges(), scale as f32) {
+            quick::fill(&mut pixels, size[0], &look, side, [r, g, b]);
+        }
+        times::step("the picture drawn by the processor");
+        Some(pixels)
     }
 
     /// Whether this is only one to look at until the real one is there.
@@ -274,6 +326,9 @@ pub struct Core {
     /// the screen yet.
     owed: isize,
     pub pointer: [f64; 2],
+    /// The first look, while it is being drawn for a window yet to be made.
+    #[cfg(windows)]
+    sketch: Option<Sketching>,
 }
 
 impl Core {
@@ -316,6 +371,8 @@ impl Core {
             batch: None,
             since: Instant::now(),
             pointer: [0.0; 2],
+            #[cfg(windows)]
+            sketch: None,
         }
     }
 
@@ -591,35 +648,70 @@ impl Core {
         loaded.is_some_and(|loaded| self.put(key, loaded))
     }
 
+    /// Has the first look drawn for a window that is still being made, by how
+    /// large the last one was. It is of no use if this one isn't.
+    #[cfg(windows)]
+    fn sketch(&self, placed: Option<Placed>) -> Option<Sketching> {
+        // No screen is larger, whatever somebody wrote into the settings.
+        let fits = |(size, _): &([u32; 2], f64)| size.iter().all(|&side| side <= 16384);
+        let inside = placed?.inside.filter(fits).filter(|_| !self.full_screen)?;
+        let (key, screen) = (self.asked.clone()?, crate::display::expected()?);
+        let view = self.first_view(&key);
+        let frame = self.frame(inside.0, inside.1);
+        let (settings, others) = (self.settings.clone(), self.files.len() > 1);
+        let coming = self.loader.coming(key.clone());
+        let (tell, done) = mpsc::channel();
+        let _wanted = Arc::new(());
+        let wanted = Arc::downgrade(&_wanted);
+        // Its pixels are sent, as Windows may hold up the end of a thread for as
+        // long as it loads a library.
+        std::thread::spawn(move || {
+            let (Loaded::Early(picture, id) | Loaded::Picture(picture, id)) = coming()? else {
+                return None;
+            };
+            wanted.upgrade()?;
+            let on = OnScreen::new(key, picture, id);
+            let display = screen()?;
+            let wish = Wish {
+                settings: &settings,
+                display: &display,
+                full_screen: false,
+            };
+            let place = view.place(on.size(), on.picture.turn, frame);
+            let pixels = on.sketched(place, &wish, inside, others)?;
+            tell.send(Sketch {
+                id: on.id,
+                inside,
+                place,
+                display,
+                pixels,
+            })
+            .ok()
+        });
+        Some(Sketching { done, _wanted })
+    }
+
     /// Puts the picture in the window by itself, before there is anything else to
     /// draw it with.
     #[cfg(windows)]
     fn glance(&mut self, window: &Window) -> Option<gpu::Glance> {
         self.arrived();
-        let size: [u32; 2] = window.inner_size().into();
-        let scale = window.scale_factor();
-        let place = self.place(self.frame(size, scale))?;
-        let (picture, _) = self.shown.as_ref()?.now();
-        let (sides, wish) = (size.map(|v| v as usize), self.wish());
-        let draws = || {
-            let look = gpu::look_at_first(&wish, picture)?;
-            let pixels = quick::drawn(picture, place.of(picture.size), &look, sides)?;
-            Some((look, pixels))
+        let on = self.shown.as_ref()?;
+        let inside: ([u32; 2], f64) = (window.inner_size().into(), window.scale_factor());
+        let place = self.place(self.frame(inside.0, inside.1))?;
+        let ahead = self
+            .sketch
+            .take()
+            .and_then(|sketch| sketch.done.recv().ok());
+        let fits = |sketch: &Sketch| {
+            (sketch.id, sketch.inside, sketch.place) == (on.id, inside, place)
+                && sketch.display == self.display
         };
-        // The threads that everything shares are there already, and free unless
-        // there is more to read.
-        let reads = self.files.len() > 1 || self.shown.as_ref().is_some_and(OnScreen::stands_in);
-        let drawn = if reads {
-            draw::hands().install(draws)
-        } else {
-            draws()
+        let pixels = match ahead.filter(fits) {
+            Some(sketch) => sketch.pixels,
+            None => on.sketched(place, &self.wish(), inside, self.files.len() > 1)?,
         };
-        let (look, mut pixels) = drawn?;
-        times::step("the picture drawn by the processor");
-        let [r, g, b, _] = egui::Rgba::from(ui::LINE).to_array().map(f64::from);
-        for side in ui::sides(place.edges(), scale as f32) {
-            quick::fill(&mut pixels, sides[0], &look, side, [r, g, b]);
-        }
+        let size = inside.0;
         if !crate::display::paint(window, &pixels, size) {
             return None;
         }
@@ -1568,21 +1660,26 @@ impl App {
         let [x, y] = counted([at.x, at.y], shown.window.scale_factor());
         // As large as it looks: opened on a screen with another scale, it is
         // made larger or smaller on its way to its own.
-        let size: LogicalSize<u32> = shown
-            .window
-            .inner_size()
-            .to_logical(shown.window.scale_factor());
+        let (inside, scale) = (shown.window.inner_size(), shown.window.scale_factor());
+        let size: LogicalSize<u32> = inside.to_logical(scale);
+        // It opens again in whole points, which come to other pixels than now.
+        let inside = match maximized {
+            true => inside,
+            false => size.to_physical(scale),
+        };
         let now = Placed {
             x: x.round() as i32,
             y: y.round() as i32,
             w: size.width,
             h: size.height,
             maximized,
+            inside: Some((inside.into(), scale)),
         };
         self.placed = Some(match self.placed {
             // Maximized, it keeps the place it goes back to.
             Some(before) if maximized => Placed {
                 maximized,
+                inside: now.inside,
                 ..before
             },
             _ => now,
@@ -1838,6 +1935,13 @@ impl App {
             wanted = wanted.with_transparent(events.is_x11() && crate::display::deep_x11());
             self.core.drops = events.is_x11();
         }
+        #[cfg(windows)]
+        {
+            // No thread starts while Windows loads a library, and the graphics
+            // driver is a large one.
+            draw::hands();
+            self.core.sketch = self.core.sketch(self.placed);
+        }
         let window = Arc::new(events.create_window(wanted).map_err(|e| e.to_string())?);
         times::step("a window");
         // The place asked for is the picture's there, and the one noted is that
@@ -1928,6 +2032,7 @@ impl App {
         #[cfg(windows)]
         {
             self.glanced |= glance.into_inner().is_some();
+            core.sketch = None;
         }
         times::step("the graphics card set up");
         self.on_surface |= !gpu.has_canvas();
@@ -2825,6 +2930,7 @@ mod tests {
                     w: 900,
                     h: 600,
                     maximized: false,
+                    inside: None,
                 };
                 assert_eq!(screen_of(&placed, &areas), Some(i), "{other:?}");
                 for scale in [1.0, 2.0] {
@@ -2845,6 +2951,7 @@ mod tests {
                 w: 900,
                 h: 600,
                 maximized: false,
+                inside: None,
             };
             screen_of(&placed, &screens)
         };

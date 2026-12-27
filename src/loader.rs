@@ -177,6 +177,25 @@ impl Loader {
         self.shared.lock().done.get(key).cloned()
     }
 
+    /// Waits for one for as long as it is wanted, on any thread.
+    #[cfg(any(windows, test))]
+    pub fn coming(&self, key: Key) -> impl FnOnce() -> Option<Loaded> + Send + use<> {
+        let shared = Arc::clone(&self.shared);
+        move || {
+            let mut state = shared.lock();
+            loop {
+                if let Some(loaded) = state.done.get(&key) {
+                    return Some(loaded.clone());
+                }
+                if state.over || !state.wanted.contains(&key) {
+                    return None;
+                }
+                let waited = shared.changed.wait(state);
+                state = waited.unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+
     /// Those likely to be asked for next that are there in full.
     pub fn near(&self) -> Vec<(Key, Arc<Picture>, u64)> {
         let state = self.shared.lock();
@@ -290,6 +309,7 @@ impl Shared {
         if own && state.wanted.contains(key) {
             state.done.insert(key.clone(), loaded);
             (self.wake)();
+            self.changed.notify_all();
         }
     }
 
@@ -511,6 +531,20 @@ mod tests {
         assert!(trial.loader.get(&away).is_none());
         trial.loader.want(vec![away.clone(), near, shown], false);
         trial.wait(&away, there);
+    }
+
+    #[test]
+    fn one_that_is_coming_is_waited_for_as_long_as_it_is_wanted() {
+        let trial = Trial::new("coming");
+        let [one, other] =
+            ["one.ppm", "other.ppm"].map(|n| trial.write(n, b"P6 1 1 255\n\xff\0\0"));
+        trial.loader.want(vec![one.clone()], false);
+        let coming = |key: &Key| thread::spawn(trial.loader.coming(key.clone()));
+        assert!(matches!(
+            coming(&one).join().unwrap(),
+            Some(Loaded::Picture(..))
+        ));
+        assert!(coming(&other).join().unwrap().is_none(), "nobody wants it");
     }
 
     fn sheet(size: [usize; 2]) -> Sheet {

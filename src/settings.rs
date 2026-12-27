@@ -123,6 +123,9 @@ pub struct Placed {
     pub w: u32,
     pub h: u32,
     pub maximized: bool,
+    /// The pixels in it, across and down, and how many of them make a point.
+    #[serde(default)]
+    pub inside: Option<([u32; 2], f64)>,
 }
 
 impl Default for Settings {
@@ -241,6 +244,7 @@ mod tests {
                 w: 800,
                 h: 600,
                 maximized: false,
+                inside: Some(([3840, 2071], 1.5)),
             })
         };
         let first = Settings {
@@ -281,6 +285,7 @@ mod tests {
                 w: 800,
                 h: 600,
                 maximized: true,
+                inside: None,
             }),
             convert: Plan {
                 longest: Some(3000),
