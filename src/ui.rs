@@ -28,6 +28,7 @@ use egui_system_font_provider::SystemFontProvider;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use winit::keyboard::{Key, NamedKey};
 
 /// Points across, for whichever side is open.
 const SIDE: f32 = 320.0;
@@ -255,6 +256,19 @@ pub fn ready(scale: f32) -> (Context, egui::TexturesDelta) {
         let _ = painter.layout_no_wrap(icon::GEAR_SIX.into(), icon, TEXT);
     });
     (context, output.textures_delta)
+}
+
+/// Whether a key is for what has the focus in the panels, or for a list that is
+/// open there, and not for the picture and the window.
+pub fn takes(context: &Context, key: &Key) -> bool {
+    context.text_edit_focused()
+        || match key {
+            // Tab gives a button the focus, and then these two press it.
+            Key::Named(NamedKey::Space | NamedKey::Enter) => context.egui_wants_keyboard_input(),
+            // It closes the list, and no more than that.
+            Key::Named(NamedKey::Escape) => egui::Popup::is_any_open(context),
+            _ => false,
+        }
 }
 
 pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
@@ -1003,6 +1017,51 @@ mod tests {
         core.ui.close();
         click(&mut core, SIZE, "Convert");
         assert_eq!(core.ui.which, Which::Shown);
+    }
+
+    #[test]
+    fn a_list_that_is_open_has_the_escape_key_for_itself() {
+        let mut core = Core::new(Settings::default(), || {});
+        core.ui.side = Some(Side::Convert);
+        let context = Context::default();
+        style(&context);
+        let frame = core.frame([900, 700], 1.0);
+        let mut pass = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output =
+                context.run_ui(input, |ui| show(ui, &mut core, frame, &mut Vec::new()));
+            output.textures_delta.clear();
+            let mut shapes = output.shapes.iter();
+            shapes.find_map(|clipped| find(&clipped.shape, "JPEG (.jpg)"))
+        };
+        let escape = Key::Named(NamedKey::Escape);
+        let there = (0..4).filter_map(|_| pass(Vec::new())).last().unwrap();
+        assert!(!takes(&context, &escape));
+        pass(vec![Event::PointerMoved(there.center())]);
+        for pressed in [true, false] {
+            pass(vec![Event::PointerButton {
+                pos: there.center(),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+        pass(Vec::new());
+        assert!(takes(&context, &escape));
+        assert!(!takes(&context, &Key::Named(NamedKey::ArrowRight)));
+        pass(vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        pass(Vec::new());
+        assert!(!takes(&context, &escape));
     }
 
     #[test]

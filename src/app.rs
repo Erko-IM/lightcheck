@@ -2462,13 +2462,8 @@ impl ApplicationHandler<Event> for App {
             shown.window.request_redraw();
         }
         let over = shown.egui.egui_ctx().is_pointer_over_egui();
-        let typing = shown.egui.egui_ctx().text_edit_focused();
-        // Tab gives a button the focus, and then these two press it.
-        let presses = shown.egui.egui_ctx().egui_wants_keyboard_input()
-            && matches!(&event, WindowEvent::KeyboardInput { event, .. } if matches!(
-                event.logical_key,
-                Pressed::Named(NamedKey::Space | NamedKey::Enter)
-            ));
+        let taken = matches!(&event, WindowEvent::KeyboardInput { event, .. }
+            if ui::takes(shown.egui.egui_ctx(), &event.logical_key));
         match event {
             WindowEvent::CloseRequested => self.leave(events),
             WindowEvent::Resized(_) => {
@@ -2519,7 +2514,7 @@ impl ApplicationHandler<Event> for App {
                 event,
                 is_synthetic: false,
                 ..
-            } if event.state == ElementState::Pressed && !typing && !presses => {
+            } if event.state == ElementState::Pressed && !taken => {
                 let key = latin(&event.logical_key, event.physical_key);
                 // No keyboard has these, and tests/window.rs can't do this from
                 // outside.
