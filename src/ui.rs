@@ -20,7 +20,7 @@ pub use convert::Which;
 use egui::epaint::text::{FallbackRequest, FontInsert, FontProvider};
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin,
-    RichText, Sense, Stroke, Ui, vec2,
+    RichText, Sense, Stroke, TextStyle, Ui, vec2,
 };
 use egui_phosphor::regular as icon;
 use egui_system_font_provider::SystemFontProvider;
@@ -487,7 +487,13 @@ fn buttons(
         left -= if fits { wide } else { 0.0 };
         fits
     };
-    let browses = core.files.len() > 1 && fits(150.0);
+    // Room for the longest there will be, or the arrows would move about.
+    let count = core.files.len();
+    let longest = format!("{count} / {count}").replace(|c: char| c.is_ascii_digit(), "0");
+    let font = TextStyle::Body.resolve(&context.global_style());
+    let longest = context.fonts_mut(|fonts| fonts.layout_no_wrap(longest, font, QUIET).size().x);
+    let counts = (longest.ceil() + 8.0).max(64.0);
+    let browses = count > 1 && fits(86.0 + counts);
     let page = core
         .shown
         .as_ref()
@@ -512,13 +518,11 @@ fn buttons(
                 if browses {
                     asks(ui, icon::CARET_LEFT, false, Act::Go(-1), acts);
                     ui.allocate_ui_with_layout(
-                        vec2(64.0, 34.0),
+                        vec2(counts, 34.0),
                         Layout::centered_and_justified(egui::Direction::TopDown),
                         |ui| {
-                            ui.label(
-                                RichText::new(format!("{} / {}", core.index + 1, core.files.len()))
-                                    .color(QUIET),
-                            );
+                            let text = format!("{} / {count}", core.index + 1);
+                            ui.label(RichText::new(text).color(QUIET));
                         },
                     );
                     asks(ui, icon::CARET_RIGHT, false, Act::Go(1), acts);
@@ -999,6 +1003,21 @@ mod tests {
         core.ui.close();
         click(&mut core, SIZE, "Convert");
         assert_eq!(core.ui.which, Which::Shown);
+    }
+
+    #[test]
+    fn however_many_pictures_there_are_their_count_is_in_one_line() {
+        let mut core = Core::new(Settings::default(), || {});
+        for count in [9, 1500, 34_567] {
+            core.files = (0..count).map(|i| format!("{i}.tif").into()).collect();
+            core.index = count - 1;
+            let text = format!("{count} / {count}");
+            // Between the two arrows, in the narrowest that has room for them.
+            for size in [[900, 700], [470, 360]] {
+                let (there, _) = click(&mut core, size, &text);
+                assert!(there.height() < 20.0, "{text}: {there}");
+            }
+        }
     }
 
     #[test]
