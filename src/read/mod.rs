@@ -54,8 +54,8 @@ use std::io::{self, Read};
 use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
@@ -483,13 +483,15 @@ impl Input {
     }
 }
 
-/// A whole file, a large one read in several places at once, which an SSD
-/// gives back faster than from start to end. It isn't mapped into memory
-/// instead, because a memory card pulled out would then take the app down.
+/// A whole file, a large one by several threads at once, which an SSD and
+/// memory give back faster than to one. They take its steps in turn, as a hard
+/// disk is slow at anything but going on from where it was. It isn't mapped into
+/// memory instead, because a memory card pulled out would then take the app
+/// down.
 pub fn whole(path: &Path, stop: &AtomicBool) -> io::Result<Vec<u8>> {
-    const PIECE: usize = 8 << 20;
-    // How much of one no longer wanted is still read before the next one gets
-    // its turn, which on a slow disk takes a moment.
+    const THREADS: usize = 8;
+    // How much of one no longer wanted each of them still reads before the next
+    // one gets its turn, which on a slow disk takes a moment.
     const STEP: usize = 1 << 20;
     // A device or a pipe by a picture's name may have no end.
     if !std::fs::metadata(path)?.is_file() {
@@ -497,32 +499,73 @@ pub fn whole(path: &Path, stop: &AtomicBool) -> io::Result<Vec<u8>> {
     }
     let file = File::open(path)?;
     let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-    if size <= PIECE * 2 {
+    if size <= STEP * 2 {
         return std::fs::read(path);
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size)?;
-    bytes.spare_capacity_mut()[..size]
-        .par_chunks_mut(PIECE)
-        .enumerate()
-        .try_for_each(|(i, piece)| {
-            piece
-                .chunks_mut(STEP)
-                .enumerate()
-                .try_for_each(|(j, step)| {
-                    if stop.load(Ordering::Relaxed) {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    // Just before, so that it is still near the processor.
-                    step.fill(MaybeUninit::new(0));
-                    // SAFETY: that is what it holds now.
-                    let step = unsafe { step.assume_init_mut() };
-                    read_at(&file, step, (i * PIECE + j * STEP) as u64)
-                })
-        })?;
-    // SAFETY: so far each has been read into.
+    let steps = bytes.spare_capacity_mut()[..size].chunks_mut(STEP);
+    let threads = steps.len().min(THREADS);
+    let steps = Mutex::new(steps.enumerate());
+    let next = || steps.lock().ok()?.next();
+    let read = |file: &File| {
+        while let Some((i, step)) = next() {
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // Just before, so that it is still near the processor.
+            step.fill(MaybeUninit::new(0));
+            // SAFETY: that is what it holds now.
+            let step = unsafe { step.assume_init_mut() };
+            if let Err(why) = read_at(file, step, (i * STEP) as u64) {
+                // The others needn't go on, which on a failing disk takes long.
+                if let Ok(mut steps) = steps.lock() {
+                    steps.by_ref().for_each(drop);
+                }
+                return Err(why);
+            }
+        }
+        Ok(())
+    };
+    // Threads of its own: those that unpack pictures aren't to wait for a disk.
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads)
+            .map(|_| scope.spawn(|| read(own(&file).as_ref().unwrap_or(&file))))
+            .collect();
+        let first = read(&file);
+        let others = others.into_iter().map(|other| other.join());
+        others.fold(first, |all, one| {
+            all.and(one.unwrap_or_else(|_| Err(io::Error::other("a thread failed"))))
+        })
+    })?;
+    // SAFETY: each step has been read into, or there was an error.
     unsafe { bytes.set_len(size) };
     Ok(bytes)
+}
+
+/// The same file for a thread alone. Windows lets those that share one read one
+/// after the other only. Where it has none to give, sharing does as well.
+#[cfg(windows)]
+fn own(file: &File) -> Option<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows::Win32::Foundation::{GENERIC_READ, HANDLE};
+    use windows::Win32::Storage::FileSystem::*;
+    let shared = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // SAFETY: the file is open, and what is given back is nobody else's.
+    unsafe {
+        let own = ReOpenFile(
+            HANDLE(file.as_raw_handle()),
+            GENERIC_READ.0,
+            shared,
+            Default::default(),
+        );
+        own.ok().map(|own| File::from_raw_handle(own.0))
+    }
+}
+
+#[cfg(not(windows))]
+fn own(_: &File) -> Option<File> {
+    None
 }
 
 #[cfg(unix)]
@@ -596,6 +639,25 @@ mod tests {
                 assert_eq!(space(Some(told(0xffff)), Named::ProPhoto), "ProPhoto RGB");
             }
         }
+    }
+
+    #[test]
+    fn a_file_is_read_whole_however_long_it_is() {
+        let path = format!("lightcheck-whole-{}", std::process::id());
+        let path = std::env::temp_dir().join(path);
+        let step = 1 << 20;
+        let go = AtomicBool::new(false);
+        for size in [0, 1, step, 2 * step, 2 * step + 1, 9 * step, 12 * step + 7] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(whole(&path, &go).unwrap() == bytes, "of {size} bytes");
+        }
+        let stopped = whole(&path, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::Interrupted);
+        #[cfg(windows)]
+        assert!(own(&File::open(&path).unwrap()).is_some());
+        std::fs::remove_file(&path).unwrap();
+        assert!(whole(&path, &go).is_err());
     }
 
     /// Finder and Explorer offer lightcheck for the files these lists name,
