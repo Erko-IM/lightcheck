@@ -601,11 +601,20 @@ impl Core {
         let place = self.place(self.frame(size, scale))?;
         let (picture, _) = self.shown.as_ref()?.now();
         let (sides, wish) = (size.map(|v| v as usize), self.wish());
-        let (look, mut pixels) = quick::apart(|| {
+        let draws = || {
             let look = gpu::look_at_first(&wish, picture)?;
             let pixels = quick::drawn(picture, place.of(picture.size), &look, sides)?;
             Some((look, pixels))
-        })?;
+        };
+        // The threads that everything shares are there already, and free unless
+        // there is more to read.
+        let reads = self.files.len() > 1 || self.shown.as_ref().is_some_and(OnScreen::stands_in);
+        let drawn = if reads {
+            draw::hands().install(draws)
+        } else {
+            draws()
+        };
+        let (look, mut pixels) = drawn?;
         let [r, g, b, _] = egui::Rgba::from(ui::LINE).to_array().map(f64::from);
         for side in ui::sides(place.edges(), scale as f32) {
             quick::fill(&mut pixels, sides[0], &look, side, [r, g, b]);
@@ -1726,6 +1735,7 @@ impl App {
             if !self.glanced {
                 shown.gpu.finish();
                 shown.gpu.hurry(false);
+                crate::display::settle();
                 self.core.uncover(&shown.window);
             }
             // For the next window, which may come while this one is there.
@@ -1851,6 +1861,8 @@ impl App {
                 let _ = proxy.send_event(Event::Taken(finger));
             });
         }
+        #[cfg(windows)]
+        gpu::begin(&self.core.settings);
         if let Some(path) = self.unlisted.take() {
             self.list(path);
         }

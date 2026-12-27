@@ -138,12 +138,23 @@ mod ahead {
     use crate::settings::Placed;
     use std::sync::{Mutex, PoisonError};
     use std::thread::{JoinHandle, spawn};
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
 
     type Answer = JoinHandle<Option<Display>>;
 
     static BEGUN: Mutex<Option<(usize, Answer)>> = Mutex::new(None);
 
     pub fn begin(placed: Option<&Placed>) {
+        // Before that, places are not where they are to an app that knows of
+        // scaled screens.
+        // SAFETY: a call with nothing but a number.
+        let said =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if said.is_err() {
+            return;
+        }
         let middle = placed.map(|at| {
             [(at.x, at.w), (at.y, at.h)].map(|(at, side)| at.saturating_add_unsigned(side / 2))
         });
@@ -256,7 +267,7 @@ pub use system::{
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
 #[cfg(windows)]
-pub use system::{cover, handle, most_bits, paint, pointer};
+pub use system::{cover, handle, most_bits, paint, pointer, settle};
 
 #[cfg(windows)]
 mod system {
@@ -298,15 +309,18 @@ mod system {
         let size = size_of::<BOOL>() as u32;
         // SAFETY: a window, and a value of the size and the kind both take.
         unsafe {
-            if !covered {
-                // The frame drawn last is in it from the next one of the
-                // screen's on.
-                let _ = DwmFlush();
-            }
             for what in whats {
                 let _ = DwmSetWindowAttribute(window, what, (&raw const value).cast(), size);
             }
         }
+    }
+
+    /// Waits until what the graphics card drew last is in its window, which is
+    /// from the next frame of the screen on. What Windows itself draws is there
+    /// at once.
+    pub fn settle() {
+        // SAFETY: a call without anything.
+        let _ = unsafe { DwmFlush() };
     }
 
     /// Puts pixels in all of a window by what Windows itself draws with, which

@@ -513,7 +513,7 @@ fn the_first_look_is_what_the_graphics_card_draws() {
                 ..look(Named::AdobeRgb, Some(256))
             };
             let sides = window.map(|v| v as usize);
-            let first = quick::apart(|| quick::drawn(&picture, place, &look, sides)).unwrap();
+            let first = quick::drawn(&picture, place, &look, sides).unwrap();
             let format = wgpu::TextureFormat::Bgra8Unorm;
             let mut painter = Painter::new(&device, &queue, format, look);
             let scene = Scene {

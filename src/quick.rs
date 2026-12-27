@@ -21,15 +21,6 @@ pub type Pixel = [u8; 4];
 /// Lines drawn at a time, few enough for all they take to stay close at hand.
 const BAND: usize = 32;
 
-/// Has this done by threads that are there for nothing else. Those that
-/// everything else shares may be deep in reading the rest of the file.
-pub fn apart<T: Send>(does: impl FnOnce() -> T + Send) -> T {
-    match rayon::ThreadPoolBuilder::new().build() {
-        Ok(threads) => threads.install(does),
-        Err(_) => does(),
-    }
-}
-
 /// All of a window of this size with a picture in it. Nothing where that takes
 /// more than the processor does here.
 pub fn drawn(picture: &Picture, place: Place, look: &Look, size: [usize; 2]) -> Option<Vec<Pixel>> {

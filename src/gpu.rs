@@ -203,9 +203,6 @@ mod ahead {
     use super::*;
     use std::sync::{Mutex, PoisonError};
     use std::thread::JoinHandle;
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
 
     enum Driven {
         OpenGl(Result<Driver, String>),
@@ -216,15 +213,10 @@ mod ahead {
 
     /// Has the driver loaded that a window is likely to be drawn by, on a thread
     /// of its own.
+    ///
+    /// Windows loads one library after the other, and a driver is a large one:
+    /// a window made in the meantime would have to wait for it.
     pub fn begin(settings: &Settings) {
-        // An app that has made any window before it says so is one to Windows
-        // that knows nothing of scaled screens.
-        // SAFETY: a call with nothing but a number.
-        let said =
-            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        if said.is_err() {
-            return;
-        }
         let depth = settings.depth;
         let begun = std::thread::spawn(move || {
             let (most_bits, managed) = crate::display::most_bits();
