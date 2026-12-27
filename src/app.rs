@@ -948,6 +948,8 @@ pub struct App {
     saved: Settings,
     /// A folder is being listed.
     listing: bool,
+    /// The picture whose folder is listed as soon as there is a window.
+    unlisted: Option<PathBuf>,
     /// Asked to close while pictures were being converted.
     leaving: bool,
     /// When the screen was last asked whether HDR is on.
@@ -1017,6 +1019,7 @@ impl App {
             early,
             unsaved: false,
             listing: false,
+            unlisted: None,
             leaving: false,
             looked: Instant::now(),
             settled: false,
@@ -1048,7 +1051,13 @@ impl App {
                 whole,
                 closed: None,
             });
-            self.list(path);
+            // Asking Explorer for its order has Windows load a good deal, and
+            // whatever a window takes would have to wait for that.
+            if cfg!(windows) && self.shown.is_none() {
+                self.unlisted = Some(path);
+            } else {
+                self.list(path);
+            }
             return;
         }
         // Mostly this takes no time, and the first picture is read while the
@@ -1808,6 +1817,9 @@ impl App {
             crate::touch::watch(handle, move |finger| {
                 let _ = proxy.send_event(Event::Taken(finger));
             });
+        }
+        if let Some(path) = self.unlisted.take() {
+            self.list(path);
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         if full {
