@@ -448,13 +448,50 @@ fn copied(
     stop: &AtomicBool,
 ) -> Result<Samples, String> {
     let (from_top, to_top) = ((1u64 << picture.bits) - 1, (1u64 << sheet.bits) - 1);
-    let scale = |v: u64| {
-        if from_top == to_top {
-            v
-        } else {
-            (v.min(from_top) * to_top * 2 + from_top) / (from_top * 2)
-        }
-    };
+    // What each value there can be becomes: looking it up takes far less time
+    // than a division.
+    let scaled: Option<Vec<u16>> = (from_top != to_top).then(|| {
+        let all = (0..1 << 16).map(|v: u64| v.min(from_top) * to_top * 2 + from_top);
+        all.map(|v| (v / (from_top * 2)) as u16).collect()
+    });
+    let count = sheet.row() * sheet.size[1];
+    macro_rules! fill {
+        ($type:ty) => {{
+            let mut out = bytemuck::zeroed_vec::<$type>(count);
+            let top = to_top as $type;
+            let scale = |v: u16| match &scaled {
+                Some(scaled) => scaled[usize::from(v)] as $type,
+                None => v as $type,
+            };
+            match coded.sample {
+                Sample::U8 => each(coded, sheet, stop, &mut out, top, |[v]| scale(v.into())),
+                Sample::U16 => each(coded, sheet, stop, &mut out, top, |v| {
+                    scale(u16::from_le_bytes(v))
+                }),
+                Sample::U16Swapped => each(coded, sheet, stop, &mut out, top, |v| {
+                    scale(u16::from_be_bytes(v))
+                }),
+            }?;
+            out
+        }};
+    }
+    Ok(if sheet.bits <= 8 {
+        Samples::Eight(fill!(u8))
+    } else {
+        Samples::Sixteen(fill!(u16))
+    })
+}
+
+/// Fills a sheet's samples with the `value` of the file's, of `B` bytes each,
+/// and with `top` where the file has no alpha.
+fn each<const B: usize, T: Copy + Send + Sync>(
+    coded: &Coded,
+    sheet: &Sheet,
+    stop: &AtomicBool,
+    out: &mut [T],
+    top: T,
+    value: impl Fn([u8; B]) -> T + Sync,
+) -> Result<(), String> {
     // Which of the file's samples each of the sheet's is.
     let gray = coded.colors == 1;
     let place = |c: usize| match c {
@@ -463,52 +500,27 @@ fn copied(
         c => Some(if gray { 0 } else { c }),
     };
     let places: Vec<Option<usize>> = (0..sheet.channels).map(place).collect();
-    let width = sheet.size[0];
-    let get = |raw: &[u8], x: usize, c: Option<usize>| -> u64 {
-        let Some(c) = c else { return to_top };
-        let i = x * coded.channels + c;
-        scale(match coded.sample {
-            Sample::U8 => raw[i].into(),
-            Sample::U16 => u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]).into(),
-            Sample::U16Swapped => u16::from_be_bytes([raw[i * 2], raw[i * 2 + 1]]).into(),
-        })
-    };
-    let tight =
-        from_top == to_top && coded.sample == Sample::U8 && coded.channels == sheet.channels;
-    if sheet.bits <= 8 {
-        let mut out = bytemuck::zeroed_vec::<u8>(sheet.row() * sheet.size[1]);
-        out.par_chunks_exact_mut(sheet.row())
-            .enumerate()
-            .try_for_each(|(y, out)| {
-                go_on(stop, y)?;
-                let raw = coded.raw(0, y, width);
-                if tight {
-                    out.copy_from_slice(raw);
-                    return Ok(());
-                }
-                for (x, pixel) in out.chunks_exact_mut(sheet.channels).enumerate() {
-                    for (to, &c) in pixel.iter_mut().zip(&places) {
-                        *to = get(raw, x, c) as u8;
-                    }
-                }
-                Ok::<(), String>(())
-            })?;
-        return Ok(Samples::Eight(out));
-    }
-    let mut out = bytemuck::zeroed_vec::<u16>(sheet.row() * sheet.size[1]);
+    let in_order =
+        coded.channels == sheet.channels && places.iter().enumerate().all(|(i, c)| *c == Some(i));
     out.par_chunks_exact_mut(sheet.row())
         .enumerate()
         .try_for_each(|(y, out)| {
             go_on(stop, y)?;
-            let raw = coded.raw(0, y, width);
-            for (x, pixel) in out.chunks_exact_mut(sheet.channels).enumerate() {
+            let raw = coded.raw(0, y, sheet.size[0]).as_chunks::<B>().0;
+            if in_order {
+                for (to, &raw) in out.iter_mut().zip(raw) {
+                    *to = value(raw);
+                }
+                return Ok(());
+            }
+            let pixels = raw.chunks_exact(coded.channels);
+            for (pixel, raw) in out.chunks_exact_mut(sheet.channels).zip(pixels) {
                 for (to, &c) in pixel.iter_mut().zip(&places) {
-                    *to = get(raw, x, c) as u16;
+                    *to = c.map_or(top, |c| value(raw[c]));
                 }
             }
-            Ok::<(), String>(())
-        })?;
-    Ok(Samples::Sixteen(out))
+            Ok(())
+        })
 }
 
 /// Through light, to other colours or another size.
@@ -831,6 +843,54 @@ mod tests {
             panic!("16 bits stay 16")
         };
         assert_eq!(samples[(5 * 300 + 7) * 3..][..3], [7 * 217, 15_000, 9]);
+    }
+
+    #[test]
+    fn values_made_more_or_fewer_bits_are_the_nearest_there_are() {
+        let size = [1 << 16, 1];
+        for (sample, bits) in [
+            (Sample::U8, 8),
+            (Sample::U16, 10),
+            (Sample::U16, 16),
+            (Sample::U16Swapped, 16),
+        ] {
+            let from = |x: usize| x as u16 & ((1u32 << bits) - 1) as u16;
+            let bytes = (0..size[0]).flat_map(|x| match sample {
+                Sample::U8 => vec![from(x) as u8; 3],
+                Sample::U16 => from(x).to_le_bytes().repeat(3),
+                Sample::U16Swapped => from(x).to_be_bytes().repeat(3),
+            });
+            let coded = Coded::packed(bytes.collect(), size[0], sample, 3, Alpha::None);
+            let source = Source::named(Named::Srgb);
+            let full = Full::Coded(coded, Table::of_bits(&source, bits));
+            let about = About {
+                bits,
+                ..About::default()
+            };
+            let picture = Picture::new(size, source, full, about);
+            for (format, depth) in [
+                ("png", Depth::Eight),
+                ("heic", Depth::Ten),
+                ("jxl", Depth::Twelve),
+                ("png", Depth::Sixteen),
+            ] {
+                let plan = Plan {
+                    depth: Some(depth),
+                    ..Plan::new(format)
+                };
+                let got = sheet(&picture, &plan, 0);
+                let by = f64::from((1u32 << depth.bits()) - 1) / f64::from((1u32 << bits) - 1);
+                let want = |i: usize| (f64::from(from(i / 3)) * by).round() as u16;
+                let got = match got.samples {
+                    Samples::Eight(all) => all.into_iter().map(u16::from).collect(),
+                    Samples::Sixteen(all) => all,
+                    Samples::Float(_) => Vec::new(),
+                };
+                assert_eq!(got.len(), size[0] * 3);
+                let wrong = (0..got.len()).find(|&i| got[i] != want(i));
+                assert_eq!(wrong, None, "{sample:?} {bits} to {depth:?}");
+            }
+        }
     }
 
     #[test]
