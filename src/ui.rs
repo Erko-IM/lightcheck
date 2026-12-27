@@ -514,10 +514,8 @@ fn buttons(
     let counts = (longest.ceil() + 8.0).max(64.0);
     let browses = count > 1 && fits(86.0 + counts);
     let page = core
-        .shown
-        .as_ref()
-        .map(|s| (s.key.page + 1, s.picture.pages));
-    let page = page.filter(|&(_, pages)| pages > 1 && fits(190.0));
+        .page_seen()
+        .filter(|&(_, pages)| pages > 1 && fits(190.0));
     let zooms = fits(140.0);
     let bar = egui::Area::new(Id::unique("bar"))
         .pivot(Align2::CENTER_BOTTOM)

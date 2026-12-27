@@ -228,6 +228,9 @@ pub struct Core {
     closed: Option<(PathBuf, String)>,
     /// Asked for, and there once it has loaded.
     pub asked: Option<Key>,
+    /// How many pages the last file seen has, which one that can't be read
+    /// among them doesn't say.
+    pages: Option<(PathBuf, usize)>,
     pub shown: Option<OnScreen>,
     /// The test for 10 bits, over whatever is open.
     pub pattern: Option<(Picture, [u32; 2])>,
@@ -286,6 +289,7 @@ impl Core {
             picked: Vec::new(),
             closed: None,
             asked: None,
+            pages: None,
             drawn: false,
             rushes: false,
             owed: 0,
@@ -468,9 +472,20 @@ impl Core {
     /// The page `by` further on in the file asked for, if it has one. Until
     /// that is there, nobody knows how many it has.
     fn page(&self, by: isize) -> Option<usize> {
-        let (shown, asked) = (self.shown.as_ref()?, self.asked.as_ref()?);
+        let ((path, pages), asked) = (self.pages.as_ref()?, self.asked.as_ref()?);
         let page = asked.page.checked_add_signed(by)?;
-        (shown.key.path == asked.path && page < shown.picture.pages).then_some(page)
+        (*path == asked.path && page < *pages).then_some(page)
+    }
+
+    /// Which page of its file is seen, or couldn't be read, and how many it has.
+    pub fn page_seen(&self) -> Option<(usize, usize)> {
+        let seen = self.shown.as_ref().map(|on| (&on.key, on.picture.pages));
+        let failed = || {
+            let ((key, _), (path, pages)) = (self.failed.as_ref()?, self.pages.as_ref()?);
+            (*path == key.path).then_some((key, *pages))
+        };
+        let (key, pages) = seen.or_else(failed)?;
+        Some((key.page + 1, pages))
     }
 
     /// Goes to another page of the same file.
@@ -664,6 +679,7 @@ impl Core {
         } else if next.picture.short {
             self.ui.say(CUT_SHORT.into());
         }
+        self.pages = Some((next.key.path.clone(), next.picture.pages));
         loader::let_go(self.shown.replace(next));
         self.failed = None;
         true
@@ -2905,6 +2921,13 @@ mod tests {
         assert_eq!(press(&mut core, NamedKey::PageDown), (0, 1));
         assert_eq!(press(&mut core, NamedKey::PageDown), (0, 2));
         assert_eq!(press(&mut core, NamedKey::PageUp), (0, 1));
+        // One of them that can't be read is no end to the others.
+        let key = core.asked.clone().unwrap();
+        let seen = core.page_seen().unwrap();
+        core.put(key, Loaded::Failed("damaged".into()));
+        assert_eq!(core.page_seen(), Some((2, seen.1)), "nor to their buttons");
+        assert_eq!(press(&mut core, NamedKey::PageDown), (0, 2));
+        assert_eq!(press(&mut core, NamedKey::PageUp), (0, 1));
         core.asked = Some(Key {
             path: core.files[1].clone(),
             page: 0,
@@ -3246,7 +3269,7 @@ mod tests {
         let mut picture = blank([8, 8], None);
         picture.pages = 3;
         core.asked = Some(key.clone());
-        core.shown = Some(OnScreen::new(key, Arc::new(picture), 1));
+        core.put(key, Loaded::Picture(Arc::new(picture), 1));
         let ways = || ui::keys::ALL.iter().flat_map(|(_, ways)| *ways);
         for way in ways().filter(|way| way.act.is_some()) {
             for by in way.by {
