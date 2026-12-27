@@ -1021,6 +1021,23 @@ mod tests {
     }
 
     #[test]
+    fn about_the_photo_is_beside_what_is_open_at_the_side() {
+        let mut core = Core::new(Settings::default(), || {});
+        core.files = ["1.tif", "2.tif", "3.tif"].map(PathBuf::from).to_vec();
+        core.settings.info = true;
+        core.show_blank("The one with the scratch, scanned again, and once more.tif");
+        for size in [[640, 480], [480, 480], [360, 480]] {
+            core.ui.side = Some(Side::Convert);
+            for (text, which) in [("All 3", Which::All), ("Current image", Which::Shown)] {
+                click(&mut core, size, text);
+                assert_eq!(core.ui.which, which, "{size:?}");
+            }
+            core.ui.side = None;
+            click(&mut core, size, "TIFF, 8 bits");
+        }
+    }
+
+    #[test]
     fn the_list_of_images_has_the_one_shown_in_sight() {
         let mut core = Core::new(Settings::default(), || {});
         core.files = (0..3000).map(|i| format!("{i}.tif").into()).collect();

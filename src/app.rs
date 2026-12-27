@@ -802,6 +802,25 @@ impl Core {
         }
     }
 
+    /// Has a picture of one grey on, as if its file had been read.
+    #[cfg(test)]
+    pub fn show_blank(&mut self, name: &str) {
+        let key = Key {
+            path: name.into(),
+            page: 0,
+        };
+        let light = vec![Default::default(); 64];
+        let size = [8, 8];
+        let full = crate::picture::Full::Light(crate::picture::Level { size, light });
+        let about = crate::picture::About {
+            format: "TIFF",
+            bits: 8,
+            ..Default::default()
+        };
+        let picture = Picture::new(size, Source::named(Named::Srgb), full, about);
+        self.shown = Some(OnScreen::new(key, Arc::new(picture), 1));
+    }
+
     /// What there is to convert: the picture shown, those chosen, or all in the
     /// list but those made here from others in it.
     pub fn jobs(&self) -> Vec<Job> {

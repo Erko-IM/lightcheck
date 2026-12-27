@@ -13,6 +13,11 @@ use egui::{Context, Frame, Grid, Id, Margin, RichText, Stroke, Ui, vec2};
 use wgpu::TextureFormat;
 
 pub fn show(context: &Context, core: &Core, frame: Room, room: egui::Rect) {
+    // Next to what is open at the side, a narrow window has less for it, or none.
+    let wide = (room.width() - 56.0).min(340.0);
+    if wide < 160.0 {
+        return;
+    }
     let area = egui::Area::new(Id::unique("facts"))
         .fixed_pos(room.left_top() + vec2(14.0, 14.0))
         .interactable(true);
@@ -23,10 +28,10 @@ pub fn show(context: &Context, core: &Core, frame: Room, room: egui::Rect) {
             .corner_radius(12)
             .inner_margin(Margin::same(14));
         panel.show(ui, |ui| {
-            ui.set_max_width(340.0);
+            ui.set_max_width(wide);
             Grid::new("facts")
                 .num_columns(2)
-                .max_col_width(270.0)
+                .max_col_width(wide - 70.0)
                 .spacing(vec2(12.0, 5.0))
                 .show(ui, |ui| rows(ui, core, frame));
         });
