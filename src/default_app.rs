@@ -29,7 +29,9 @@ pub fn stand(take: Option<bool>) -> Option<Standing> {
 /// Takes them once more where they were taken and an update, which first
 /// removes the old version, has given them back.
 pub fn stay() {
-    if system::stand(None).is_some_and(|standing| !standing.taken) {
+    // Asked at every start, when finding out how each format stands would keep
+    // Windows busy with a hundred questions.
+    if !system::taken() {
         system::stand(Some(true));
     }
 }
@@ -50,9 +52,12 @@ mod system {
     const BEFORE: &str = r"Software\lightcheck\Before";
 
     pub fn stand(take: Option<bool>) -> Option<Standing> {
+        stand_for(&ends(), PICTURE, BEFORE, take)
+    }
+
+    fn ends() -> Vec<String> {
         let ends = crate::read::ends().filter(|end| !OTHERS.contains(end));
-        let ends: Vec<String> = ends.map(|end| format!(".{end}")).collect();
-        stand_for(&ends, PICTURE, BEFORE, take)
+        ends.map(|end| format!(".{end}")).collect()
     }
 
     fn stand_for(
@@ -87,10 +92,17 @@ mod system {
         Some(Standing {
             all: ends.len(),
             left: left?,
-            taken: ends
-                .iter()
-                .any(|end| text(HKEY_CURRENT_USER, before, end).is_some()),
+            taken: taken_from(ends, before),
         })
+    }
+
+    pub fn taken() -> bool {
+        taken_from(&ends(), BEFORE)
+    }
+
+    fn taken_from(ends: &[String], before: &str) -> bool {
+        let known = |end: &String| text(HKEY_CURRENT_USER, before, end).is_some();
+        ends.iter().any(known)
     }
 
     /// The endings whose files open with something else.
@@ -290,8 +302,16 @@ mod system {
             return None;
         }
         let list = folder("XDG_CONFIG_HOME", ".config")?.join("mimeapps.list");
-        let before = crate::settings::folder()?.join("default-apps-before");
-        stand_in(&list, &before, take).ok()
+        stand_in(&list, &before()?, take).ok()
+    }
+
+    pub fn taken() -> bool {
+        before().is_some_and(|before| before.exists())
+    }
+
+    /// Where what was there before is written down.
+    fn before() -> Option<PathBuf> {
+        Some(crate::settings::folder()?.join("default-apps-before"))
     }
 
     fn kinds() -> impl Iterator<Item = &'static str> {
