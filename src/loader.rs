@@ -652,8 +652,9 @@ mod tests {
             unreachable!();
         };
         trial.loader.look_again();
-        trial.write("photo.png", &file(&sheet([50, 30]), "png"));
+        // It may see to the new file by itself, right after that is written.
         trial.loader.shared.lock().stirred = false;
+        trial.write("photo.png", &file(&sheet([50, 30]), "png"));
         trial.loader.look_again();
         let Loaded::Picture(_, after) = trial.wait(&key, size([50, 30])) else {
             unreachable!();
