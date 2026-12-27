@@ -747,7 +747,7 @@ pub fn hands() -> &'static rayon::ThreadPool {
     static HANDS: OnceLock<rayon::ThreadPool> = OnceLock::new();
     HANDS.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(rayon::current_num_threads().min(8))
+            .num_threads(rayon::current_num_threads().min(16))
             .thread_name(|i| format!("drawer {i}"))
             .build()
             .expect("the system starts threads")

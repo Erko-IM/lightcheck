@@ -57,10 +57,13 @@ pub fn drawn(picture: &Picture, place: Place, look: &Look, size: [usize; 2]) -> 
     let first = on.each_ref().map(|on| on.start);
     let [r, g, b] = background(look).map(|v| whole(v as f32));
     let behind = [b, g, r, 255];
-    let mut all = vec![behind; width * height];
+    // Each thread is the first to touch what it draws in, as handing out this much
+    // memory takes Windows a while.
+    let mut all = vec![[0; 4]; width * height];
     if along == 0 {
         let rows = all.par_chunks_mut(width * BAND).enumerate();
         rows.for_each_init(Room::default, |room, (i, rows)| {
+            rows.fill(behind);
             let within = |y: usize| y.clamp(on[1].start, on[1].end);
             let (top, end) = (within(i * BAND), within(i * BAND + rows.len() / width));
             made.ready(top - first[1]..end - first[1], room);
@@ -74,9 +77,10 @@ pub fn drawn(picture: &Picture, place: Place, look: &Look, size: [usize; 2]) -> 
     }
     let long = on[1].len();
     if long == 0 || on[0].is_empty() {
+        all.fill(behind);
         return Some(all);
     }
-    let mut turned = vec![behind; long * on[0].len()];
+    let mut turned = vec![[0; 4]; long * on[0].len()];
     let columns = turned.par_chunks_mut(long * BAND).enumerate();
     columns.for_each_init(Room::default, |room, (i, columns)| {
         let left = i * BAND;
@@ -87,10 +91,13 @@ pub fn drawn(picture: &Picture, place: Place, look: &Look, size: [usize; 2]) -> 
         }
     });
     let rows = all.par_chunks_exact_mut(width).enumerate();
-    rows.skip(first[1]).take(long).for_each(|(y, row)| {
-        let from = turned[y - first[1]..].iter().step_by(long);
-        for (to, from) in row[on[0].clone()].iter_mut().zip(from) {
-            *to = *from;
+    rows.for_each(|(y, row)| {
+        row.fill(behind);
+        if on[1].contains(&y) {
+            let from = turned[y - first[1]..].iter().step_by(long);
+            for (to, from) in row[on[0].clone()].iter_mut().zip(from) {
+                *to = *from;
+            }
         }
     });
     Some(all)
@@ -112,7 +119,9 @@ pub fn fill(all: &mut [Pixel], width: usize, look: &Look, sides: [f32; 4], light
 /// weights of draw.wgsl.
 struct Taps {
     each: Vec<Tap>,
+    /// As many for each, the last of which may be 0.
     weights: Vec<f32>,
+    count: usize,
     /// Nothing is filtered.
     plain: bool,
     last: usize,
@@ -123,7 +132,6 @@ struct Taps {
 struct Tap {
     /// The first of them, before the line begins if below 0.
     first: isize,
-    weights: Range<usize>,
     /// Those the pixel lies between, whose light the result doesn't go past.
     near: Range<usize>,
 }
@@ -143,45 +151,53 @@ impl Taps {
     fn new(middles: impl Iterator<Item = f64>, reach: f64, side: usize) -> Taps {
         let last = side - 1;
         let (plain, stretch) = (reach == 0.0, reach.max(1.0));
+        let count = if plain {
+            1
+        } else {
+            (4.0 * stretch).floor() as usize + 1
+        };
         let mut weights = Vec::new();
         let mut tap = |at: f64| {
-            let start = weights.len();
             if plain {
                 weights.push(1.0);
                 return Tap {
                     first: at.floor().clamp(0.0, last as f64) as isize,
-                    weights: start..start + 1,
                     near: 0..1,
                 };
             }
             let middle = at - 0.5;
             let first = (middle - 2.0 * stretch).ceil() as isize;
-            let end = (middle + 2.0 * stretch).floor() as isize + 1;
+            let these = first..first + count as isize;
             let away = |i: isize| (i as f64 - middle) / stretch;
-            let all: f64 = (first..end).map(|i| weight(away(i))).sum();
-            weights.extend((first..end).map(|i| (weight(away(i)) / all) as f32));
+            let all: f64 = these.clone().map(|i| weight(away(i))).sum();
+            weights.extend(these.clone().map(|i| (weight(away(i)) / all) as f32));
             let near = |i: &isize| away(*i).abs() < 1.0;
-            let near_first = (first..end).find(near).unwrap_or(first);
-            let count = (near_first..end).take_while(near).count();
+            let near_first = these.clone().find(near).unwrap_or(first);
+            let near_count = (near_first..these.end).take_while(near).count();
             let near_first = (near_first - first) as usize;
             Tap {
                 first,
-                weights: start..weights.len(),
-                near: near_first..near_first + count,
+                near: near_first..near_first + near_count,
             }
         };
         let each: Vec<Tap> = middles.map(&mut tap).collect();
         let past = each.iter().map(|tap| {
-            let end = tap.first + tap.weights.len() as isize;
+            let end = tap.first + count as isize;
             (-tap.first).max(end - side as isize).max(0) as usize
         });
         Taps {
             past: past.max().unwrap_or(0),
             each,
             weights,
+            count,
             plain,
             last,
         }
+    }
+
+    /// With the weights of each.
+    fn iter(&self) -> impl Iterator<Item = (&Tap, &[f32])> {
+        self.each.iter().zip(self.weights.chunks_exact(self.count))
     }
 
     /// Which lines these of the screen's are made of.
@@ -189,7 +205,7 @@ impl Taps {
         let lines = &self.each[lines];
         let within = |i: isize| i.clamp(0, self.last as isize) as usize;
         let first = lines.iter().map(|tap| within(tap.first)).min();
-        let end = |tap: &Tap| within(tap.first + tap.weights.len() as isize - 1) + 1;
+        let end = |tap: &Tap| within(tap.first + self.count as isize - 1) + 1;
         let end = lines.iter().map(end).max();
         first.unwrap_or(0)..end.unwrap_or(0)
     }
@@ -236,14 +252,21 @@ impl Made<'_> {
             let ends = [room.row[inner.start], room.row[inner.end - 1]];
             room.row[..inner.start].fill(ends[0]);
             room.row[inner.end..].fill(ends[1]);
-            for (to, tap) in to.iter_mut().zip(&self.across.each) {
-                let from = &room.row[(tap.first + past as isize) as usize..];
-                *to = if self.across.plain {
-                    from[0]
-                } else {
-                    let weights = &self.across.weights[tap.weights.clone()];
-                    averaged(&from[..weights.len()], weights, &tap.near)
-                };
+            // Going by how many there are makes for loops of a length that is
+            // known, which take half the time.
+            match self.across.count {
+                1 => across::<1>(&self.across, &room.row, to),
+                5 => across::<5>(&self.across, &room.row, to),
+                6 => across::<6>(&self.across, &room.row, to),
+                7 => across::<7>(&self.across, &room.row, to),
+                8 => across::<8>(&self.across, &room.row, to),
+                9 => across::<9>(&self.across, &room.row, to),
+                _ => {
+                    for (to, (tap, weights)) in to.iter_mut().zip(self.across.iter()) {
+                        let from = &room.row[(tap.first + past as isize) as usize..];
+                        *to = averaged(&from[..weights.len()], weights, &tap.near);
+                    }
+                }
             }
         }
     }
@@ -260,7 +283,9 @@ impl Made<'_> {
         }
         room.line.clear();
         room.line.resize(long, [0.0; 4]);
-        for (i, weight) in self.down.weights[tap.weights.clone()].iter().enumerate() {
+        let count = self.down.count;
+        let weights = &self.down.weights[line * count..][..count];
+        for (i, weight) in weights.iter().enumerate() {
             for (to, from) in room.line.iter_mut().zip(strip(i)) {
                 for c in 0..4 {
                     to[c] += from[c] * weight;
@@ -334,12 +359,25 @@ impl Made<'_> {
             }
         }
         let share = 1.0 / (each * each) as f32;
-        for to in to {
-            *to = to.map(|v| v * share);
+        for to in to.as_flattened_mut() {
+            *to *= share;
         }
     }
 }
 
+/// Filters a row, of which each of the screen's pixels takes `N`.
+fn across<const N: usize>(taps: &Taps, row: &[Color], to: &mut [Color]) {
+    let (weights, _) = taps.weights.as_chunks::<N>();
+    for ((to, tap), weights) in to.iter_mut().zip(&taps.each).zip(weights) {
+        let from = &row[(tap.first + taps.past as isize) as usize..];
+        *to = match from.first_chunk::<N>() {
+            Some(from) if N > 1 => averaged(from, weights, &tap.near),
+            _ => from[0],
+        };
+    }
+}
+
+#[inline(always)]
 fn averaged(from: &[Color], weights: &[f32], near: &Range<usize>) -> Color {
     let mut sum = [0.0; 4];
     for (from, weight) in from.iter().zip(weights) {
