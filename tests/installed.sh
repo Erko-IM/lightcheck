@@ -90,6 +90,6 @@ reg add 'HKCU\Software\lightcheck\Before' /v .cr3 /d their.app /f >/dev/null
 reg add 'HKCU\Software\lightcheck\Before' /v .qoi /d "" /f >/dev/null
 "$app/uninstall.exe" /S
 soon gone || die "this is left behind: $(there)"
-reg query 'HKCU\Software\Classes\.cr3' /ve | grep -q their.app || die "the app a format had before isn't back"
-if reg query 'HKCU\Software\Classes\.qoi' /ve | grep -q lightcheck; then die "a format is left without an app"; fi
+grep -q their.app <<< "$(reg query 'HKCU\Software\Classes\.cr3' /ve)" || die "the app a format had before isn't back"
+if grep -q lightcheck <<< "$(reg query 'HKCU\Software\Classes\.qoi' /ve)"; then die "a format is left without an app"; fi
 reg delete 'HKCU\Software\Classes\.cr3' /ve /f >/dev/null

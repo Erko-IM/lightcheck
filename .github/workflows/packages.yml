@@ -66,7 +66,7 @@ jobs:
       - name: Package
         run: make "$TARGET"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lightcheck-${{ runner.os }}
           path: ${{ matrix.output }}
@@ -83,7 +83,7 @@ jobs:
         run: |
           docker build --tag lightcheck-builder packaging
           docker run --rm --volume "$PWD":/src --workdir /src lightcheck-builder make ci.exe
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lightcheck-release-exe
           path: |
@@ -108,7 +108,7 @@ jobs:
       - name: Install, try and remove it
         run: tests/installed.sh ./lightcheck-setup.exe target/packages/window-test.exe
       # Its window, as tests/window.rs saw it on the screen.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: release-exe-window
