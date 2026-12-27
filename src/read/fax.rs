@@ -20,10 +20,10 @@ pub enum Rows {
 /// in each, the first from white to black. Says how many rows there were.
 pub fn unpack(
     from: &[u8],
-    width: u16,
+    width: u32,
     how: Rows,
     most: usize,
-    mut put: impl FnMut(&[u16]),
+    mut put: impl FnMut(&[u32]),
 ) -> usize {
     /// Zeros and a one, which is what no code begins with.
     const MARK: u16 = 1;
@@ -74,23 +74,23 @@ pub fn unpack(
 
 /// How long the next run is, which takes a code for the 64s and one for what
 /// is left.
-fn run(bits: &mut impl BitReader, dark: bool) -> Option<u16> {
-    let mut all = 0u16;
+fn run(bits: &mut impl BitReader, dark: bool) -> Option<u32> {
+    let mut all = 0u32;
     loop {
         let more = if dark {
             black::decode(bits)
         } else {
             white::decode(bits)
         }?;
-        all = all.checked_add(more)?;
+        all = all.checked_add(more.into())?;
         if more < 64 {
             return Some(all);
         }
     }
 }
 
-fn runs(bits: &mut impl BitReader, width: u16, row: &mut Vec<u16>) -> Option<()> {
-    let mut at = 0u16;
+fn runs(bits: &mut impl BitReader, width: u32, row: &mut Vec<u32>) -> Option<()> {
+    let mut at = 0u32;
     while at < width {
         at = at.saturating_add(run(bits, row.len() % 2 == 1)?).min(width);
         row.push(at);
@@ -98,7 +98,7 @@ fn runs(bits: &mut impl BitReader, width: u16, row: &mut Vec<u16>) -> Option<()>
     Some(())
 }
 
-fn differs(bits: &mut impl BitReader, width: u16, above: &[u16], row: &mut Vec<u16>) -> Option<()> {
+fn differs(bits: &mut impl BitReader, width: u32, above: &[u32], row: &mut Vec<u32>) -> Option<()> {
     let mut at = None;
     // The first change in the row above that is further on. Neither ever goes
     // back, and to look from the start each time takes minutes for a wide row
@@ -233,8 +233,8 @@ pub mod tests {
 
     fn unpacked(from: &[u8], width: usize, how: Rows, most: usize) -> Vec<Vec<bool>> {
         let mut out = Vec::new();
-        let count = unpack(from, width as u16, how, most, |row| {
-            let colors = fax::decoder::pels(row, width as u16);
+        let count = unpack(from, width as u32, how, most, |row| {
+            let colors = fax::decoder::pels(row, width as u32);
             out.push(colors.map(|color| color == fax::Color::Black).collect());
         });
         assert_eq!(count, out.len());
@@ -243,7 +243,7 @@ pub mod tests {
 
     #[test]
     fn rows_come_back_however_they_are_packed() {
-        for width in [1, 7, 200, 1728, 6000] {
+        for width in [1, 7, 200, 1728, 6000, 70_000] {
             let rows = page(width, 60);
             for how in [Rows::Bare, Rows::Marked, Rows::Either] {
                 let packed = packed(&rows, how);

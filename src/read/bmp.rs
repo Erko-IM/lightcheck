@@ -380,7 +380,7 @@ fn source(bytes: &[u8], at: usize, length: usize) -> Option<Source> {
             let xy = |i: usize| {
                 let [x, y, z] = [part(i)?, part(i + 1)?, part(i + 2)?];
                 let sum = x + y + z;
-                (sum > 0.0).then(|| [x / sum, y / sum])
+                (sum > 0.0).then_some([x / sum, y / sum])
             };
             let [_, _, _, white] = Named::Srgb.primaries();
             // Some say it as what light was raised to, not values.

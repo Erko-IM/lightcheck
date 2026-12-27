@@ -739,10 +739,10 @@ impl<'a> Frame<'a> {
         if self.bits != 1 || self.channels != 1 {
             return Err(Error::Unknown);
         }
-        let width = u16::try_from(self.chunk[0]).map_err(broken)?;
+        let width = u32::try_from(self.chunk[0]).map_err(broken)?;
         let row = self.row();
         let mut y = 0;
-        let mut put = |line: &[u16]| {
+        let mut put = |line: &[u32]| {
             if y >= rows {
                 return;
             }
@@ -757,7 +757,7 @@ impl<'a> Frame<'a> {
         };
         match self.compression {
             4 => {
-                fax::decoder::decode_g4(from.iter().copied(), width, Some(rows as u16), &mut put);
+                fax::decoder::decode_g4(from.iter().copied(), width, Some(rows as u32), &mut put);
             }
             how => {
                 let how = match how {

@@ -48,13 +48,14 @@ pub fn knows(bytes: &[u8], _: &str) -> bool {
 
 /// A file up to where its boxes end. What a program left after the last one
 /// isn't part of the picture. A box with some of the picture stays even if it
-/// goes on past the end, so that a file cut short is told apart.
-fn boxes(bytes: &[u8]) -> &[u8] {
+/// goes on past the end, and whether one does is said too: such a file is cut
+/// short, also where what is missing is not of the picture itself.
+fn boxes(bytes: &[u8]) -> (&[u8], bool) {
     let mut left = bytes;
     while let Some(&[a, b, c, d, ref name @ ..]) = left.first_chunk::<8>() {
         let (size, least) = match u32::from_be_bytes([a, b, c, d]) {
             // It goes on to the end.
-            0 => return bytes,
+            0 => return (bytes, false),
             1 => {
                 let long = left[8..].first_chunk().map(|v| u64::from_be_bytes(*v));
                 (long.unwrap_or(0), 16)
@@ -64,16 +65,17 @@ fn boxes(bytes: &[u8]) -> &[u8] {
         let size = usize::try_from(size).ok().filter(|&size| size >= least);
         match size.and_then(|size| left.get(size..)) {
             Some(after) => left = after,
-            None if [b"ftyp", b"meta", b"mdat", b"moov"].contains(&name) => return bytes,
-            None => return &bytes[..bytes.len() - left.len()],
+            None if [b"ftyp", b"meta", b"mdat", b"moov"].contains(&name) => return (bytes, true),
+            None => return (&bytes[..bytes.len() - left.len()], false),
         }
     }
-    bytes
+    (bytes, false)
 }
 
 pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
-    let all = boxes(&bytes);
-    if let Some(picture) = moving::read(all, ask)? {
+    let (all, short) = boxes(&bytes);
+    if let Some(mut picture) = moving::read(all, ask)? {
+        picture.short |= short;
         return Ok(picture);
     }
     let file = HeifFile::parse(all).map_err(broken)?;
@@ -86,6 +88,7 @@ pub fn read(bytes: Arc<Vec<u8>>, ask: &Ask) -> Result<Picture, Error> {
     let turn = still.turn;
     let mut picture = picture(&file, id, still, pages.len(), ask)?;
     picture.gain = gain(&bytes, &file, id, turn, picture.exif.as_deref());
+    picture.short |= short;
     Ok(picture)
 }
 
@@ -130,7 +133,7 @@ fn gain(
     }
     let bytes = Arc::clone(bytes);
     Gain::new(how, space, bytes.len(), move |stop| {
-        let file = HeifFile::parse(boxes(&bytes)).ok()?;
+        let file = HeifFile::parse(boxes(&bytes).0).ok()?;
         let ask = Ask {
             page: 0,
             untagged: Named::Srgb,
@@ -143,7 +146,7 @@ fn gain(
 
 /// The largest of the small pictures that cameras put in beside a large one.
 pub fn early(bytes: &[u8], ask: &Ask) -> Option<Picture> {
-    let bytes = boxes(bytes);
+    let (bytes, _) = boxes(bytes);
     if let Some(first) = moving::early(bytes, ask) {
         return Some(first);
     }
@@ -945,21 +948,31 @@ mod tests {
             stop: &AtomicBool::new(false),
         };
         let more: [&[u8]; 3] = [b"a note, not a box", b"\xff\xd8\xff\xe0 a JPEG", &[7; 300]];
-        for name in ["heic-gain-iso.heic", "avif-gray.avif", "avif-moving.avifs"] {
+        for (name, last) in [
+            ("heic-gain-iso.heic", "its gain map"),
+            ("avif-moving.avifs", "a later frame"),
+            ("avif-gray.avif", "the picture"),
+        ] {
             let whole = picture(name);
+            assert!(!whole.short, "{name}");
             for more in more {
                 let same = picture_of([&sample(name)[..], more].concat());
-                assert_eq!(same.size, whole.size, "{name}");
+                assert_eq!((same.size, same.short), (whole.size, false), "{name}");
                 assert_eq!(same.frames(), whole.frames(), "{name}");
                 assert_eq!(row(&same, 3), row(&whole, 3), "{name}");
                 let gain = |p: &Picture| p.gain.as_ref()?.stops(ask.stop).map(|_| ());
                 assert_eq!(gain(&same), gain(&whole), "{name}");
             }
-            // One that ends within its pixels is still told apart.
+            // One that ends early is still told apart, whatever comes last.
             let mut cut = sample(name);
             cut.truncate(cut.len() - 1);
-            let error = read(Arc::new(cut), &ask).err().unwrap().to_string();
-            assert!(error.contains("unexpected end"), "{name}: {error}");
+            match read(Arc::new(cut), &ask) {
+                Ok(some) => assert!(some.short && last != "the picture", "{name}"),
+                Err(e) => assert!(
+                    e.to_string().contains("unexpected end") && last == "the picture",
+                    "{name}: {e}"
+                ),
+            }
         }
     }
 
