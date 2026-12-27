@@ -13,6 +13,7 @@ publish = false
 lab = []
 
 [dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 brotli-decompressor = "6.0.1"
 bytemuck = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
 codecsls = "0.1.0"

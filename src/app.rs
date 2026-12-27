@@ -26,7 +26,7 @@ use crate::together::{Brought, Pipe};
 use crate::touch::{Climb, Does, SWIPE, Tilts, Touches, Turned};
 use crate::ui::{self, Which};
 use crate::view::{Frame, Place, View, Zoom};
-use crate::write::sheet::{Samples, Sheet};
+use crate::write::sheet::Sheet;
 use crate::write::{self, Depth, Plan};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position};
@@ -857,32 +858,6 @@ impl Core {
         }
     }
 
-    /// The picture for the clipboard, where everyone takes it for sRGB.
-    fn copied(&self) -> Option<egui::ColorImage> {
-        let shown = self.shown.as_ref()?;
-        let plan = Plan {
-            depth: Some(Depth::Eight),
-            space: Space::Named(Named::Srgb),
-            ..Plan::new("png")
-        };
-        // Of a moving picture, only the first is copied.
-        let kind = write::Kind {
-            moves: false,
-            ..*write::find(&plan.format)?
-        };
-        let (never, quarters) = (AtomicBool::new(false), self.view.quarters);
-        let sheet = || Sheet::new(&shown.picture, &plan, &kind, quarters, &never);
-        let sheet = draw::hands().install(sheet).ok()?;
-        let Samples::Eight(samples) = &sheet.samples else {
-            return None;
-        };
-        Some(if sheet.channels == 4 {
-            egui::ColorImage::from_rgba_unmultiplied(sheet.size, samples)
-        } else {
-            egui::ColorImage::from_rgb(sheet.size, samples)
-        })
-    }
-
     /// The picture on the screen, or the one whose name is there because it
     /// can't be read. `None` while the title already names another.
     pub fn seen(&self) -> Option<&Key> {
@@ -981,6 +956,8 @@ pub struct App {
     unlisted: Option<PathBuf>,
     /// Asked to close while pictures were being converted.
     leaving: bool,
+    /// A picture is on its way to the clipboard, or was.
+    copying: Option<JoinHandle<()>>,
     /// When the screen was last asked whether HDR is on.
     looked: Instant,
     /// The last frame had all there is of its picture.
@@ -1050,6 +1027,7 @@ impl App {
             listing: false,
             unlisted: None,
             leaving: false,
+            copying: None,
             looked: Instant::now(),
             settled: false,
             #[cfg(windows)]
@@ -1351,9 +1329,19 @@ impl App {
                     .say("This picture is still being read. Copy it in a moment".into());
             }
             Act::Copy => {
-                if let (Some(shown), Some(image)) = (&self.shown, core.copied()) {
-                    shown.egui.egui_ctx().copy_image(image);
-                    core.ui.say("Copied".into());
+                if let Some(shown) = &core.shown {
+                    let (picture, quarters) = (Arc::clone(&shown.picture), core.view.quarters);
+                    let (before, say) = (self.copying.take(), says(&self.proxy));
+                    core.ui.say("Copying".into());
+                    // A large one takes a second or two.
+                    self.copying = Some(std::thread::spawn(move || {
+                        // The one asked for last is the one to be there.
+                        let _ = before.map(JoinHandle::join);
+                        say(match copy(&picture, quarters) {
+                            Ok(()) => "Copied".into(),
+                            Err(why) => format!("This picture can't be copied: {why}"),
+                        });
+                    }));
                 }
             }
             Act::Reveal(path) => files::reveal(&path),
@@ -2215,6 +2203,43 @@ impl App {
     }
 }
 
+/// A picture for the clipboard, where everyone takes it for sRGB.
+fn for_clipboard(picture: &Picture, quarters: u8) -> Result<arboard::ImageData<'static>, String> {
+    let plan = Plan {
+        depth: Some(Depth::Eight),
+        space: Space::Named(Named::Srgb),
+        ..Plan::new("png")
+    };
+    // Of a moving picture, only the first is copied.
+    let kind = write::Kind {
+        moves: false,
+        ..*write::find(&plan.format).expect("it is one of the formats")
+    };
+    let never = AtomicBool::new(false);
+    let sheet = Sheet::new(picture, &plan, &kind, quarters, &never)?;
+    let (samples, all) = (sheet.eight()?, sheet.size[0] * sheet.size[1]);
+    let mut bytes = Vec::with_capacity(all * 4);
+    match sheet.channels {
+        4 => bytes.extend_from_slice(samples),
+        n => {
+            let pixels = samples.chunks_exact(n);
+            bytes.extend(pixels.flat_map(|p| [p[0], p[n / 2], p[n - 1], 255]));
+        }
+    }
+    Ok(arboard::ImageData {
+        width: sheet.size[0],
+        height: sheet.size[1],
+        bytes: bytes.into(),
+    })
+}
+
+fn copy(picture: &Picture, quarters: u8) -> Result<(), String> {
+    let image = for_clipboard(picture, quarters)?;
+    let clipboard = arboard::Clipboard::new();
+    let done = clipboard.and_then(|mut clipboard| clipboard.set_image(image));
+    done.map_err(|why| why.to_string())
+}
+
 /// Has the window say something that came of what a thread did.
 fn says(proxy: &EventLoopProxy<Event>) -> impl Fn(String) + Send + 'static {
     let proxy = proxy.clone();
@@ -2607,6 +2632,7 @@ impl ApplicationHandler<Event> for App {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        let _ = self.copying.take().map(JoinHandle::join);
         // Brought just as this one was leaving, they get a window of their own.
         #[cfg(windows)]
         if let late @ [_, ..] = &self.brought.close()[..]
@@ -2825,6 +2851,26 @@ mod tests {
         core.made.insert("3.tif".into(), "1.tif".into());
         let jobs: Vec<PathBuf> = core.jobs().into_iter().map(|job| job.from).collect();
         assert_eq!(jobs, ["1.tif", "3.tif"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn a_picture_is_copied_as_it_is_seen() {
+        let sheet = |channels| write::trial::sheet([3, 2], channels, 8, |i| i * 10);
+        for (format, channels) in [("png", 1), ("png", 3), ("png", 4)] {
+            let encode = write::find(format).unwrap().encode;
+            let sheet = sheet(channels);
+            let file = encode(&sheet, &Plan::new(format), &AtomicBool::new(false)).unwrap();
+            let picture = crate::read::trial::picture(file, format, 0);
+            let image = for_clipboard(&picture, 1).unwrap();
+            assert_eq!((image.width, image.height), (2, 3));
+            // What was at the bottom left is at the top left now.
+            let first = 3 * channels * 10;
+            let first = [0, 1, 2]
+                .map(|c: usize| c.min(channels - 1))
+                .map(|c| (first + c * 10) as u8);
+            assert_eq!(image.bytes[..3], first, "{channels}");
+            assert_eq!(image.bytes.len(), 2 * 3 * 4);
+        }
     }
 
     /// Until a file is there, nothing says how many pages it has, and those of

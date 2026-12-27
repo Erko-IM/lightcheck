@@ -38,7 +38,7 @@ mod svg;
 mod system;
 mod tiff;
 #[cfg(test)]
-mod trial;
+pub mod trial;
 mod webp;
 mod xcf;
 mod zipped;
