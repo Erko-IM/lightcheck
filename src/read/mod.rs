@@ -468,6 +468,18 @@ impl Input {
             .find(|reader| (reader.knows)(&self.bytes, &self.end))
     }
 
+    /// Why no reader takes it. A copy that broke off, or a card that lost what
+    /// it had, leaves files of the right name with nothing in them.
+    fn unknown(&self) -> Error {
+        if self.bytes.is_empty() {
+            broken("the file is empty")
+        } else if self.bytes.iter().all(|&byte| byte == 0) {
+            broken("the file has nothing but zeros in it")
+        } else {
+            Error::Unknown
+        }
+    }
+
     /// A picture to look at until the file is read, where that takes long.
     pub fn early(&self, ask: &Ask) -> Option<Picture> {
         catch_unwind(AssertUnwindSafe(|| self.early_here(ask))).ok()?
@@ -508,7 +520,7 @@ impl Input {
 
     pub fn read_here(&self, ask: &Ask) -> Result<Picture, Error> {
         ask.go_on()?;
-        let reader = self.reader().ok_or(Error::Unknown)?;
+        let reader = self.reader().ok_or_else(|| self.unknown())?;
         (reader.read)(Arc::clone(&self.bytes), ask).map(Picture::share_peak)
     }
 }
@@ -627,6 +639,25 @@ mod tests {
     use crate::exif::{Block, Value};
     use crate::write;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_file_with_nothing_in_it_says_so() {
+        let said = |bytes: &[u8]| {
+            let input = Input {
+                bytes: Arc::new(bytes.into()),
+                end: "tif".into(),
+            };
+            let ask = Ask {
+                page: 0,
+                untagged: Named::Srgb,
+                stop: &AtomicBool::new(false),
+            };
+            input.read(&ask).err().unwrap().to_string()
+        };
+        assert!(said(&[]).ends_with("the file is empty"));
+        assert!(said(&[0; 5000]).ends_with("nothing but zeros in it"));
+        assert_eq!(said(b"some notes"), Error::Unknown.to_string());
+    }
 
     #[test]
     fn what_exif_says_of_the_colours_goes_before_what_is_set() {
