@@ -7,9 +7,13 @@ use crate::draw::{Look, Output, Painter, Scene};
 #[cfg(windows)]
 use crate::opengl::{Canvas, Driver, ResetStatus};
 use crate::picture::Picture;
+#[cfg(windows)]
+use crate::quick::Pixel;
 use crate::report;
 use crate::settings::{Converter, Depth, Settings, Space};
 use crate::view::Place;
+#[cfg(windows)]
+use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -233,6 +237,12 @@ mod ahead {
         *BEGUN.lock().unwrap_or_else(PoisonError::into_inner) = Some(begun);
     }
 
+    /// Whether the driver that was begun is there, or none was.
+    pub fn there() -> bool {
+        let begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner);
+        begun.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// What the driver that was begun has for a window, once it is there.
     pub fn early(window: &Window) -> Early {
         let mut early = Early::default();
@@ -256,7 +266,7 @@ mod ahead {
     }
 }
 #[cfg(windows)]
-pub use ahead::{begin, early};
+pub use ahead::{begin, early, there};
 #[cfg(not(windows))]
 pub fn early(_: &Window) -> Early {
     Early::default()
@@ -301,6 +311,43 @@ fn asked(mut wanted: wgpu::InstanceDescriptor) -> wgpu::InstanceDescriptor {
         .flags
         .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
     wanted
+}
+
+/// A window as the processor drew it, for a first look at the picture before
+/// there is anything else to draw with.
+#[cfg(windows)]
+pub struct Glance {
+    pub pixels: Vec<Pixel>,
+    pub size: [u32; 2],
+}
+
+/// The colours for a picture in a window that Windows itself draws, with 8 bits.
+/// Nothing where it would look different from then on.
+#[cfg(any(windows, test))]
+pub fn look_at_first(wish: &Wish, picture: &Picture) -> Option<Look> {
+    let route = Route {
+        format: TextureFormat::Bgra8Unorm,
+        space: SurfaceColorSpace::Srgb,
+        system: false,
+        levels: Some(256),
+        white: 1.0,
+    };
+    if wish.display.managed == Managed::No {
+        return Some(look(wish, &route, false, false).0);
+    }
+    // Windows takes those for sRGB, which has room for no more than this.
+    let fits = picture.source.has_primaries_of(Named::Srgb)
+        && picture.peak <= 1.0
+        && picture.gain.is_none();
+    let screen = Screen::named(Named::Srgb);
+    fits.then(|| Look {
+        output: Output::Screen(Arc::new(screen)),
+        gamut: None,
+        proof: None,
+        warn: false,
+        levels: route.levels.filter(|_| wish.settings.dither),
+        behind: wish.settings.background.light(),
+    })
 }
 
 /// What frames go to.
@@ -483,12 +530,13 @@ impl Gpu {
         on: On,
         #[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows has any"))]
         mut early: Early,
+        #[cfg(windows)] glance: &RefCell<Option<Glance>>,
         mut look: impl FnMut(&Route) -> Look,
     ) -> Result<Gpu, String> {
         #[cfg(windows)]
         let no_canvas = if on != On::Surface {
             let made = early.canvas.take();
-            let made = AssertUnwindSafe(|| Gpu::on_canvas(&window, wish, made, &mut look));
+            let made = AssertUnwindSafe(|| Gpu::on_canvas(&window, wish, made, glance, &mut look));
             // wgpu panics over what a driver doesn't do as it should.
             let made = catch_unwind(made).unwrap_or_else(|_| Err(FAILS.into()));
             match made {
@@ -515,6 +563,7 @@ impl Gpu {
         window: &Arc<Window>,
         wish: &Wish,
         made: Option<Result<Canvas, String>>,
+        glance: &RefCell<Option<Glance>>,
         look: &mut impl FnMut(&Route) -> Look,
     ) -> Result<Gpu, String> {
         let over = crate::display::handle(window).ok_or("the window has no handle")?;
@@ -537,11 +586,44 @@ impl Gpu {
         else {
             return Err("the graphics driver has restarted".into());
         };
+        // Where the window is seen already, so is this try, and nothing else is
+        // to be in it than what is.
+        if let Some(glance) = &*glance.borrow() {
+            gpu.fill(next, glance);
+        }
         if !canvas.works(next) {
             return Err("the graphics driver offers it, and then doesn't show it".into());
         }
         crate::times::step("a try of the canvas");
         Ok(gpu)
+    }
+
+    #[cfg(windows)]
+    fn fill(&self, texture: &wgpu::Texture, glance: &Glance) {
+        use rayon::prelude::*;
+        if glance.size != self.size() {
+            return;
+        }
+        let deep = |&[b, g, r, _]: &Pixel| {
+            let [r, g, b] = [r, g, b].map(|v| (u32::from(v) * 1023 + 127) / 255);
+            r | g << 10 | b << 20 | 3 << 30
+        };
+        let ten: Vec<u32>;
+        let bytes = if texture.format() == TextureFormat::Rgb10a2Unorm {
+            let pixels = glance.pixels.par_iter().with_min_len(4096).map(deep);
+            ten = crate::draw::hands().install(|| pixels.collect());
+            bytemuck::cast_slice(&ten)
+        } else {
+            glance.pixels.as_flattened()
+        };
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(glance.size[0] * size_of::<Pixel>() as u32),
+            rows_per_image: None,
+        };
+        let (to, size) = (texture.as_image_copy(), texture.size());
+        self.queue.write_texture(to, bytes, layout, size);
+        self.queue.submit([]);
     }
 
     fn on_surface(
@@ -657,13 +739,11 @@ impl Gpu {
     }
 
     /// While nobody sees the window, its frames needn't wait for the screen.
+    #[cfg(windows)]
     pub fn hurry(&self, on: bool) {
-        #[cfg(windows)]
         if let Onto::Canvas { canvas, .. } = &self.onto {
             canvas.hurries.set(on);
         }
-        #[cfg(not(windows))]
-        let _ = on;
     }
 
     pub fn has_canvas(&self) -> bool {
@@ -753,7 +833,9 @@ impl Gpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: config.format,
                     // One only ever drawn on would be no texture to OpenGL.
-                    usage: config.usage | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: config.usage
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 }));
             }
@@ -1383,6 +1465,48 @@ mod tests {
         };
         let light = (TextureFormat::Rgba16Float, true, None);
         assert_eq!(on(Depth::Automatic, Some(10), hdr), light);
+    }
+
+    #[test]
+    fn the_first_look_has_the_colours_that_stay_or_is_none() {
+        let picture = |space, bits| {
+            let level = crate::picture::Level {
+                size: [1, 1],
+                light: vec![Default::default()],
+            };
+            let about = crate::picture::About {
+                bits,
+                ..Default::default()
+            };
+            let full = crate::picture::Full::Light(level);
+            Picture::new([1, 1], crate::color::Source::named(space), full, about)
+        };
+        let settings = Settings::default();
+        let first = |managed, space| {
+            let display = Display {
+                managed,
+                primaries: Some(Named::DisplayP3.primaries()),
+                ..Display::default()
+            };
+            let wish = Wish {
+                settings: &settings,
+                display: &display,
+                full_screen: false,
+            };
+            let look = look_at_first(&wish, &picture(space, 8))?;
+            let Output::Screen(screen) = look.output else {
+                panic!("Windows is given values");
+            };
+            assert_eq!(look.levels, Some(256));
+            let is = |space| screen.has(&crate::color::Source::named(space), 256);
+            Some([Named::DisplayP3, Named::Srgb].map(is))
+        };
+        let own = Some([true, false]);
+        assert_eq!(first(Managed::No, Named::Srgb), own);
+        assert_eq!(first(Managed::No, Named::DisplayP3), own);
+        // There, Windows takes them for sRGB, which not every picture fits in.
+        assert_eq!(first(Managed::Yes, Named::Srgb), Some([false, true]));
+        assert_eq!(first(Managed::Yes, Named::DisplayP3), None);
     }
 
     #[test]

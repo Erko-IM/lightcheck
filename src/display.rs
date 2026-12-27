@@ -216,11 +216,12 @@ pub use system::{
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use system::{begin_full as begin_full_x11, deep as deep_x11, id as x11_id};
 #[cfg(windows)]
-pub use system::{cover, handle, most_bits, pointer};
+pub use system::{cover, handle, most_bits, paint, pointer};
 
 #[cfg(windows)]
 mod system {
     use super::{Display, Managed};
+    use crate::quick::Pixel;
     use std::sync::Arc;
     use windows::Win32::Devices::Display::*;
     use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, POINT, RECT};
@@ -265,6 +266,38 @@ mod system {
             for what in whats {
                 let _ = DwmSetWindowAttribute(window, what, (&raw const value).cast(), size);
             }
+        }
+    }
+
+    /// Puts pixels in all of a window by what Windows itself draws with, which
+    /// is there before any graphics driver. Says whether they are.
+    pub fn paint(window: &Window, pixels: &[Pixel], [width, height]: [u32; 2]) -> bool {
+        let Some(window) = handle(window) else {
+            return false;
+        };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                // From the top row down.
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(pixels.len(), width as usize * height as usize);
+        // SAFETY: there are as many pixels as the header says, and what is
+        // drawn on is given back.
+        unsafe {
+            let to = GetDC(Some(window));
+            let from = pixels.as_ptr().cast();
+            let info = &raw const info;
+            let (w, h) = (width, height);
+            let rows = SetDIBitsToDevice(to, 0, 0, w, h, 0, 0, 0, h, from, info, DIB_RGB_COLORS);
+            ReleaseDC(Some(window), to);
+            rows == height as i32 && GdiFlush().as_bool()
         }
     }
 

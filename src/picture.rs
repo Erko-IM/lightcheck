@@ -372,6 +372,15 @@ impl Picture {
         }
     }
 
+    /// The light of so many of row `y`'s pixels together for each of `sums`, on top
+    /// of what they have. Only for pixels in a file's own numbers without alpha.
+    #[cfg(any(windows, test))]
+    pub fn add_up(&self, y: usize, each: usize, sums: &mut [[f32; 4]]) {
+        if let Full::Coded(coded, table) = &self.full {
+            coded.add_up(table, y, each, sums);
+        }
+    }
+
     /// Row `y` of a level.
     fn level_row(&self, smaller: &[Level], level: usize, y: usize, out: &mut [[f32; 4]]) {
         match level.checked_sub(1) {
@@ -554,6 +563,31 @@ impl Coded {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn add_up(&self, table: &Table, y: usize, each: usize, sums: &mut [[f32; 4]]) {
+        let raw = self.raw(0, y, sums.len() * each);
+        let (low, high) = (u16::from_le_bytes, u16::from_be_bytes);
+        // What comes after a grey is not a green.
+        let channels = if self.colors == 3 { self.channels } else { 0 };
+        match (self.sample, channels) {
+            (Sample::U8, 3) => added::<1, 256, 3>(raw, table, each, sums, |b| b[0].into()),
+            (Sample::U8, 4) => added::<1, 256, 4>(raw, table, each, sums, |b| b[0].into()),
+            (Sample::U16, 3) => added::<2, 65536, 3>(raw, table, each, sums, |b| low(b).into()),
+            (Sample::U16Swapped, 3) => {
+                added::<2, 65536, 3>(raw, table, each, sums, |b| high(b).into());
+            }
+            _ => {
+                let mut row = vec![[0.0; 4]; sums.len() * each];
+                self.row(table, 0, y, &mut row);
+                for (sum, some) in sums.iter_mut().zip(row.chunks_exact(each)) {
+                    for pixel in some {
+                        (0..4).for_each(|c| sum[c] += pixel[c]);
+                    }
+                }
+            }
+        }
+    }
+
     /// `B` bytes a sample, with `N` values.
     fn pixels<const B: usize, const N: usize>(
         &self,
@@ -609,6 +643,37 @@ impl Coded {
                 [*r, *g, *b] = on_screen([*r / *a, *g / *a, *b / *a]).map(|v| v * *a);
             }
         }
+    }
+}
+
+/// For pixels of `C` samples of `B` bytes, with `N` values.
+#[cfg(any(windows, test))]
+fn added<const B: usize, const N: usize, const C: usize>(
+    raw: &[u8],
+    table: &Table,
+    each: usize,
+    sums: &mut [[f32; 4]],
+    value: impl Fn([u8; B]) -> usize,
+) {
+    let [r, g, b] = table.values::<N>();
+    let (pixels, _) = raw.as_chunks::<B>().0.as_chunks::<C>();
+    // Mostly it is two, which goes faster by itself.
+    if each == 2 {
+        for (sum, [one, other]) in sums.iter_mut().zip(pixels.as_chunks().0) {
+            sum[0] += r[value(one[0]) % N] + r[value(other[0]) % N];
+            sum[1] += g[value(one[1]) % N] + g[value(other[1]) % N];
+            sum[2] += b[value(one[2]) % N] + b[value(other[2]) % N];
+            sum[3] += 2.0;
+        }
+        return;
+    }
+    for (sum, some) in sums.iter_mut().zip(pixels.chunks_exact(each)) {
+        for pixel in some {
+            sum[0] += r[value(pixel[0]) % N];
+            sum[1] += g[value(pixel[1]) % N];
+            sum[2] += b[value(pixel[2]) % N];
+        }
+        sum[3] += each as f32;
     }
 }
 

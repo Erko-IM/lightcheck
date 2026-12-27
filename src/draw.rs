@@ -457,7 +457,8 @@ impl Painter {
         }
         self.queue
             .write_buffer(&self.data, 0, bytemuck::bytes_of(&self.look_data(scene)));
-        let clear = self.background();
+        let [r, g, b] = background(&self.look);
+        let clear = wgpu::Color { r, g, b, a: 1.0 };
         // Those shown as they are have nothing to filter.
         let filters = places.first().is_some_and(|tile| tile.reach > 0.0);
         let strips = self.strips.as_mut().filter(|_| filters);
@@ -671,20 +672,6 @@ impl Painter {
         self.tiles.retain(|_, t| t.used >= oldest || t.used == now);
     }
 
-    fn background(&self) -> wgpu::Color {
-        let grey = f64::from(self.look.behind);
-        let [r, g, b] = match &self.look.output {
-            Output::Extended { white, .. } => [grey * f64::from(*white); 3],
-            Output::Screen(screen) => screen
-                .encode(color::apply(
-                    &color::colorants(&Named::Srgb.profile()),
-                    [grey; 3],
-                ))
-                .map(f64::from),
-        };
-        wgpu::Color { r, g, b, a: 1.0 }
-    }
-
     fn look_data(&self, scene: &Scene) -> LookData {
         let look = &self.look;
         let srgb = color::colorants(&Named::Srgb.profile());
@@ -697,16 +684,9 @@ impl Painter {
         };
         let through = |a: &Matrix, b: &Matrix| columns(&color::multiply(a, b));
         let proof = look.proof.as_deref();
-        // Dither would only add noise to values the screen has exactly.
-        let exact = scene.picture.is_some_and(|(picture, ..)| {
-            let Output::Screen(screen) = &look.output else {
-                return false;
-            };
-            let few = |levels| picture.bits < 32 && 1 << picture.bits <= levels;
-            proof.is_none()
-                && look.levels.is_some_and(few)
-                && screen.has(&picture.source, 1 << picture.bits)
-        });
+        let exact = scene
+            .picture
+            .is_some_and(|(picture, ..)| exact(picture, look));
         let room = self.room();
         let map = scene
             .picture
@@ -742,12 +722,7 @@ impl Painter {
             ui_to_screen: through(&from_xyz, &srgb),
             offsets,
             behind: look.behind,
-            // A shade to either side, so that they show on any background.
-            squares: if look.behind > 0.2 {
-                look.behind * 0.7
-            } else {
-                look.behind + 0.04
-            },
+            squares: squares(look.behind),
             step: look
                 .levels
                 .filter(|_| !exact)
@@ -779,14 +754,51 @@ pub fn hands() -> &'static rayon::ThreadPool {
     })
 }
 
+/// What there is beside a picture, as it is sent to the screen.
+pub fn background(look: &Look) -> [f64; 3] {
+    let grey = f64::from(look.behind);
+    match &look.output {
+        Output::Extended { white, .. } => [grey * f64::from(*white); 3],
+        Output::Screen(screen) => sent(screen, [grey; 3]).map(f64::from),
+    }
+}
+
+/// What a screen is sent for a colour, by its light in sRGB.
+pub fn sent(screen: &Screen, light: [f64; 3]) -> [f32; 3] {
+    let srgb = color::colorants(&Named::Srgb.profile());
+    screen.encode(color::apply(&srgb, light))
+}
+
+/// The light of the squares seen through a picture, a shade to either side of
+/// what is behind them, so that they show on any of it.
+pub fn squares(behind: f32) -> f32 {
+    if behind > 0.2 {
+        behind * 0.7
+    } else {
+        behind + 0.04
+    }
+}
+
+/// Whether a screen has a picture's values as they are. Dither would only add
+/// noise to them.
+pub fn exact(picture: &Picture, look: &Look) -> bool {
+    let Output::Screen(screen) = &look.output else {
+        return false;
+    };
+    let few = |levels| picture.bits < 32 && 1 << picture.bits <= levels;
+    look.proof.is_none()
+        && look.levels.is_some_and(few)
+        && screen.has(&picture.source, 1 << picture.bits)
+}
+
 /// The smallest copy that still has a pixel for each of the screen's.
-fn best_level(picture: &Picture, scale: f64) -> usize {
+pub fn best_level(picture: &Picture, scale: f64) -> usize {
     let halvings = (1.0 / scale).log2().floor().max(0.0) as usize;
     halvings.min(picture.levels() - 1)
 }
 
 /// From a point of the screen to one of a level's pixels.
-fn to_level(picture: &Picture, level: usize, place: Place) -> ([[f64; 2]; 2], [f64; 2]) {
+pub fn to_level(picture: &Picture, level: usize, place: Place) -> ([[f64; 2]; 2], [f64; 2]) {
     let (m, t) = place.turn.back(picture.size.map(|v| v as f64));
     let shrink = (1u64 << level) as f64;
     let by = 1.0 / (place.scale * shrink);
@@ -795,6 +807,18 @@ fn to_level(picture: &Picture, level: usize, place: Place) -> ([[f64; 2]; 2], [f
         (-(m[i][0] * from[0] + m[i][1] * from[1]) / place.scale + t[i]) / shrink
     });
     (m.map(|row| row.map(|v| v * by)), offset)
+}
+
+/// How many pixels of a copy go into one of the screen's, or 0 to show them as
+/// they are.
+pub fn reach(picture: &Picture, place: Place, level: usize) -> f32 {
+    // Of one that stands in for the real one, no pixel is worth a look.
+    let squares = place.scale >= SQUARES && picture.real.is_none();
+    if place.scale == 1.0 || squares {
+        0.0
+    } else {
+        (1.0 / (place.scale * (1u64 << level) as f64)).min(FURTHEST) as f32
+    }
 }
 
 fn in_sight(picture: &Picture, id: u64, level: usize, place: Place, window: [u32; 2]) -> Vec<Key> {
@@ -860,13 +884,6 @@ fn tile_data(
     let [sw, sh] = window.map(f64::from);
     let near = |i: usize| on_screen[0][i].min(on_screen[1][i]);
     let far = |i: usize| on_screen[0][i].max(on_screen[1][i]);
-    // Of one that stands in for the real one, no pixel is worth a look.
-    let squares = place.scale >= SQUARES && picture.real.is_none();
-    let reach = if place.scale == 1.0 || squares {
-        0.0
-    } else {
-        (1.0 / (place.scale * (1u64 << level) as f64)).min(FURTHEST)
-    };
     TileData {
         place: [
             near(0) / sw * 2.0 - 1.0,
@@ -883,7 +900,7 @@ fn tile_data(
             let [x, y] = [each(0), each(1)];
             [x, y, from.x as f64 * x, from.y as f64 * y].map(|v| v as f32)
         },
-        reach: reach as f32,
+        reach: reach(picture, place, level),
         strip: [0.0; 2],
     }
 }

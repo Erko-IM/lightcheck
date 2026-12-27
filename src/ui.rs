@@ -40,7 +40,7 @@ const EDGE: Color32 = Color32::from_rgb(58, 58, 58);
 const TEXT: Color32 = Color32::from_rgb(225, 225, 225);
 const QUIET: Color32 = Color32::from_rgb(150, 150, 150);
 /// Pale yellow, which neither a dark picture nor what is behind it has.
-const LINE: Color32 = Color32::from_rgb(240, 228, 160);
+pub const LINE: Color32 = Color32::from_rgb(240, 228, 160);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
@@ -324,20 +324,24 @@ pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
     message(&context, core, frame, room);
 }
 
-/// A line that shows where the picture ends, right beside it and on none of its
-/// pixels. `edges` are in the screen's.
-fn outline(painter: &egui::Painter, edges: [f64; 4], scale: f32) {
+/// The four sides of a line that shows where the picture ends, right beside it
+/// and on none of its pixels. All are in the screen's.
+pub fn sides(edges: [f64; 4], scale: f32) -> [[f32; 4]; 4] {
     let [left, top, right, bottom] = edges.map(|v| v.round() as f32);
     // One of a single pixel gets lost on a screen with small ones.
     let wide = scale.round().max(2.0);
-    // Not as rectangles, whose sides egui softens into what is next to them.
-    let mut line = egui::Mesh::default();
-    for [x, y, to_x, to_y] in [
+    [
         [left - wide, top - wide, right + wide, top],
         [left - wide, bottom, right + wide, bottom + wide],
         [left - wide, top, left, bottom],
         [right, top, right + wide, bottom],
-    ] {
+    ]
+}
+
+fn outline(painter: &egui::Painter, edges: [f64; 4], scale: f32) {
+    // Not as rectangles, whose sides egui softens into what is next to them.
+    let mut line = egui::Mesh::default();
+    for [x, y, to_x, to_y] in sides(edges, scale) {
         let [from, to] = [[x, y], [to_x, to_y]].map(|at| egui::Pos2::from(at) / scale);
         line.add_colored_rect(egui::Rect::from_min_max(from, to), LINE);
     }

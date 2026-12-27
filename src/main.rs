@@ -33,6 +33,8 @@ mod pattern;
 mod picture;
 #[cfg(feature = "lab")]
 mod pixels;
+#[cfg(any(windows, test))]
+mod quick;
 #[cfg(test)]
 mod rawtest;
 mod read;

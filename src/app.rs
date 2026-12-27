@@ -16,6 +16,8 @@ use crate::loader::{self, Key, Loaded, Loader};
 use crate::open_with;
 use crate::pattern;
 use crate::picture::Picture;
+#[cfg(windows)]
+use crate::quick;
 use crate::report;
 use crate::settings::{Order, Placed, Settings, Space, Wheel};
 use crate::times;
@@ -573,13 +575,55 @@ impl Core {
         loaded.is_some_and(|loaded| self.put(key, loaded))
     }
 
-    /// Has the first picture be there before the window is seen, unless it takes
-    /// so long that an empty one is better than none.
-    fn wait_for_first(&mut self) {
-        const MOST: Duration = Duration::from_millis(400);
+    /// Puts the picture in the window by itself, before there is anything else to
+    /// draw it with.
+    #[cfg(windows)]
+    fn glance(&mut self, window: &Window) -> Option<gpu::Glance> {
+        self.arrived();
+        let size: [u32; 2] = window.inner_size().into();
+        let scale = window.scale_factor();
+        let place = self.place(self.frame(size, scale))?;
+        let (picture, _) = self.shown.as_ref()?.now();
+        let (sides, wish) = (size.map(|v| v as usize), self.wish());
+        let (look, mut pixels) = quick::apart(|| {
+            let look = gpu::look_at_first(&wish, picture)?;
+            let pixels = quick::drawn(picture, place.of(picture.size), &look, sides)?;
+            Some((look, pixels))
+        })?;
+        let [r, g, b, _] = egui::Rgba::from(ui::LINE).to_array().map(f64::from);
+        for side in ui::sides(place.edges(), scale as f32) {
+            quick::fill(&mut pixels, sides[0], &look, side, [r, g, b]);
+        }
+        if !crate::display::paint(window, &pixels, size) {
+            return None;
+        }
+        self.uncover(window);
+        times::step("a first look");
+        Some(gpu::Glance { pixels, size })
+    }
+
+    /// Lets the window be seen.
+    #[cfg(windows)]
+    fn uncover(&mut self, window: &Window) {
+        crate::display::cover(window, false);
+        // It hears of the pointer only once that moves, and the wheel may turn
+        // before.
+        if let Some(at) = crate::display::pointer(window) {
+            self.pointer = at;
+        }
+    }
+
+    /// Waits for the first picture, until it has been so long that something else
+    /// is better.
+    fn wait_for_first(&mut self, enough: impl Fn(Duration) -> bool) {
         let began = Instant::now();
-        while self.asked.is_some() && !self.arrived() && began.elapsed() < MOST {
+        self.arrived();
+        while self.asked.is_some() && self.shown.is_none() && self.failed.is_none() {
+            if enough(began.elapsed()) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
+            self.arrived();
         }
     }
 
@@ -879,9 +923,16 @@ pub struct App {
     /// Those of others that were started together with this one.
     #[cfg(windows)]
     brought: Arc<Brought>,
-    /// Since when the window waits, out of sight, for a frame to be seen with.
+    /// Since when the window waits for a frame with all in it that Windows has
+    /// to say as it opens, out of sight unless `glanced`.
     #[cfg(windows)]
     covered: Option<Instant>,
+    /// It is seen already, with what the processor drew.
+    #[cfg(windows)]
+    glanced: bool,
+    /// The graphics card hasn't drawn any frame yet.
+    #[cfg(windows)]
+    first: bool,
     /// The screen the window is on.
     screen: Option<MonitorHandle>,
     wake_at: Option<Instant>,
@@ -955,6 +1006,10 @@ impl App {
             brought: Arc::default(),
             #[cfg(windows)]
             covered: None,
+            #[cfg(windows)]
+            glanced: false,
+            #[cfg(windows)]
+            first: true,
             screen: None,
             wake_at: None,
             placed: None,
@@ -1083,16 +1138,18 @@ impl App {
     }
 
     fn title(&self) {
-        let Some(shown) = &self.shown else { return };
-        let name = self
-            .core
-            .files
-            .get(self.core.index)
-            .and_then(|p| p.file_name());
-        let title = name.map_or("lightcheck".into(), |name| {
+        if let Some(shown) = &self.shown {
+            shown.window.set_title(&self.name());
+        }
+    }
+
+    /// What the window is called.
+    fn name(&self) -> String {
+        let file = self.core.files.get(self.core.index);
+        let name = file.and_then(|file| file.file_name());
+        name.map_or("lightcheck".into(), |name| {
             format!("{} - lightcheck", name.to_string_lossy())
-        });
-        shown.window.set_title(&title);
+        })
     }
 
     fn scale(&self) -> f64 {
@@ -1549,6 +1606,13 @@ impl App {
         // The first of one that passes is all there is time for.
         let passes = self.core.rushes;
         let patience = Duration::from_millis(if passes && !self.core.drawn { 0 } else { 12 });
+        // What is seen already has all of the picture, and stays until this has.
+        #[cfg(windows)]
+        let patience = if std::mem::take(&mut self.first) && self.glanced {
+            Duration::from_secs(1)
+        } else {
+            patience
+        };
         let drawn = shown.gpu.draw(picture, panels, patience, passes);
         let coarse = self.core.shown.as_ref().is_some_and(OnScreen::stands_in);
         self.settled = drawn == Drawn::All && !coarse;
@@ -1611,20 +1675,16 @@ impl App {
             .any(|(picture, id, place)| shown.gpu.prepare(picture, *id, *place))
     }
 
-    /// Lets the window be seen, once it has a frame in it.
+    /// Has the window be one like any other, once it has a frame in it.
     #[cfg(windows)]
     fn uncover(&mut self) {
         if self.covered.take().is_some()
+            && !self.glanced
             && let Some(shown) = &self.shown
         {
             shown.gpu.finish();
             shown.gpu.hurry(false);
-            crate::display::cover(&shown.window, false);
-            // It hears of the pointer only once that moves, and the wheel may
-            // turn before.
-            if let Some(at) = crate::display::pointer(&shown.window) {
-                self.core.pointer = at;
-            }
+            self.core.uncover(&shown.window);
         }
     }
 
@@ -1650,7 +1710,7 @@ impl App {
             .primary_monitor()
             .or_else(|| events.available_monitors().next());
         let mut wanted = Window::default_attributes()
-            .with_title("lightcheck")
+            .with_title(self.name())
             .with_theme(Some(Theme::Dark))
             .with_min_inner_size(LogicalSize::new(360.0, 240.0))
             .with_visible(cfg!(target_os = "macos"));
@@ -1751,7 +1811,8 @@ impl App {
             crate::display::begin_full_x11(&window);
         }
         let shown = self.equip(window, false)?;
-        shown.gpu.hurry(true);
+        #[cfg(windows)]
+        shown.gpu.hurry(!self.glanced);
         Ok(shown)
     }
 
@@ -1764,10 +1825,19 @@ impl App {
         let letters = std::thread::spawn(move || ui::ready(scale));
         let display = Display::asked(&window);
         self.screen = window.current_monitor();
-        let early = gpu::early(&window);
         self.core.display = display();
         times::step("what the screen is");
         let core = &mut self.core;
+        // Of a window that is seen for the first time.
+        #[cfg(windows)]
+        let (glance, first) = (RefCell::new(None), self.restarts.is_empty());
+        #[cfg(windows)]
+        if first {
+            // Before the driver is there, nothing else can be done.
+            core.wait_for_first(|_| gpu::there());
+            glance.replace(core.glance(&window));
+        }
+        let early = gpu::early(&window);
         let (settings, display) = (core.settings.clone(), core.display.clone());
         let wish = Wish {
             settings: &settings,
@@ -1779,9 +1849,22 @@ impl App {
             true => On::Canvas,
             false => On::Surface,
         };
-        let gpu = Gpu::new(Arc::clone(&window), &wish, on, early, |route| {
+        let look = |route: &gpu::Route| {
+            #[cfg(windows)]
+            if first && glance.borrow().is_none() {
+                glance.replace(core.glance(&window));
+            }
             core.look(route)
-        })?;
+        };
+        let on_it = Arc::clone(&window);
+        #[cfg(windows)]
+        let gpu = Gpu::new(on_it, &wish, on, early, &glance, look)?;
+        #[cfg(not(windows))]
+        let gpu = Gpu::new(on_it, &wish, on, early, look)?;
+        #[cfg(windows)]
+        {
+            self.glanced |= glance.into_inner().is_some();
+        }
         times::step("the graphics card set up");
         self.on_surface |= !gpu.has_canvas();
         core.no_canvas = gpu.no_canvas.clone().or(core.no_canvas.take());
@@ -2207,7 +2290,10 @@ impl ApplicationHandler<Event> for App {
         if cfg!(target_os = "macos") {
             self.core.arrived();
         } else {
-            self.core.wait_for_first();
+            // The window is not to be seen without it, but an empty one is better
+            // than none.
+            const MOST: Duration = Duration::from_millis(400);
+            self.core.wait_for_first(|so_far| so_far > MOST);
         }
         self.title();
         self.draw(events);

@@ -1034,7 +1034,7 @@ fn cut(shape: &[[f64; 2]], from: [f64; 2], to: [f64; 2], side: f64) -> Vec<[f64;
 
 /// Between the four corners of the tetrahedron a colour falls in, which keeps
 /// greys on the cube's grey diagonal.
-fn tetrahedral(cube: &[[f32; 4]], at: [f32; 3]) -> [f32; 3] {
+pub fn tetrahedral(cube: &[[f32; 4]], at: [f32; 3]) -> [f32; 3] {
     let scaled = at.map(|v| v.clamp(0.0, 1.0) * (CUBE - 1) as f32);
     let low = scaled.map(|v| (v as usize).min(CUBE - 2));
     let part = [0, 1, 2].map(|c| scaled[c] - low[c] as f32);

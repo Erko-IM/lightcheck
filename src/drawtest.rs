@@ -4,6 +4,7 @@ use crate::color::{self, D50, Kind, Matrix, Named, Proof, Screen, Source, Table}
 use crate::draw::{Look, Output, Painter, Scene, in_time, into_memory};
 use crate::gain::{self, Gain, How};
 use crate::picture::{About, Alpha, Coded, Full, Level, Picture, Sample, Turn};
+use crate::quick;
 use crate::table::{FromXyz, ToXyz};
 use crate::view::{Frame, View, Zoom};
 use half::f16;
@@ -444,6 +445,94 @@ fn nothing_is_left_of_the_picture_before() {
         assert!(shown.whole(picture, look(id)) == alone[id], "{id}");
     }
     assert!(alone[0] == alone[4] && alone[0] != alone[2]);
+}
+
+/// The first look at a picture is the processor's, and nobody is to see the
+/// graphics card take over from it.
+#[test]
+fn the_first_look_is_what_the_graphics_card_draws() {
+    let size = [1301, 807];
+    let value = |x: usize, y: usize| {
+        let noise = (x * 7919 + y * 104_729 + x * y * 31) % 9000;
+        let edge = (x / 37 + y / 23) % 3 * 24_000;
+        [noise + edge, edge + 9000 - noise, noise * 7].map(|v| v as u16)
+    };
+    let deep = sixteen(size, Named::AdobeRgb, value);
+    let source = Source::named(Named::Srgb);
+    let about = || About {
+        bits: 8,
+        ..About::default()
+    };
+    let eight = |colors: usize, channels: usize, alpha| {
+        let bytes = (0..size[0] * size[1]).flat_map(|i| {
+            let [r, g, b] = value(i % size[0], i / size[0]).map(|v| (v >> 8) as u8);
+            [r, g, b, (i / 5) as u8].into_iter().take(channels)
+        });
+        let coded = Coded {
+            colors,
+            ..Coded::packed(bytes.collect(), size[0], Sample::U8, 3, alpha)
+        };
+        let full = Full::Coded(coded, Table::of_bits(&source, 8));
+        Picture::new(size, source.clone(), full, about())
+    };
+    let mut bright = sixteen(size, Named::DisplayP3, value);
+    bright.peak = 3.0;
+    let pictures = [
+        ("16 bits", deep),
+        ("8 bits", eight(3, 3, Alpha::None)),
+        ("a grey with more to it", eight(1, 3, Alpha::None)),
+        ("one seen through", eight(3, 4, Alpha::Straight).ready()),
+        ("one brighter than white", bright),
+    ];
+    let (device, queue) = gpu();
+    let window = [900, 610];
+    for (name, mut picture) in pictures {
+        for (zoom, turn) in [
+            (1.0, 1),
+            (1.0, 6),
+            (0.69, 1),
+            (0.47, 8),
+            (0.31, 1),
+            (0.2, 3),
+        ] {
+            picture.turn = Turn::from_exif(turn);
+            let view = View {
+                zoom: Zoom::By(zoom),
+                ..View::default()
+            };
+            let [w, h] = window.map(f64::from);
+            let frame = Frame {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h,
+            };
+            let place = view.place(size, picture.turn, frame);
+            let look = Look {
+                behind: 0.05,
+                ..look(Named::AdobeRgb, Some(256))
+            };
+            let sides = window.map(|v| v as usize);
+            let first = quick::apart(|| quick::drawn(&picture, place, &look, sides)).unwrap();
+            let format = wgpu::TextureFormat::Bgra8Unorm;
+            let mut painter = Painter::new(&device, &queue, format, look);
+            let scene = Scene {
+                picture: Some((&picture, 1, place)),
+                passes: false,
+                ui: None,
+                size: window,
+            };
+            let then = into_memory(&mut painter, &scene);
+            let both = first.as_flattened().iter().zip(&then);
+            let off = |by: u8| both.clone().filter(|(a, b)| a.abs_diff(**b) > by).count();
+            let (one, more) = (off(0), off(1));
+            let all = then.len();
+            assert!(
+                more == 0 && one * 20 < all,
+                "{name} at {zoom}, turned {turn}: {one} and {more} of {all} are off"
+            );
+        }
+    }
 }
 
 /// Across first and then down is the same as both at one go, whichever way up

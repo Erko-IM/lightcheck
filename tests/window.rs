@@ -396,9 +396,15 @@ fn a_window_is_first_seen_with_its_picture_in_it() {
         assert_eq!(shot.wrong(), [], "{depth}, maximized: {maximized}");
         // SAFETY: a window.
         assert_eq!(unsafe { IsZoomed(window) }.as_bool(), maximized);
+        // What draws it from then on takes over without a trace.
         let began = Instant::now();
-        while began.elapsed() < Duration::from_secs(1) {
+        while began.elapsed() < Duration::from_secs(3) {
             assert!(seen(window), "gone after {:?}", began.elapsed());
+            let shot = Shot::of(window);
+            if !shot.wrong().is_empty() {
+                shot.save(&format!("window-later-{depth}-{maximized}.png"));
+                panic!("{:?} after {:?}", shot.wrong(), began.elapsed());
+            }
             sleep(Duration::from_millis(1));
         }
     }

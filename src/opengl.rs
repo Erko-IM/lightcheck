@@ -59,13 +59,13 @@ struct Pane {
 }
 
 impl Pane {
-    /// One that nobody sees, or one that fills another.
+    /// One of its own or one to fill another with, neither of them seen yet.
     fn new(over: Option<HWND>) -> Result<Pane, String> {
         let class = class()?;
         // One that is disabled leaves the mouse, fingers and pens to the one
         // it is in.
         let style = match over {
-            Some(_) => WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS,
+            Some(_) => WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
             None => WS_POPUP,
         };
         // SAFETY: the class is there for good, and `Drop` gives back what is
@@ -356,7 +356,8 @@ impl Canvas {
     }
 
     /// Whether what is drawn gets to the window at all, tried with a texture of
-    /// its size: a driver may offer more than it does.
+    /// its size: a driver may offer more than it does. The canvas is seen from
+    /// then on, and what it is laid over no more.
     pub fn works(&self, drawn: &wgpu::Texture) -> bool {
         let gl = &self.gl;
         // SAFETY: the context is current on this thread.
@@ -365,7 +366,13 @@ impl Canvas {
         // the context is lost.
         let _ = (0..100).take_while(|_| error()).count();
         self.pace(0);
-        self.lay(drawn) && !error() && self.swap()
+        let shown = || self.lay(drawn) && !error() && self.swap();
+        // It is black until the first one, and perhaps no larger than it was at
+        // first until the second.
+        shown();
+        // SAFETY: the window is this one's own.
+        let _ = unsafe { ShowWindow(self.pane.window, SW_SHOWNA) };
+        shown() && shown()
     }
 
     fn pace(&self, frames: i32) -> bool {
