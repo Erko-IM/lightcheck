@@ -104,8 +104,14 @@ x11rb = "0.14.0"
 # textures with every desktop OpenGL, as all of them can, where wgpu asks for an
 # extension that not all list. Pictures come up far more slowly without. And it
 # keeps what Direct3D's compiler makes of a shader where an app can get at it.
+#
+# On Windows winit has a new window wait for what nobody has asked for yet: what
+# is on each key of the keyboard, Explorer's taskbar and files being dropped on
+# it. This is 0.30.13 with all of that once the window is there, and with one
+# that opens maximized shown without being the active one.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }
+winit = { path = "vendor/winit" }
 
 # Of what a debugger could be told, only what names our own lines in a
 # backtrace: all of it takes gigabytes, on disk and in memory while linking.
