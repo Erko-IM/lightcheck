@@ -46,7 +46,9 @@ pub fn decode(from: &[u8], to: &mut [u8]) -> Option<usize> {
     let (mut last, mut start): (Entry, usize) = (0, 0);
     while out < to.len() {
         // Four codes at a time, as long as nothing is special about them.
+        // Codes grow a bit one entry before they have to.
         'quick: while last != 0
+            && next + 4 < (1 << width) - 1
             && let Some(eight) = from.get(at..at + 8)
         {
             // A byte that only partly fits comes again next time, and lands
@@ -55,38 +57,29 @@ pub fn decode(from: &[u8], to: &mut [u8]) -> Option<usize> {
             at += (63 - held as usize) / 8;
             held |= 56;
             for _ in 0..4 {
-                let code = (bits >> (64 - width)) as usize;
-                // Codes grow a bit one entry before they have to.
-                if code >= next || code & !1 == CLEAR || next + 2 >= 1 << width {
+                let entry = table[(bits >> (64 - width)) as usize % 4096];
+                let count = entry >> 56;
+                if count.wrapping_sub(1) >= 7 {
                     break 'quick;
                 }
-                let entry = table[code % 4096];
-                let first;
-                let count = (entry >> 56) as usize;
-                if count <= 7 {
-                    let Some(room) = to.get_mut(out..out + 8) else {
-                        break 'quick;
-                    };
-                    room.copy_from_slice(&entry.to_le_bytes());
-                    first = entry & 255;
-                    table[next % 4096] = longer(last, start, first);
-                    (last, start) = (entry, out);
-                    out += count;
-                } else {
-                    let (place, count) =
-                        (entry as u32 as usize, (entry >> 32 & 0xff_ffff) as usize);
-                    first = u64::from(to[place]);
-                    table[next % 4096] = longer(last, start, first);
-                    (last, start) = (entry, out);
-                    out = copy(to, place, out, count);
-                    if out == to.len() {
-                        break 'quick;
-                    }
-                }
+                let Some(room) = to.get_mut(out..out + 8) else {
+                    break 'quick;
+                };
+                room.copy_from_slice(&entry.to_le_bytes());
+                table[next % 4096] = longer(last, start, entry & 255);
+                (last, start) = (entry, out);
+                out += count as usize;
                 next += 1;
                 bits <<= width;
                 held -= width;
             }
+        }
+        if held < width
+            && let Some(eight) = from.get(at..at + 8)
+        {
+            bits |= u64::from_be_bytes(eight.try_into().ok()?) >> held;
+            at += (63 - held as usize) / 8;
+            held |= 56;
         }
         while held <= 56 && at < from.len() {
             bits |= u64::from(from[at]) << (56 - held);
@@ -100,6 +93,7 @@ pub fn decode(from: &[u8], to: &mut [u8]) -> Option<usize> {
         bits <<= width;
         held -= width;
         if code == CLEAR {
+            table[CLEAR..next].fill(0);
             (next, width, last) = (END + 1, 9, 0);
             continue;
         }
