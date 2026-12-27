@@ -48,19 +48,14 @@ pub fn shown(folder: &Path, picture: Option<&OsStr>) -> Option<Vec<OsString>> {
 ///
 /// COM must be ready on this thread.
 unsafe fn ask(folder: &Path, picture: Option<&OsStr>) -> Result<Option<Vec<OsString>>> {
-    let folder = folder.canonicalize()?;
     let mut first = None;
     // SAFETY: as the caller says.
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
-        for i in 0..windows.Count()? {
-            // Each tab counts, and so do windows of other kinds.
-            let Ok(view) = view(&windows, i) else {
-                continue;
-            };
-            if !path(&view).is_ok_and(|path| path.canonicalize().is_ok_and(|path| path == folder)) {
-                continue;
-            }
+        // Each tab counts, and so do windows of other kinds.
+        let all = (0..windows.Count()?).filter_map(|i| view(&windows, i).ok());
+        let all: Vec<_> = all.filter_map(|v| Some((path(&v).ok()?, v))).collect();
+        for view in of_folder(folder, all) {
             let selected = view.GetSelection(false).and_then(|items| names(&items));
             let here = picture
                 .is_some_and(|picture| selected.is_ok_and(|all| all.iter().any(|n| n == picture)));
@@ -74,6 +69,28 @@ unsafe fn ask(folder: &Path, picture: Option<&OsStr>) -> Result<Option<Vec<OsStr
         }
     }
     Ok(first)
+}
+
+/// Those of the windows, each with what it shows, that show this folder.
+///
+/// It may have two names, as one on another computer does that has a letter,
+/// too. Only the disk tells, and that of some other window may be long gone or
+/// asleep, so it is asked only where no window has the folder by its own name.
+fn of_folder<T>(folder: &Path, windows: Vec<(PathBuf, T)>) -> Vec<T> {
+    let name = folder.as_os_str();
+    let named = |path: &Path| path.as_os_str().eq_ignore_ascii_case(name);
+    let by_name = windows.iter().any(|(path, _)| named(path));
+    let whole = if by_name {
+        None
+    } else {
+        folder.canonicalize().ok()
+    };
+    let same = |path: &Path| match &whole {
+        Some(whole) => path.canonicalize().is_ok_and(|path| path == *whole),
+        None => named(path),
+    };
+    let all = windows.into_iter().filter(|(path, _)| same(path));
+    all.map(|(_, window)| window).collect()
 }
 
 /// # Safety
@@ -158,6 +175,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
         }
         None
+    }
+
+    #[test]
+    fn a_window_is_found_by_the_name_of_its_folder_and_else_by_the_folder() {
+        let windows = |names: &[&str]| -> Vec<(PathBuf, usize)> {
+            names.iter().map(PathBuf::from).zip(0..).collect()
+        };
+        // On a disk that isn't there, which nobody has to wait for.
+        let gone = windows(&[r"\\gone\Photos", r"Q:\PHOTOS\May", r"Q:\Photos"]);
+        assert_eq!(of_folder(Path::new(r"Q:\Photos\may"), gone), [1]);
+        let here = std::env::temp_dir().canonicalize().unwrap();
+        let other = here.join(r"..").join(here.file_name().unwrap());
+        let names = [r"Q:\Photos", here.to_str().unwrap()];
+        assert_eq!(of_folder(&other, windows(&names)), [1]);
     }
 
     #[test]
