@@ -69,6 +69,9 @@ pub enum Event {
     /// The screens are not what they were.
     #[cfg(target_os = "macos")]
     Screens,
+    /// What the screen is, as Windows has answered this many questions.
+    #[cfg(windows)]
+    Screen(Display, u64),
 }
 
 /// The pictures among all that was to be opened.
@@ -900,6 +903,10 @@ pub struct App {
     looked: Instant,
     /// The last frame had all there is of its picture.
     settled: bool,
+    /// How often Windows was asked what the screen is. Only the last answer
+    /// counts, as they needn't come in turn.
+    #[cfg(windows)]
+    asks: u64,
     /// When the graphics driver restarted, lately.
     restarts: Vec<Instant>,
     /// The window has been drawn on by its own surface, after which Windows
@@ -958,6 +965,8 @@ impl App {
             leaving: false,
             looked: Instant::now(),
             settled: false,
+            #[cfg(windows)]
+            asks: 0,
             restarts: Vec::new(),
             on_surface: false,
             trouble: None,
@@ -1190,7 +1199,7 @@ impl App {
                 {
                     core.ui.say(why);
                 }
-                self.adapt();
+                self.ask_screen(None);
             }
             Act::Pattern => {
                 core.pattern = if core.pattern.is_some() {
@@ -1336,21 +1345,53 @@ impl App {
     }
 
     /// Reads the settings again, which another window may have changed since.
-    fn catch_up(&mut self) {
+    /// Gives whether that may change how things look, as a profile that they
+    /// name may also be another one by now.
+    fn catch_up(&mut self) -> bool {
         if let Ok(saved) = Settings::saved()
             && saved != self.saved
             && !self.unsaved
         {
             self.saved = saved.clone();
             self.core.set(saved);
+            return true;
+        }
+        let Settings {
+            screen, preview, ..
+        } = &self.core.settings;
+        [screen, preview]
+            .iter()
+            .any(|space| matches!(space, Space::File(_)))
+    }
+
+    /// Finds out what the screen is that the window is on, and takes that on.
+    ///
+    /// Windows may take longer to answer than a frame has, so it is asked away
+    /// from the window, and nothing changes unless the screen has. `as_before`
+    /// is to only ask whether it still manages colour so.
+    fn ask_screen(&mut self, as_before: Option<Managed>) {
+        let Some(shown) = &self.shown else { return };
+        self.screen = shown.window.current_monitor();
+        #[cfg(windows)]
+        {
+            // The other question is mostly left without an answer, and takes none
+            // away from the one before.
+            self.asks += u64::from(as_before.is_none());
+            let (proxy, asks) = (self.proxy.clone(), self.asks);
+            Display::told(&shown.window, as_before, move |display| {
+                let _ = proxy.send_event(Event::Screen(display, asks));
+            });
+        }
+        #[cfg(not(windows))]
+        if as_before.is_none() {
+            self.core.display = Display::asked(&shown.window)();
+            self.adapt();
         }
     }
 
-    /// Takes on the settings, the screen the window is on, and full screen.
+    /// Takes on the settings, the screen as it is known, and full screen.
     fn adapt(&mut self) {
         let Some(shown) = &mut self.shown else { return };
-        self.screen = shown.window.current_monitor();
-        self.core.display = Display::all_of(&shown.window);
         self.core.drawn_with(&shown.gpu);
         let route = {
             let wish = self.core.wish();
@@ -1368,10 +1409,7 @@ impl App {
             return;
         }
         self.looked = Instant::now();
-        let managed = self.shown.as_ref().map(|s| Display::of(&s.window).managed);
-        if managed.is_some_and(|managed| managed != self.core.display.managed) {
-            self.adapt();
-        }
+        self.ask_screen(Some(self.core.display.managed));
     }
 
     /// Closes the window. While pictures are being converted it takes asking
@@ -1725,6 +1763,7 @@ impl App {
         let scale = window.scale_factor() as f32;
         let letters = std::thread::spawn(move || ui::ready(scale));
         let display = Display::asked(&window);
+        self.screen = window.current_monitor();
         let early = gpu::early(&window);
         self.core.display = display();
         times::step("what the screen is");
@@ -2237,6 +2276,13 @@ impl ApplicationHandler<Event> for App {
                 self.core.ui.standing = standing;
                 self.redraw();
             }
+            #[cfg(windows)]
+            Event::Screen(display, asks) => {
+                if asks == self.asks && display != self.core.display {
+                    self.core.display = display;
+                    self.adapt();
+                }
+            }
             #[cfg(target_os = "macos")]
             Event::Windowed => self.put_back(),
             #[cfg(target_os = "macos")]
@@ -2315,14 +2361,20 @@ impl ApplicationHandler<Event> for App {
                 if let Some(shown) = &self.shown
                     && shown.window.current_monitor() != self.screen
                 {
-                    self.adapt();
+                    self.ask_screen(None);
                 }
             }
+            // All of this was found out just now, for a window that nobody has
+            // seen yet and that is to be.
+            #[cfg(windows)]
+            WindowEvent::Focused(true) if self.covered.is_some() => {}
             // The profile of a screen, or HDR, may have been switched in the
             // meantime.
             WindowEvent::Focused(true) => {
-                self.catch_up();
-                self.adapt();
+                if self.catch_up() {
+                    self.adapt();
+                }
+                self.ask_screen(None);
                 // So may the pictures, by a program for editing them, and there
                 // may be more of them.
                 self.core.loader.look_again();
@@ -2339,7 +2391,7 @@ impl ApplicationHandler<Event> for App {
                     self.list(path.clone());
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } => self.adapt(),
+            WindowEvent::ScaleFactorChanged { .. } => self.ask_screen(None),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Occluded(false) => self.redraw(),
             WindowEvent::DroppedFile(path) => self.dropped.push(path),

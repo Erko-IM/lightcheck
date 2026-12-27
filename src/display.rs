@@ -43,7 +43,8 @@ pub enum Managed {
 }
 
 impl Display {
-    pub fn of(window: &Window) -> Display {
+    #[cfg(not(windows))]
+    fn of(window: &Window) -> Display {
         system::of(window).unwrap_or_default().titled()
     }
 
@@ -52,19 +53,14 @@ impl Display {
         self
     }
 
-    /// The same with what the screen says of itself where nobody else does,
-    /// which takes Windows longer to find.
-    pub fn all_of(window: &Window) -> Display {
-        Display::asked(window)()
-    }
-
-    /// The same for later: Windows is asked away from the window, which has
-    /// other things to do until it has answered.
+    /// What the screen is that a window is on, for later, with what the screen says of itself where nobody else
+    /// does: Windows is asked away from the window, which has other things to do
+    /// until it has answered.
     pub fn asked(window: &Window) -> impl FnOnce() -> Display + use<> {
         #[cfg(windows)]
         {
             let window = system::handle(window).map(|window| window.0 as usize);
-            let answer = std::thread::spawn(move || system::all_of(window?));
+            let answer = std::thread::spawn(move || system::all_of(window?, None));
             move || answer.join().ok().flatten().unwrap_or_default()
         }
         #[cfg(not(windows))]
@@ -72,6 +68,18 @@ impl Display {
             let display = Display::of(window);
             move || display
         }
+    }
+
+    /// The same for whenever Windows has answered, unless it still manages colour
+    /// on the screen `as_before`.
+    #[cfg(windows)]
+    pub fn told(
+        window: &Window,
+        as_before: Option<Managed>,
+        tell: impl FnOnce(Display) + Send + 'static,
+    ) {
+        let window = system::handle(window).map(|window| window.0 as usize);
+        std::thread::spawn(move || window.and_then(|w| system::all_of(w, as_before)).map(tell));
     }
 
     /// Has Windows manage colour on the screen a window is on, for every app,
@@ -339,15 +347,15 @@ mod system {
         found.as_bool().then_some((monitor, info))
     }
 
-    pub fn of(window: &Window) -> Option<Display> {
-        of_handle(handle(window)?)
-    }
-
-    /// The same, for any thread, with what the screen says of itself where
-    /// nobody else does.
-    pub fn all_of(window: usize) -> Option<Display> {
+    /// What there is to know of the screen of a window, which any thread may
+    /// ask, with what it says of itself where nobody else does. That takes
+    /// longer to find, and nothing is where colour is still managed `as_before`.
+    pub fn all_of(window: usize, as_before: Option<Managed>) -> Option<Display> {
         let window = HWND(window as _);
         let mut display = of_handle(window)?.titled();
+        if as_before == Some(display.managed) {
+            return None;
+        }
         if display.unknown() {
             display.primaries = primaries(window);
         }
