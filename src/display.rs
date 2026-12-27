@@ -44,21 +44,34 @@ pub enum Managed {
 
 impl Display {
     pub fn of(window: &Window) -> Display {
-        let mut display = system::of(window).unwrap_or_default();
-        display.title = display.profile.as_ref().and_then(|icc| color::title(icc));
-        display
+        system::of(window).unwrap_or_default().titled()
+    }
+
+    fn titled(mut self) -> Display {
+        self.title = self.profile.as_ref().and_then(|icc| color::title(icc));
+        self
     }
 
     /// The same with what the screen says of itself where nobody else does,
     /// which takes Windows longer to find.
     pub fn all_of(window: &Window) -> Display {
-        #[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows says"))]
-        let mut display = Display::of(window);
+        Display::asked(window)()
+    }
+
+    /// The same for later: Windows is asked away from the window, which has
+    /// other things to do until it has answered.
+    pub fn asked(window: &Window) -> impl FnOnce() -> Display + use<> {
         #[cfg(windows)]
-        if display.unknown() {
-            display.primaries = system::primaries(window);
+        {
+            let window = system::handle(window).map(|window| window.0 as usize);
+            let answer = std::thread::spawn(move || system::all_of(window?));
+            move || answer.join().ok().flatten().unwrap_or_default()
         }
-        display
+        #[cfg(not(windows))]
+        {
+            let display = Display::of(window);
+            move || display
+        }
     }
 
     /// Has Windows manage colour on the screen a window is on, for every app,
@@ -260,6 +273,9 @@ mod system {
         there.then(|| [at.x, at.y].map(f64::from))
     }
 
+    /// The bit that is on while Windows composes in light.
+    const ADVANCED: u32 = 1 << 1;
+
     /// What Windows knows of a screen's colours since version 24H2, and how it
     /// is told to manage them. The bindings have neither yet.
     const GET_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
@@ -324,7 +340,22 @@ mod system {
     }
 
     pub fn of(window: &Window) -> Option<Display> {
-        let (monitor, info) = screen(handle(window)?)?;
+        of_handle(handle(window)?)
+    }
+
+    /// The same, for any thread, with what the screen says of itself where
+    /// nobody else does.
+    pub fn all_of(window: usize) -> Option<Display> {
+        let window = HWND(window as _);
+        let mut display = of_handle(window)?.titled();
+        if display.unknown() {
+            display.primaries = primaries(window);
+        }
+        Some(display)
+    }
+
+    fn of_handle(window: HWND) -> Option<Display> {
+        let (monitor, info) = screen(window)?;
         let mut display = Display {
             profile: profile(&info.szDevice),
             ..Display::default()
@@ -361,8 +392,8 @@ mod system {
 
     /// The red, green, blue and white of the screen a window is on, as xy, by
     /// the screen's own account.
-    pub fn primaries(window: &Window) -> Option<[[f64; 2]; 4]> {
-        let (monitor, _) = screen(handle(window)?)?;
+    fn primaries(window: HWND) -> Option<[[f64; 2]; 4]> {
+        let (monitor, _) = screen(window)?;
         let said = about(monitor)?;
         let all = [
             said.RedPrimary,
@@ -376,9 +407,9 @@ mod system {
     }
 
     /// How many bits a colour the screen gets that gets the most, if Windows
-    /// says so of any.
-    pub fn most_bits() -> Option<u32> {
-        let bits = |path: &DISPLAYCONFIG_PATH_INFO| {
+    /// says so of any, and whether it manages the colours of one of them.
+    pub fn most_bits() -> (Option<u32>, bool) {
+        let about = |path: &DISPLAYCONFIG_PATH_INFO| {
             let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
                 header: header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(
                     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -389,9 +420,14 @@ mod system {
             };
             // SAFETY: the packet starts with its header, which has its size.
             let known = unsafe { DisplayConfigGetDeviceInfo((&raw mut color).cast()) } == 0;
-            Some(color.bitsPerColorChannel).filter(|&bits| known && bits > 0)
+            // SAFETY: the union's bits are read as the number they are.
+            let managed = known && unsafe { color.Anonymous.value } & ADVANCED != 0;
+            let bits = Some(color.bitsPerColorChannel).filter(|&bits| known && bits > 0);
+            (bits, managed)
         };
-        paths()?.iter().filter_map(bits).max()
+        let all: Vec<_> = paths().unwrap_or_default().iter().map(about).collect();
+        let most = all.iter().filter_map(|(bits, _)| *bits).max();
+        (most, all.iter().any(|(_, managed)| *managed))
     }
 
     /// The profile set for a screen, there being none while Windows manages
@@ -540,7 +576,9 @@ mod system {
         // Bit 1 is on while Windows composes in light, and bit 2 while it
         // manages colour on a screen in SDR. What that one says with HDR on as
         // well isn't known, where Windows doesn't name the mode itself.
-        let composed = newer.as_ref().map_or(bits & 2 != 0, |info| info.mode != 0);
+        let composed = newer
+            .as_ref()
+            .map_or(bits & ADVANCED != 0, |info| info.mode != 0);
         let peak = composed.then(|| hdr(monitor)).flatten();
         let managed = match &newer {
             Some(info) => info.mode == 1,

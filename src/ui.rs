@@ -232,6 +232,31 @@ pub fn style(context: &Context) {
     });
 }
 
+/// How wide and high the picture with all the letters may get.
+pub const LETTERS: usize = 8192;
+
+/// What the panels of a window of this scale are laid out by, with the letters
+/// drawn that most of them are made of, which any thread can do.
+pub fn ready(scale: f32) -> (Context, egui::TexturesDelta) {
+    let context = Context::default();
+    style(&context);
+    let mut input = egui::RawInput {
+        max_texture_side: Some(LETTERS),
+        ..Default::default()
+    };
+    let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+    window.native_pixels_per_point = Some(scale);
+    let output = context.run_ui(input, |ui| {
+        let letters: String = (' '..='~').collect();
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let painter = ui.painter();
+        let _ = painter.layout_no_wrap(letters, body, TEXT);
+        let icon = FontId::new(18.0, icons());
+        let _ = painter.layout_no_wrap(icon::GEAR_SIX.into(), icon, TEXT);
+    });
+    (context, output.textures_delta)
+}
+
 pub fn show(ui: &mut Ui, core: &mut Core, frame: Room, acts: &mut Vec<Act>) {
     let context = ui.ctx().clone();
     if let Some(side) = core.ui.side {

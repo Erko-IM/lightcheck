@@ -150,6 +150,9 @@ fn run(files: Vec<PathBuf>) -> Result<(), String> {
         },
         _ => None,
     };
+    let settings = settings::Settings::load();
+    #[cfg(windows)]
+    gpu::begin(&settings);
     let events = EventLoop::<Event>::with_user_event()
         .build()
         .map_err(|e| format!("It can't open a window: {e}"))?;
@@ -165,7 +168,7 @@ fn run(files: Vec<PathBuf>) -> Result<(), String> {
         }
     });
     times::step("ready for windows");
-    let mut app = App::new(settings::Settings::load(), proxy, early);
+    let mut app = App::new(settings, proxy, early);
     // Reading starts now, so that the picture and the window are ready about
     // the same time.
     app.open(files);

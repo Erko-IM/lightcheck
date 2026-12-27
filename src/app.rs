@@ -833,6 +833,8 @@ struct Shown {
     window: Arc<Window>,
     gpu: Gpu,
     egui: egui_winit::State,
+    /// The letters drawn before the first frame, for it to bring along.
+    letters: egui::TexturesDelta,
 }
 
 pub struct App {
@@ -1433,9 +1435,11 @@ impl App {
         shown
             .egui
             .handle_platform_output(&shown.window, output.platform_output);
+        let mut textures = std::mem::take(&mut shown.letters);
+        textures.append(output.textures_delta);
         let panels = Panels {
             shapes: context.tessellate(output.shapes, output.pixels_per_point),
-            textures: output.textures_delta,
+            textures,
             scale: output.pixels_per_point,
         };
         let more = !acts.is_empty();
@@ -1534,6 +1538,7 @@ impl App {
             && let Some(shown) = &self.shown
         {
             shown.gpu.finish();
+            shown.gpu.hurry(false);
             crate::display::cover(&shown.window, false);
             // It hears of the pointer only once that moves, and the wheel may
             // turn before.
@@ -1665,7 +1670,9 @@ impl App {
         if full {
             crate::display::begin_full_x11(&window);
         }
-        self.equip(window, false)
+        let shown = self.equip(window, false)?;
+        shown.gpu.hurry(true);
+        Ok(shown)
     }
 
     /// Makes what a window is drawn with.
@@ -1673,7 +1680,11 @@ impl App {
     /// `again` is for one that had a canvas until the driver restarted, and may
     /// have to wait for the next.
     fn equip(&mut self, window: Arc<Window>, again: bool) -> Result<Shown, String> {
-        self.core.display = Display::all_of(&window);
+        let scale = window.scale_factor() as f32;
+        let letters = std::thread::spawn(move || ui::ready(scale));
+        let display = Display::asked(&window);
+        let early = gpu::early(&window);
+        self.core.display = display();
         times::step("what the screen is");
         let core = &mut self.core;
         let (settings, display) = (core.settings.clone(), core.display.clone());
@@ -1687,24 +1698,30 @@ impl App {
             true => On::Canvas,
             false => On::Surface,
         };
-        let gpu = Gpu::new(Arc::clone(&window), &wish, on, |route| core.look(route))?;
+        let gpu = Gpu::new(Arc::clone(&window), &wish, on, early, |route| {
+            core.look(route)
+        })?;
         times::step("the graphics card set up");
         self.on_surface |= !gpu.has_canvas();
         core.no_canvas = gpu.no_canvas.clone().or(core.no_canvas.take());
         core.drawn_with(&gpu);
-        let context = egui::Context::default();
-        ui::style(&context);
+        let letters = letters.join().map_err(|_| "it can't draw letters")?;
+        let (context, letters) = letters;
         times::step("letters");
-        let scale = Some(window.scale_factor() as f32);
         let egui = egui_winit::State::new(
             context,
             egui::ViewportId::ROOT,
             &window,
-            scale,
+            Some(scale),
             Some(Theme::Dark),
-            Some(8192),
+            Some(ui::LETTERS),
         );
-        Ok(Shown { window, gpu, egui })
+        Ok(Shown {
+            window,
+            gpu,
+            egui,
+            letters,
+        })
     }
 
     /// Once the graphics driver has restarted, draws on with what it is now.
@@ -1713,7 +1730,10 @@ impl App {
         /// So many within a minute, and it is this picture or this app that
         /// brings the driver down. Windows itself gives up at five.
         const MOST: usize = 3;
-        let Some(Shown { window, gpu, egui }) = self.shown.take() else {
+        let Some(Shown {
+            window, gpu, egui, ..
+        }) = self.shown.take()
+        else {
             return;
         };
         let had_canvas = gpu.has_canvas();

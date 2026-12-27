@@ -5,7 +5,7 @@ use crate::color::{Named, Proof, Screen};
 use crate::display::{Display, Managed};
 use crate::draw::{Look, Output, Painter, Scene};
 #[cfg(windows)]
-use crate::opengl::{Canvas, ResetStatus};
+use crate::opengl::{Canvas, Driver, ResetStatus};
 use crate::picture::Picture;
 use crate::report;
 use crate::settings::{Converter, Depth, Settings, Space};
@@ -132,10 +132,10 @@ fn route_on_canvas(wish: &Wish) -> Route {
 /// From Windows 11 on, drivers leave 10 bits in windows to its own switch, and
 /// those that offer them all the same may cut them off without spreading them.
 #[cfg(any(windows, test))]
-fn wants_canvas(wish: &Wish, most_bits: Option<u32>, build: u32) -> bool {
+fn wants_canvas(depth: Depth, managed: bool, most_bits: Option<u32>, build: u32) -> bool {
     const WINDOWS_11: u32 = 22000;
-    wish.display.managed == Managed::No
-        && match wish.settings.depth {
+    !managed
+        && match depth {
             Depth::Automatic => build < WINDOWS_11 && most_bits.is_none_or(|bits| bits >= 10),
             Depth::Eight => false,
             Depth::Ten => true,
@@ -144,7 +144,12 @@ fn wants_canvas(wish: &Wish, most_bits: Option<u32>, build: u32) -> bool {
 
 pub fn canvas_wanted(wish: &Wish) -> bool {
     #[cfg(windows)]
-    return wants_canvas(wish, crate::display::most_bits(), report::windows()[2]);
+    return wants_canvas(
+        wish.settings.depth,
+        wish.display.managed != Managed::No,
+        crate::display::most_bits().0,
+        report::windows()[2],
+    );
     #[cfg(not(windows))]
     {
         let _ = wish;
@@ -174,6 +179,128 @@ pub enum On {
     Canvas,
     /// Nothing else than a canvas, which may take a moment to be there.
     OnlyCanvas,
+}
+
+/// What was made ahead, by what the screens looked like then. A driver takes
+/// longer to load than all else about a start, most of which goes on meanwhile.
+#[derive(Default)]
+pub struct Early {
+    #[cfg(windows)]
+    canvas: Option<Result<Canvas, String>>,
+    #[cfg(windows)]
+    cards: Option<Cards>,
+}
+
+#[cfg(windows)]
+const FAILS: &str = "the graphics driver's OpenGL fails at it";
+
+#[cfg(windows)]
+mod ahead {
+    use super::*;
+    use std::sync::{Mutex, PoisonError};
+    use std::thread::JoinHandle;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+
+    enum Driven {
+        OpenGl(Result<Driver, String>),
+        Direct3d(Cards),
+    }
+
+    static BEGUN: Mutex<Option<JoinHandle<Driven>>> = Mutex::new(None);
+
+    /// Has the driver loaded that a window is likely to be drawn by, on a thread
+    /// of its own.
+    pub fn begin(settings: &Settings) {
+        // An app that has made any window before it says so is one to Windows
+        // that knows nothing of scaled screens.
+        // SAFETY: a call with nothing but a number.
+        let said =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if said.is_err() {
+            return;
+        }
+        let depth = settings.depth;
+        let begun = std::thread::spawn(move || {
+            let (most_bits, managed) = crate::display::most_bits();
+            if wants_canvas(depth, managed, most_bits, report::windows()[2]) {
+                Driven::OpenGl(Driver::load())
+            } else {
+                Driven::Direct3d(Cards::find())
+            }
+        });
+        *BEGUN.lock().unwrap_or_else(PoisonError::into_inner) = Some(begun);
+    }
+
+    /// What the driver that was begun has for a window, once it is there.
+    pub fn early(window: &Window) -> Early {
+        let mut early = Early::default();
+        let begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let driven = begun.and_then(|begun| begun.join().ok());
+        crate::times::step("the graphics driver");
+        match driven {
+            Some(Driven::OpenGl(driver)) => {
+                let over = crate::display::handle(window);
+                let new = |over| {
+                    let new = AssertUnwindSafe(|| Canvas::new(over, driver?));
+                    catch_unwind(new).unwrap_or_else(|_| Err(FAILS.into()))
+                };
+                early.canvas = over.map(new);
+                crate::times::step("a canvas by OpenGL");
+            }
+            Some(Driven::Direct3d(cards)) => early.cards = Some(cards),
+            None => {}
+        }
+        early
+    }
+}
+#[cfg(windows)]
+pub use ahead::{begin, early};
+#[cfg(not(windows))]
+pub fn early(_: &Window) -> Early {
+    Early::default()
+}
+
+/// The graphics cards there are, for as long as one is being chosen: what
+/// Direct3D knows of a card goes with the last that asks.
+#[cfg(windows)]
+struct Cards {
+    instance: wgpu::Instance,
+    _found: Vec<wgpu::Adapter>,
+}
+
+#[cfg(windows)]
+impl Cards {
+    fn find() -> Cards {
+        let instance =
+            wgpu::Instance::new(asked(wgpu::InstanceDescriptor::new_without_display_handle()));
+        let _found = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        Cards { instance, _found }
+    }
+}
+
+/// What is asked of wgpu for a window's own surface.
+fn asked(mut wanted: wgpu::InstanceDescriptor) -> wgpu::InstanceDescriptor {
+    wanted.backends = if cfg!(windows) {
+        // It takes 10 bits and HDR with every card, and Vulkan only where the
+        // card's driver does.
+        wgpu::Backends::DX12
+    } else if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN | wgpu::Backends::GL
+    }
+    .with_env();
+    // Left to choose, it asks for a better one by its file's name alone, which
+    // Windows also looks for in the folder a picture is opened from.
+    wanted.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    // Shaders that check draws whose numbers lie in a buffer, of which there are
+    // none here, would only make the start slower.
+    wanted
+        .flags
+        .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    wanted
 }
 
 /// What frames go to.
@@ -354,19 +481,23 @@ impl Gpu {
         window: Arc<Window>,
         wish: &Wish,
         on: On,
+        #[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows has any"))]
+        mut early: Early,
         mut look: impl FnMut(&Route) -> Look,
     ) -> Result<Gpu, String> {
         #[cfg(windows)]
         let no_canvas = if on != On::Surface {
-            let made = AssertUnwindSafe(|| Gpu::on_canvas(&window, wish, &mut look));
+            let made = early.canvas.take();
+            let made = AssertUnwindSafe(|| Gpu::on_canvas(&window, wish, made, &mut look));
             // wgpu panics over what a driver doesn't do as it should.
-            let made = catch_unwind(made)
-                .unwrap_or_else(|_| Err("the graphics driver's OpenGL fails at it".into()));
+            let made = catch_unwind(made).unwrap_or_else(|_| Err(FAILS.into()));
             match made {
                 Err(why) if on == On::Canvas => Some(why),
                 made => return made,
             }
         } else {
+            // A window with a canvas on it has no room for a surface.
+            early.canvas = None;
             None
         };
         #[cfg(not(windows))]
@@ -374,7 +505,7 @@ impl Gpu {
             let _ = on;
             None
         };
-        let mut gpu = Gpu::on_surface(window, wish, &mut look)?;
+        let mut gpu = Gpu::on_surface(window, wish, early, &mut look)?;
         gpu.no_canvas = no_canvas;
         Ok(gpu)
     }
@@ -383,10 +514,11 @@ impl Gpu {
     fn on_canvas(
         window: &Arc<Window>,
         wish: &Wish,
+        made: Option<Result<Canvas, String>>,
         look: &mut impl FnMut(&Route) -> Look,
     ) -> Result<Gpu, String> {
         let over = crate::display::handle(window).ok_or("the window has no handle")?;
-        let canvas = Canvas::new(over)?;
+        let canvas = made.unwrap_or_else(|| Canvas::new(over, Driver::load()?))?;
         crate::times::step("a canvas by OpenGL");
         let adapter = canvas
             .adapter()
@@ -415,29 +547,20 @@ impl Gpu {
     fn on_surface(
         window: Arc<Window>,
         wish: &Wish,
+        early: Early,
         look: &mut impl FnMut(&Route) -> Look,
     ) -> Result<Gpu, String> {
-        let mut wanted =
-            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(&window)));
-        wanted.backends = if cfg!(windows) {
-            // It takes 10 bits and HDR with every card, and Vulkan only where
-            // the card's driver does.
-            wgpu::Backends::DX12
-        } else if cfg!(target_os = "macos") {
-            wgpu::Backends::METAL
-        } else {
-            wgpu::Backends::VULKAN | wgpu::Backends::GL
-        }
-        .with_env();
-        // Left to choose, it asks for a better one by its file's name alone,
-        // which Windows also looks for in the folder a picture is opened from.
-        wanted.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-        // Shaders that check draws whose numbers lie in a buffer, of which
-        // there are none here, would only make the start slower.
-        wanted
-            .flags
-            .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
-        let instance = wgpu::Instance::new(wanted);
+        #[cfg(windows)]
+        let cards = early.cards.unwrap_or_else(Cards::find);
+        #[cfg(windows)]
+        let instance = &cards.instance;
+        #[cfg(not(windows))]
+        let instance = {
+            let Early {} = early;
+            let shown_on = Box::new(Arc::clone(&window));
+            let wanted = wgpu::InstanceDescriptor::new_with_display_handle(shown_on);
+            &wgpu::Instance::new(asked(wanted))
+        };
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|e| e.to_string())?;
@@ -531,6 +654,16 @@ impl Gpu {
         {
             self.loss.note();
         }
+    }
+
+    /// While nobody sees the window, its frames needn't wait for the screen.
+    pub fn hurry(&self, on: bool) {
+        #[cfg(windows)]
+        if let Onto::Canvas { canvas, .. } = &self.onto {
+            canvas.hurries.set(on);
+        }
+        #[cfg(not(windows))]
+        let _ = on;
     }
 
     pub fn has_canvas(&self) -> bool {
@@ -1245,21 +1378,8 @@ mod tests {
 
     #[test]
     fn a_canvas_is_for_windows_10_and_screens_that_get_ten_bits() {
-        let wanted = |depth, managed, bits, build| {
-            let settings = Settings {
-                depth,
-                ..Settings::default()
-            };
-            let display = Display {
-                managed,
-                ..Display::default()
-            };
-            let wish = Wish {
-                settings: &settings,
-                display: &display,
-                full_screen: false,
-            };
-            wants_canvas(&wish, bits, build)
+        let wanted = |depth, managed: Managed, bits, build| {
+            wants_canvas(depth, managed != Managed::No, bits, build)
         };
         let (ten, eleven) = (19045, 26100);
         let any = Depth::Automatic;

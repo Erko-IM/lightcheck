@@ -10,6 +10,7 @@ use glow::HasContext;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_void};
 use std::sync::OnceLock;
+use std::sync::mpsc::{Sender, channel};
 use wgpu::hal::api::Gles;
 use wgpu::hal::gles::TextureInner;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
@@ -185,11 +186,83 @@ unsafe fn known<F: Copy>(name: &CStr) -> Option<F> {
     (!found.is_null()).then(|| unsafe { std::mem::transmute_copy(&found) })
 }
 
+/// What only a graphics driver has: how to ask it for pixels and for a context.
+#[derive(Clone, Copy)]
+struct Asks {
+    choose: ChooseFormat,
+    facts: FormatFacts,
+    new_context: NewContext,
+}
+
+/// Windows' own way to get at those, which is a context of the simplest kind on
+/// a window of its own.
+fn plain() -> Result<(Asks, Pane, Context), String> {
+    let pane = Pane::new(None)?;
+    // SAFETY: the window and the context are there for as long as they are
+    // used, and the functions have the types their extensions give them.
+    unsafe {
+        let plain = PIXELFORMATDESCRIPTOR {
+            nSize: size_of::<PIXELFORMATDESCRIPTOR>() as u16,
+            nVersion: 1,
+            dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+            iPixelType: PFD_TYPE_RGBA,
+            cColorBits: 24,
+            ..Default::default()
+        };
+        let any = ChoosePixelFormat(pane.to, &raw const plain);
+        SetPixelFormat(pane.to, any, &raw const plain).map_err(|e| e.to_string())?;
+        let context = Context(wglCreateContext(pane.to).map_err(|e| e.to_string())?);
+        wglMakeCurrent(pane.to, context.0).map_err(|e| e.to_string())?;
+        let (Some(choose), Some(facts), Some(new_context)) = (
+            known::<ChooseFormat>(c"wglChoosePixelFormatARB"),
+            known::<FormatFacts>(c"wglGetPixelFormatAttribivARB"),
+            known::<NewContext>(c"wglCreateContextAttribsARB"),
+        ) else {
+            return Err("the graphics driver has no OpenGL of its own".into());
+        };
+        let asks = Asks {
+            choose,
+            facts,
+            new_context,
+        };
+        Ok((asks, pane, context))
+    }
+}
+
+/// The graphics driver, loaded and held on to by a thread of its own. Without
+/// any context left, it might begin anew for the next.
+pub struct Driver {
+    asks: Asks,
+    /// The thread is over once this goes.
+    _held: Sender<()>,
+}
+
+impl Driver {
+    pub fn load() -> Result<Driver, String> {
+        let (send, coming) = channel();
+        std::thread::spawn(move || {
+            let (_held, over) = channel();
+            // The context goes first, and the window it is on after it.
+            let (asks, _pane, _context) = match plain() {
+                Ok(first) => first,
+                Err(why) => return drop(send.send(Err(why))),
+            };
+            let _ = send.send(Ok(Driver { asks, _held }));
+            let _ = over.recv();
+        });
+        coming
+            .recv()
+            .unwrap_or_else(|_| Err("the graphics driver fails as it is loaded".into()))
+    }
+}
+
 pub struct Canvas {
     /// What is sent to the screen and not on it yet.
     sent: Cell<Option<glow::Fence>>,
     /// No frame has been seen since it got its size.
     resized: Cell<bool>,
+    /// Nobody sees the window yet, and no frame waits for the screen.
+    pub hurries: Cell<bool>,
     /// Sets how many of the screen's own frames each one stays for at least.
     interval: Option<SwapInterval>,
     /// Reads what is to be shown.
@@ -206,35 +279,16 @@ pub struct Canvas {
 impl Canvas {
     /// One that fills a window, drawn on by this thread alone from then on. Or
     /// why there is none to be had here.
-    pub fn new(over: HWND) -> Result<Canvas, String> {
-        // The functions that ask for such pixels come from the driver, which
-        // takes a context to get at, and that a window with other pixels.
-        let first = Pane::new(None)?;
+    pub fn new(over: HWND, driver: Driver) -> Result<Canvas, String> {
+        let Asks {
+            choose,
+            facts,
+            new_context,
+        } = driver.asks;
         // SAFETY: the windows and contexts here are there for as long as they
         // are used, the functions have the types their extensions give them,
         // and each list ends in a zero.
         unsafe {
-            let plain = PIXELFORMATDESCRIPTOR {
-                nSize: size_of::<PIXELFORMATDESCRIPTOR>() as u16,
-                nVersion: 1,
-                dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
-                iPixelType: PFD_TYPE_RGBA,
-                cColorBits: 24,
-                ..Default::default()
-            };
-            let any = ChoosePixelFormat(first.to, &raw const plain);
-            SetPixelFormat(first.to, any, &raw const plain).map_err(|e| e.to_string())?;
-            let context = wglCreateContext(first.to).map_err(|e| e.to_string())?;
-            let context = Context(context);
-            wglMakeCurrent(first.to, context.0).map_err(|e| e.to_string())?;
-            let (Some(choose), Some(facts), Some(new_context)) = (
-                known::<ChooseFormat>(c"wglChoosePixelFormatARB"),
-                known::<FormatFacts>(c"wglGetPixelFormatAttribivARB"),
-                known::<NewContext>(c"wglCreateContextAttribsARB"),
-            ) else {
-                return Err("the graphics driver has no OpenGL of its own".into());
-            };
-
             let pane = Pane::new(Some(over))?;
             let format = deep(pane.to, choose, facts)
                 .ok_or("the graphics driver offers no pixels of 10 bits for windows")?;
@@ -256,6 +310,7 @@ impl Canvas {
             Ok(Canvas {
                 sent: Cell::new(None),
                 resized: Cell::new(true),
+                hurries: Cell::new(false),
                 interval: known::<SwapInterval>(c"wglSwapIntervalEXT"),
                 from,
                 gl,
@@ -309,7 +364,14 @@ impl Canvas {
         // Mistakes made before are not this one's. There is no end to them once
         // the context is lost.
         let _ = (0..100).take_while(|_| error()).count();
+        self.pace(0);
         self.lay(drawn) && !error() && self.swap()
+    }
+
+    fn pace(&self, frames: i32) -> bool {
+        // SAFETY: the context is current on this thread.
+        self.interval
+            .is_none_or(|set| unsafe { set(frames).as_bool() })
     }
 
     fn swap(&self) -> bool {
@@ -386,19 +448,18 @@ impl Canvas {
                 gl.client_wait_sync(before, glow::SYNC_FLUSH_COMMANDS_BIT, MOST);
                 gl.delete_sync(before);
             }
-            let pace = |frames| self.interval.is_none_or(|set| set(frames).as_bool());
             // Some drivers take on a new size only as a frame is shown, which
             // is still cut off at the one before, and out of sight they needn't
             // show any.
             if self.resized.get() {
                 self.resized
                     .set(!IsWindowVisible(self.pane.window).as_bool());
-                pace(0);
+                self.pace(0);
                 self.lay(drawn);
                 self.swap();
             }
             // No faster than the screen, whose pace is what sets the window's.
-            pace(1);
+            self.pace(i32::from(!self.hurries.get()));
             let shown = self.lay(drawn) && self.swap();
             self.sent
                 .set(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok());
@@ -525,7 +586,7 @@ mod tests {
     fn every_ten_bit_value_reaches_the_canvas_unchanged() {
         let (width, height) = (1024, 48);
         let over = over(width, height);
-        let canvas = match Canvas::new(over.0) {
+        let canvas = match Driver::load().and_then(|driver| Canvas::new(over.0, driver)) {
             Ok(canvas) => canvas,
             // As without a graphics card.
             Err(why) => return eprintln!("no canvas here to try: {why}"),
