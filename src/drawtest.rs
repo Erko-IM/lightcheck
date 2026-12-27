@@ -522,6 +522,53 @@ fn one_going_past_is_there_at_once_and_sharp_if_it_stays() {
     assert!(done && then == whole);
 }
 
+/// One made ready is on the screen at once, however little time there is, as it
+/// would be without, and so is the one before it.
+#[test]
+fn one_made_ready_is_all_there_at_once() {
+    let picture = |seed: usize| {
+        sixteen([1700, 900], Named::AdobeRgb, move |x, y| {
+            [x * seed, y * 991, (x + y) * 77].map(|v| (v % 65_536) as u16)
+        })
+    };
+    // One the graphics card makes light of, and one that is light already.
+    let light = |seed: usize| {
+        let size = [1700, 900];
+        let value = |i: usize| [i * seed, i / 1700 * 91, i * 77].map(|v| v % 1000);
+        let light = |i| {
+            let [r, g, b] = value(i).map(|v| f16::from_f32(v as f32 / 999.0));
+            [r, g, b, f16::ONE]
+        };
+        let light = (0..size[0] * size[1]).map(light).collect();
+        let full = Full::Light(Level { size, light });
+        let source = Source::named(Named::AdobeRgb);
+        Picture::new(size, source, full, About::default()).ready()
+    };
+    for (first, next) in [(picture(31), picture(97)), (light(31), light(97))] {
+        for zoom in [1.0, 0.45] {
+            let mut shown = Shown::new();
+            let frame = |shown: &mut Shown, picture, id| {
+                let (mut scene, _) = scene_of(picture, id, 0, zoom);
+                scene.passes = true;
+                in_time(&mut shown.0, &scene, Duration::ZERO)
+            };
+            let whole =
+                |picture, id| into_memory(&mut Shown::new().0, &scene_of(picture, id, 0, zoom).0);
+            let (one, two) = (whole(&first, 1), whole(&next, 2));
+            into_memory(&mut shown.0, &scene_of(&first, 1, 0, zoom).0);
+            let (scene, size) = scene_of(&next, 2, 0, zoom);
+            let (_, _, place) = scene.picture.unwrap();
+            let steps = (1..).take_while(|_| shown.0.prepare(&next, 2, place, size));
+            assert_eq!(steps.count(), if zoom == 1.0 { 1 } else { 0 });
+            shown.0.keep_only(&[1, 2]);
+            assert!(frame(&mut shown, &next, 2) == (two, true));
+            assert!(frame(&mut shown, &first, 1) == (one, true));
+            shown.0.keep_only(&[2]);
+            assert!(!frame(&mut shown, &first, 1).1);
+        }
+    }
+}
+
 #[test]
 fn a_brighter_screen_changes_nothing_up_to_white() {
     let photo = spread(Named::AdobeRgb);

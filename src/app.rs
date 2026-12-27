@@ -607,11 +607,7 @@ impl Core {
             // sight.
             self.view.resized(on.upright()[0], next.upright()[0]);
         } else {
-            let quarters = self.quarters.get(&next.key.path).copied().unwrap_or(0);
-            self.view = View {
-                quarters,
-                ..View::default()
-            };
+            self.view = self.first_view(&next.key);
         }
         // What was said of the last picture isn't true of this one.
         self.ui.unsay(&[PREVIEW_ONLY, CUT_SHORT]);
@@ -623,6 +619,26 @@ impl Core {
         loader::let_go(self.shown.replace(next));
         self.failed = None;
         true
+    }
+
+    /// How a picture is seen as it comes on.
+    fn first_view(&self, key: &Key) -> View {
+        View {
+            quarters: self.quarters.get(&key.path).copied().unwrap_or(0),
+            ..View::default()
+        }
+    }
+
+    /// Those likely to be asked for next, with their numbers and where they will
+    /// be.
+    fn near(&self, frame: Frame) -> Vec<(Arc<Picture>, u64, Place)> {
+        let near = self.loader.near().into_iter();
+        near.map(|(key, picture, id)| {
+            let view = self.first_view(&key);
+            let place = view.place(picture.size, picture.turn, frame);
+            (picture, id, place)
+        })
+        .collect()
     }
 
     /// The part of the window left for the picture.
@@ -882,6 +898,8 @@ pub struct App {
     leaving: bool,
     /// When the screen was last asked whether HDR is on.
     looked: Instant,
+    /// The last frame had all there is of its picture.
+    settled: bool,
     /// When the graphics driver restarted, lately.
     restarts: Vec<Instant>,
     /// The window has been drawn on by its own surface, after which Windows
@@ -939,6 +957,7 @@ impl App {
             listing: false,
             leaving: false,
             looked: Instant::now(),
+            settled: false,
             restarts: Vec::new(),
             on_surface: false,
             trouble: None,
@@ -1478,7 +1497,9 @@ impl App {
                 (picture, id, place.of(picture.size))
             });
         if let Some((_, id, _)) = picture {
-            shown.gpu.painter().keep_only(&[0, id]);
+            let near = self.core.near(frame).into_iter().map(|(_, id, _)| id);
+            let keep: Vec<u64> = [0, id].into_iter().chain(near).collect();
+            shown.gpu.painter().keep_only(&keep);
         }
         if let Some((pattern, _)) = &self.core.pattern {
             let whole = View {
@@ -1491,6 +1512,8 @@ impl App {
         let passes = self.core.rushes;
         let patience = Duration::from_millis(if passes && !self.core.drawn { 0 } else { 12 });
         let drawn = shown.gpu.draw(picture, panels, patience, passes);
+        let coarse = self.core.shown.as_ref().is_some_and(OnScreen::stands_in);
+        self.settled = drawn == Drawn::All && !coarse;
         if drawn == Drawn::Lost {
             return self.renew(events);
         }
@@ -1529,6 +1552,25 @@ impl App {
         {
             self.act(act, events);
         }
+    }
+
+    /// While all of a picture is looked at, has those next to it go to the
+    /// graphics card, for a key to find them there. Says whether there is more
+    /// of that to do, as it is only ever a moment's worth.
+    fn prepare(&mut self) -> bool {
+        let core = &self.core;
+        let still = self.settled && core.drawn && !core.rushes && core.view.zoom == Zoom::Fit;
+        #[cfg(windows)]
+        let still = still && self.covered.is_none();
+        if !still {
+            return false;
+        }
+        let near = core.near(self.frame());
+        let Some(shown) = &mut self.shown else {
+            return false;
+        };
+        near.iter()
+            .any(|(picture, id, place)| shown.gpu.prepare(picture, *id, *place))
     }
 
     /// Lets the window be seen, once it has a frame in it.
@@ -2426,6 +2468,14 @@ impl ApplicationHandler<Event> for App {
         if let Some(does) = self.touches.held(Instant::now()) {
             self.touched(does, events);
         }
+        if self.prepare() {
+            // Nothing else says so while there is no waiting.
+            if self.wake_at.is_some_and(|at| at <= Instant::now()) {
+                self.wake_at = None;
+                self.redraw();
+            }
+            return events.set_control_flow(ControlFlow::Poll);
+        }
         let wake_at = self.wake_at.into_iter().chain(self.touches.rests_until());
         events.set_control_flow(
             wake_at
@@ -2772,6 +2822,36 @@ mod tests {
         // the new one is there.
         assert_eq!(read([80, 60], Some([320, 240])), None);
         assert_eq!(read([320, 240], None), Some(8.0));
+    }
+
+    #[test]
+    fn those_next_to_it_are_made_ready_for_where_they_will_be() {
+        let folder = std::env::temp_dir().join(format!("lightcheck-near-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let files = [[40, 30], [900, 20], [7, 700]].map(|[w, h]: [u32; 2]| {
+            let file = folder.join(format!("{w}.pgm"));
+            let mut pgm = format!("P5 {w} {h} 255\n").into_bytes();
+            pgm.resize(pgm.len() + (w * h) as usize, 90);
+            std::fs::write(&file, pgm).unwrap();
+            file
+        });
+        let mut core = Core::new(Settings::default(), || {});
+        let frame = core.frame([800, 600], 1.0);
+        core.quarters.insert(files[1].clone(), 1);
+        core.files = files.to_vec();
+        core.go(0);
+        let began = Instant::now();
+        while !core.arrived() && core.shown.is_none() || core.near(frame).len() < 2 {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let near = core.near(frame);
+        for ((_, id, place), by) in near.into_iter().zip([1, -2]) {
+            core.go(by);
+            let (_, shown) = core.shown.as_ref().unwrap().now();
+            assert_eq!((shown, core.place(frame)), (id, Some(place)));
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

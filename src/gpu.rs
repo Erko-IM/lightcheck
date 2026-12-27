@@ -946,6 +946,15 @@ impl Gpu {
         drawn.unwrap_or(Drawn::Lost)
     }
 
+    /// Has some of a picture go to the graphics card before it is asked for. Says
+    /// whether there is more of it.
+    pub fn prepare(&mut self, picture: &Picture, id: u64, place: Place) -> bool {
+        self.hold();
+        let (loss, size) = (self.loss.clone(), self.size());
+        let more = loss.unless_lost(|| self.painter.prepare(picture, id, place, size));
+        more.unwrap_or(false)
+    }
+
     /// As when the driver restarts.
     #[cfg(debug_assertions)]
     pub fn lose(&self) {

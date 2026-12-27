@@ -8,7 +8,7 @@ use crate::color::{self, CUBE, CURVE, Matrix, Named, Proof, Screen};
 use crate::gain::{Gain, Reader, Reading, Stops};
 use crate::picture::{Area, Light, Part, Picture};
 use crate::strips::Strips;
-use crate::unpack::Unpacker;
+use crate::unpack::{Unpacker, does_without_copies};
 use crate::view::Place;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -368,6 +368,30 @@ impl Painter {
         self.reading.take_if(|(id, _)| !ids.contains(id));
     }
 
+    /// Makes a few of the tiles that a picture takes which isn't on the screen
+    /// yet, if there is room for all of them. Says whether more are to be made.
+    pub fn prepare(&mut self, picture: &Picture, id: u64, place: Place, window: [u32; 2]) -> bool {
+        const FEW: usize = 4;
+        let level = best_level(picture, place.scale);
+        if !self.unpacks(picture, level) && does_without_copies(picture) {
+            // It would take the copy that nobody has made.
+            return false;
+        }
+        // Of one that was on the screen before, those for a closer look go.
+        self.drop_tiles(|key, _| key.0 == id && key.1 != level);
+        let mut missing = in_sight(picture, id, level, place, window);
+        missing.retain(|key| !self.tiles.contains_key(key));
+        let pixel = Unpacker::format(picture).block_copy_size(None);
+        let each = SIDE * SIDE * pixel.expect("a plain colour format") as usize;
+        if missing.is_empty() || self.held() + missing.len() * each > ROOM {
+            return false;
+        }
+        let few = &missing[..missing.len().min(FEW)];
+        self.load(picture, few, None);
+        self.forget();
+        missing.len() > FEW
+    }
+
     /// Draws the scene, and says whether all of it is there. Tiles that took
     /// longer than `patience` to come are missing, with a coarser copy of the
     /// picture in their place, as is what its gain map adds, and another call
@@ -617,9 +641,13 @@ impl Painter {
         self.spare.extend(gone);
     }
 
+    fn held(&self) -> usize {
+        self.tiles.values().map(|t| t.bytes).sum()
+    }
+
     /// Past what is kept, the tiles longest out of sight go.
     fn forget(&mut self) {
-        let mut held: usize = self.tiles.values().map(|t| t.bytes).sum();
+        let mut held = self.held();
         let mut room = ROOM.saturating_sub(held);
         self.spare.retain(|(texture, _)| {
             let fits = bytes(texture) <= room;

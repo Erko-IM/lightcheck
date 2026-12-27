@@ -162,6 +162,19 @@ impl Loader {
         self.shared.lock().done.get(key).cloned()
     }
 
+    /// Those likely to be asked for next that are there in full.
+    pub fn near(&self) -> Vec<(Key, Arc<Picture>, u64)> {
+        let state = self.shared.lock();
+        let near = state.wanted.iter().skip(1);
+        near.filter_map(|key| match state.done.get(key)? {
+            Loaded::Picture(picture, id) | Loaded::Only(picture, id, _) => {
+                Some((key.clone(), Arc::clone(picture), *id))
+            }
+            Loaded::Early(..) | Loaded::Failed(_) => None,
+        })
+        .collect()
+    }
+
     /// What there was to know of the file when its picture was read.
     pub fn stamp(&self, key: &Key) -> Stamp {
         self.shared.lock().stamps.get(key).copied().flatten()
