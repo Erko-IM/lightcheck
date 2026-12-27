@@ -283,6 +283,7 @@ struct Cards {
 #[cfg(windows)]
 impl Cards {
     fn find() -> Cards {
+        crate::compiled::load();
         let instance =
             wgpu::Instance::new(asked(wgpu::InstanceDescriptor::new_without_display_handle()));
         let _found = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));

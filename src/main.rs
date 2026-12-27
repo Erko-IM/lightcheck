@@ -6,6 +6,8 @@ mod app;
 mod broken;
 mod color;
 mod command;
+#[cfg(windows)]
+mod compiled;
 mod convert;
 #[cfg_attr(
     target_os = "macos",

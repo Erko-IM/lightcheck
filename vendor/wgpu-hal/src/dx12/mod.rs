@@ -88,6 +88,7 @@ mod instance;
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
+pub use shader_compilation::COMPILED;
 mod suballocation;
 mod types;
 mod view;

@@ -9,6 +9,12 @@ use windows::{
     Win32::Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
 };
 
+/// What FXC made of each shader, by a number for what it was given. An app that
+/// puts a map here finds all of them in it, and has FXC make only those that
+/// aren't there yet.
+pub static COMPILED: std::sync::Mutex<Option<alloc::collections::BTreeMap<u64, Vec<u8>>>> =
+    std::sync::Mutex::new(None);
+
 pub(super) enum CompilerContainer {
     Fxc(CompilerFxc),
     DynamicDxc(CompilerDynamicDxc),
@@ -239,6 +245,20 @@ fn compile_fxc(
         compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
     }
 
+    let number = {
+        use core::hash::{Hash, Hasher};
+        let mut number = std::hash::DefaultHasher::new();
+        (source, raw_ep, full_stage, compile_flags).hash(&mut number);
+        number.finish()
+    };
+    let compiled = || {
+        let compiled = COMPILED.lock();
+        compiled.unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(made) = compiled().as_ref().and_then(|all| all.get(&number)) {
+        return Ok(super::CompiledShader::Precompiled(made.clone()));
+    }
+
     let mut shader_data = None;
     let mut error = None;
     let hr = fxc.compile(
@@ -254,6 +274,15 @@ fn compile_fxc(
     match hr {
         Ok(()) => {
             let shader_data = shader_data.unwrap();
+            if let Some(all) = compiled().as_mut() {
+                let made = unsafe {
+                    core::slice::from_raw_parts(
+                        shader_data.GetBufferPointer().cast(),
+                        shader_data.GetBufferSize(),
+                    )
+                };
+                all.insert(number, made.into());
+            }
             Ok(super::CompiledShader::Fxc(shader_data))
         }
         Err(e) => {

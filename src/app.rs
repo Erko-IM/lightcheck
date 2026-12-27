@@ -1679,12 +1679,15 @@ impl App {
     #[cfg(windows)]
     fn uncover(&mut self) {
         if self.covered.take().is_some()
-            && !self.glanced
             && let Some(shown) = &self.shown
         {
-            shown.gpu.finish();
-            shown.gpu.hurry(false);
-            self.core.uncover(&shown.window);
+            if !self.glanced {
+                shown.gpu.finish();
+                shown.gpu.hurry(false);
+                self.core.uncover(&shown.window);
+            }
+            // For the next window, which may come while this one is there.
+            std::thread::spawn(crate::compiled::save);
         }
     }
 
@@ -2575,6 +2578,9 @@ impl ApplicationHandler<Event> for App {
         {
             let _ = std::process::Command::new(app).args(late).spawn();
         }
+        // Where that can't be, the next start takes as long as this one.
+        #[cfg(windows)]
+        let _ = crate::compiled::save();
         let settings = &mut self.core.settings;
         if let Some(placed) = self.placed {
             settings.window = Some(placed);
