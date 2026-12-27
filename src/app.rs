@@ -615,6 +615,7 @@ impl Core {
             draws()
         };
         let (look, mut pixels) = drawn?;
+        times::step("the picture drawn by the processor");
         let [r, g, b, _] = egui::Rgba::from(ui::LINE).to_array().map(f64::from);
         for side in ui::sides(place.edges(), scale as f32) {
             quick::fill(&mut pixels, sides[0], &look, side, [r, g, b]);
@@ -1740,6 +1741,8 @@ impl App {
             }
             // For the next window, which may come while this one is there.
             std::thread::spawn(crate::compiled::save);
+            // What the screen said some other time was good enough until now.
+            self.ask_screen(None);
         }
     }
 
@@ -1866,6 +1869,7 @@ impl App {
         if let Some(path) = self.unlisted.take() {
             self.list(path);
         }
+        times::step("its place on the screen");
         #[cfg(all(unix, not(target_os = "macos")))]
         if full {
             crate::display::begin_full_x11(&window);

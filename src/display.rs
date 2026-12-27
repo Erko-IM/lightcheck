@@ -12,6 +12,9 @@ use winit::window::Window;
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Display {
     pub name: Option<String>,
+    /// What Windows tells it from all others by, also at the next start.
+    #[cfg(windows)]
+    pub device: Option<String>,
     /// The ICC profile set for it.
     pub profile: Option<Arc<Vec<u8>>>,
     /// What that profile calls itself.
@@ -82,8 +85,24 @@ impl Display {
         tell: impl FnOnce(Display) + Send + 'static,
     ) {
         if let Some(screen) = system::screen_of(window) {
-            std::thread::spawn(move || system::all_of(screen, as_before).map(tell));
+            std::thread::spawn(move || {
+                let display = system::of(screen)?;
+                (as_before != Some(display.managed)).then(|| tell(display.asked_itself(screen)))
+            });
         }
+    }
+
+    /// With what the screen says of itself, where nobody else does.
+    #[cfg(windows)]
+    fn asked_itself(mut self, screen: usize) -> Display {
+        if self.unknown() {
+            self.primaries = system::primaries(screen);
+            if let Some(device) = &self.device {
+                // The next start asks again where it can't be kept.
+                let _ = known::keep(device, self.primaries);
+            }
+        }
+        self
     }
 
     /// Has Windows manage colour on the screen a window is on, for every app,
@@ -129,12 +148,68 @@ impl Display {
     }
 }
 
+/// What screens have said of themselves, kept from one start to the next.
+#[cfg(windows)]
+mod known {
+    use crate::settings;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::{fs, io};
+
+    type Said = Option<[[f64; 2]; 4]>;
+    /// Red, green, blue and white, by what Windows tells the screen by. There
+    /// are none of one that says nothing.
+    type All = BTreeMap<String, Vec<[f64; 2]>>;
+    const FILE: &str = "screens.toml";
+
+    pub fn all_in(folder: &Path) -> All {
+        let text = fs::read_to_string(folder.join(FILE));
+        text.ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Nothing if it hasn't been asked yet.
+    pub fn of(device: &str) -> Option<Said> {
+        Some(
+            all_in(&settings::folder()?).get(device)?[..]
+                .try_into()
+                .ok(),
+        )
+    }
+
+    pub fn keep(device: &str, said: Said) -> io::Result<()> {
+        keep_in(
+            &settings::folder().ok_or(io::ErrorKind::NotFound)?,
+            device,
+            said,
+        )
+    }
+
+    pub fn keep_in(folder: &Path, device: &str, said: Said) -> io::Result<()> {
+        let mut all = all_in(folder);
+        // One that said something once has just not been heard this time.
+        if said.is_none() && all.contains_key(device) {
+            return Ok(());
+        }
+        let said = said.map_or(Vec::new(), Vec::from);
+        if all.insert(device.into(), said.clone()) == Some(said) {
+            return Ok(());
+        }
+        fs::create_dir_all(folder)?;
+        let text = toml::to_string(&all).map_err(io::Error::other)?;
+        let new = folder.join(format!("screens.{}.new", std::process::id()));
+        fs::write(&new, text)?;
+        fs::rename(&new, folder.join(FILE))
+    }
+}
+
 /// What the screen is that the window is about to open on, asked while there is
 /// no window yet. Windows takes its time to answer, and what a picture looks
 /// like depends on it.
 #[cfg(windows)]
 mod ahead {
-    use super::{Display, system};
+    use super::{Display, known, system};
     use crate::settings::Placed;
     use std::sync::{Mutex, PoisonError};
     use std::thread::{JoinHandle, spawn};
@@ -159,7 +234,7 @@ mod ahead {
             [(at.x, at.w), (at.y, at.h)].map(|(at, side)| at.saturating_add_unsigned(side / 2))
         });
         let screen = system::screen_at(middle.unwrap_or_default());
-        let begun = (screen, spawn(move || system::all_of(screen, None)));
+        let begun = (screen, spawn(move || about(screen)));
         *BEGUN.lock().unwrap_or_else(PoisonError::into_inner) = Some(begun);
     }
 
@@ -169,8 +244,22 @@ mod ahead {
         let begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner).take();
         match begun {
             Some((of, answer)) if of == screen => answer,
-            _ => spawn(move || system::all_of(screen, None)),
+            _ => spawn(move || about(screen)),
         }
+    }
+
+    /// With what the screen said of itself some other time, if it ever did, as
+    /// Windows takes the longest to ask it.
+    fn about(screen: usize) -> Option<Display> {
+        let mut display = system::of(screen)?;
+        let known = display.device.as_deref().and_then(known::of);
+        Some(match known.filter(|_| display.unknown()) {
+            Some(said) => {
+                display.primaries = said;
+                display
+            }
+            None => display.asked_itself(screen),
+        })
     }
 }
 #[cfg(windows)]
@@ -444,21 +533,8 @@ mod system {
         found.as_bool().then_some(info)
     }
 
-    /// What there is to know of a screen, which any thread may ask, with what it
-    /// says of itself where nobody else does. That takes longer to find, and
-    /// nothing is where colour is still managed `as_before`.
-    pub fn all_of(screen: usize, as_before: Option<Managed>) -> Option<Display> {
-        let mut display = of_screen(screen)?.titled();
-        if as_before == Some(display.managed) {
-            return None;
-        }
-        if display.unknown() {
-            display.primaries = primaries(HMONITOR(screen as _));
-        }
-        Some(display)
-    }
-
-    fn of_screen(screen: usize) -> Option<Display> {
+    /// What Windows itself knows of a screen, which any thread may ask.
+    pub fn of(screen: usize) -> Option<Display> {
         let info = info(screen)?;
         let mut display = Display {
             profile: profile(&info.szDevice),
@@ -467,7 +543,7 @@ mod system {
         if let Some(path) = path(&info.szDevice) {
             describe(&path, HMONITOR(screen as _), &mut display);
         }
-        Some(display)
+        Some(display.titled())
     }
 
     /// What the graphics card knows of a screen.
@@ -495,8 +571,8 @@ mod system {
     }
 
     /// The red, green, blue and white of a screen as xy, by its own account.
-    fn primaries(monitor: HMONITOR) -> Option<[[f64; 2]; 4]> {
-        let said = about(monitor)?;
+    pub fn primaries(screen: usize) -> Option<[[f64; 2]; 4]> {
+        let said = about(HMONITOR(screen as _))?;
         let all = [
             said.RedPrimary,
             said.GreenPrimary,
@@ -659,10 +735,12 @@ mod system {
         // the union's bits are read as the number they are.
         let (bits, newer) = unsafe {
             if DisplayConfigGetDeviceInfo((&raw mut target).cast()) == 0 {
-                let name = &target.monitorFriendlyDeviceName;
-                let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-                display.name =
-                    Some(String::from_utf16_lossy(&name[..end])).filter(|n| !n.is_empty());
+                let text = |all: &[u16]| {
+                    let end = all.iter().position(|&c| c == 0).unwrap_or(all.len());
+                    Some(String::from_utf16_lossy(&all[..end])).filter(|n| !n.is_empty())
+                };
+                display.name = text(&target.monitorFriendlyDeviceName);
+                display.device = text(&target.monitorDevicePath);
             }
             if DisplayConfigGetDeviceInfo((&raw mut color).cast()) != 0 {
                 return;
@@ -800,6 +878,27 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn what_a_screen_said_is_there_the_next_time() {
+        let folder = format!("lightcheck-screens-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        let [one, other] = [r"\\?\DISPLAY#GSM5BBF#5&1&0&UID4#{e6f0}", "other"];
+        let said = [Named::AdobeRgb, Named::DisplayP3].map(Named::primaries);
+        assert!(known::all_in(&folder).is_empty());
+        for (device, said) in [(one, said[0]), (other, said[0]), (other, said[1])] {
+            known::keep_in(&folder, device, Some(said)).unwrap();
+        }
+        known::keep_in(&folder, "says nothing", None).unwrap();
+        known::keep_in(&folder, one, None).unwrap();
+        let all = known::all_in(&folder);
+        let there = [one, other, "says nothing"].map(|device| &all[device][..]);
+        assert_eq!((all.len(), there), (3, [&said[0][..], &said[1], &[]]));
+        std::fs::write(folder.join("screens.toml"), "damaged").unwrap();
+        assert!(known::all_in(&folder).is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_screen_is_named_after_the_space_it_is_nearest_to() {
